@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# orc: the orchestrator's account commands, from any folder (COMMANDS.md, "Switch the account").
+# Run through the shim `setup.sh --install-bin DIR` writes, which sets ORC_KIT and ORC_STATE.
+set -euo pipefail
+: "${ORC_KIT:?orc: ORC_KIT is not set; run the orc that setup.sh --install-bin wrote}"
+: "${ORC_STATE:?orc: ORC_STATE is not set; run the orc that setup.sh --install-bin wrote}"
+[[ -f "$ORC_KIT/board.py" ]] || { echo "orc: no board.py in $ORC_KIT (the kit moved?): run setup.sh --install-bin again." >&2; exit 1; }
+[[ -f "$ORC_STATE/BOARD.md" ]] || { echo "orc: no BOARD.md in $ORC_STATE (the state folder moved?): run setup.sh --install-bin again." >&2; exit 1; }
+board() { exec python3 "$ORC_KIT/board.py" --board "$ORC_STATE/BOARD.md" "$@"; }
+
+usage() {
+  cat <<'USAGE'
+orc status                      the account in force, each live row's account, what is listed
+orc switch NAME [--dry-run]     move every session to the account NAME (or a folder); asks first
+orc start [--dry-run] [--restarted]
+                                start the orchestrator under the account in force
+orc agents | attach ID | stop ID | logs ID
+                                claude under the account that lists the session
+orc claude ARGS...              claude ARGS under the account in force
+USAGE
+}
+
+cmd="${1:-help}"; [[ $# -gt 0 ]] && shift
+case "$cmd" in
+  status) board account ;;
+  switch) [[ $# -ge 1 ]] || { usage >&2; exit 1; }; board account switch "$@" ;;
+  start) board start "$@" ;;
+  agents|attach|stop|logs) board claude "$cmd" "$@" ;;
+  claude) board claude "$@" ;;
+  help|-h|--help) usage ;;
+  *) echo "orc: unknown command $cmd" >&2; usage >&2; exit 1 ;;
+esac

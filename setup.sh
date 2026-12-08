@@ -1,0 +1,319 @@
+#!/usr/bin/env bash
+# Set up (or refresh) an orchestrator for one repository's main checkout. Safe to rerun: it never
+# overwrites BOARD.md, LOCAL.md or a handoffs INDEX.md that already exist, and never touches
+# tracked files.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: setup.sh --owner NAME [--repo DIR] [--state DIR] [--handoffs DIR] [--reports FILE]
+                [--claude-config DIR]
+       setup.sh --install-bin DIR [--state DIR] [--account NAME=FOLDER]...
+
+  --owner       Your name, as workers should address you (needed on first setup).
+  --repo        The repository's main checkout. Default: the main checkout of the current directory.
+  --state       Your state folder (board + LOCAL.md). Default: <repo>/.orchestrator/state
+  --handoffs    Your handoffs folder. Default: <state>/../handoffs
+  --reports     Optional: a YAML file listing reports you publish, as `file:` entries.
+                `board.py retire` then refuses a worktree the list still names a file in.
+                Without it, no such check.
+  --claude-config  Optional: the Claude config folder (the account) every session runs under,
+                written to account.env in a new state folder. Without it, each call keeps its
+                caller's. To change it later: board.py account switch DIR (COMMANDS.md,
+                Switch the account).
+
+  --install-bin  Only this: write DIR/orc, the command for switching accounts and starting the
+                orchestrator from any folder (COMMANDS.md, Switch the account). It names the kit
+                and the state folder and runs the kit's bin/orc; it replaces only an orc it wrote.
+                With --account NAME=FOLDER (repeatable) and no '- Claude accounts:' line in
+                LOCAL.md, it adds that line (and commits it). Nothing else is written.
+
+Run it from inside the repository's checkout, or pass --repo.
+EOF
+}
+
+OWNER="" REPO_ROOT="" STATE="" HANDOFFS="" REPORTS="" CLAUDE_CONFIG="" INSTALL_BIN="" ACCOUNTS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --owner) OWNER="$2"; shift 2 ;;
+    --repo) REPO_ROOT="$2"; shift 2 ;;
+    --state) STATE="$2"; shift 2 ;;
+    --handoffs) HANDOFFS="$2"; shift 2 ;;
+    --reports) REPORTS="$(realpath -m "$2")"; shift 2 ;;
+    --claude-config) CLAUDE_CONFIG="$(realpath -m "$2")"; shift 2 ;;
+    --install-bin) INSTALL_BIN="$(realpath -m "$2")"; shift 2 ;;
+    --account) ACCOUNTS+=("$2"); shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown argument: $1" >&2; usage >&2; exit 1 ;;
+  esac
+done
+
+KIT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+MARK="# written by the orchestrator kit's setup.sh --install-bin"
+
+if [[ -n "$INSTALL_BIN" ]]; then
+  if [[ -z "$STATE" ]]; then
+    common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || {
+      echo "Not inside a git checkout; pass --state." >&2; exit 1; }
+    STATE="$(dirname "$common")"
+    # From inside the state folder (its own repository), that folder is the state; else the default.
+    [[ -f "$STATE/LOCAL.md" && -f "$STATE/BOARD.md" ]] || STATE="$STATE/.orchestrator/state"
+  fi
+  STATE="$(realpath -m "$STATE")"
+  [[ -f "$STATE/LOCAL.md" && -f "$STATE/BOARD.md" ]] || {
+    echo "No orchestrator state folder at $STATE (LOCAL.md and BOARD.md); pass --state." >&2; exit 1; }
+  [[ -d "$INSTALL_BIN" ]] || { echo "--install-bin: $INSTALL_BIN is no folder." >&2; exit 1; }
+  target="$INSTALL_BIN/orc"
+  if [[ -e "$target" ]] && ! grep -qF "$MARK" "$target"; then
+    echo "$target exists and was not written by setup.sh: left as it is." >&2; exit 1
+  fi
+  line=""
+  for a in "${ACCOUNTS[@]+"${ACCOUNTS[@]}"}"; do
+    name="${a%%=*}" folder="${a#*=}"
+    [[ "$a" == *=* && "$name" =~ ^[A-Za-z][A-Za-z0-9_-]*$ ]] || { echo "--account: NAME=FOLDER, not $a" >&2; exit 1; }
+    folder="$(realpath -m "${folder/#\~/$HOME}")"
+    [[ -d "$folder" ]] || { echo "--account: $folder is no folder." >&2; exit 1; }
+    line+="${line:+, }$name \`$folder\`"
+  done
+  if [[ -n "$line" ]]; then
+    if grep -qE '^- Claude accounts( \([^)]*\))?:' "$STATE/LOCAL.md"; then
+      echo "  LOCAL.md has a '- Claude accounts:' line already: kept. It reads:"
+      grep -E '^- Claude accounts( \([^)]*\))?:' "$STATE/LOCAL.md" | sed 's/^/    /'
+    else
+      [[ -z "$(git -C "$STATE" status --porcelain)" ]] || {
+        echo "The state folder has uncommitted changes; commit them first." >&2; exit 1; }
+      tmp="$STATE/.LOCAL.md.tmp"
+      awk -v l="- Claude accounts: $line" '{print} /^- Claude config folder:/ && !d {print l; d=1}
+        END {if (!d) print l}' "$STATE/LOCAL.md" > "$tmp"
+      mv -f "$tmp" "$STATE/LOCAL.md"
+      git -C "$STATE" commit -q -m "LOCAL.md: account names for orc" LOCAL.md
+      echo "  added to LOCAL.md and committed: - Claude accounts: $line"
+    fi
+  fi
+  tmp="$INSTALL_BIN/.orc.tmp"
+  {
+    echo '#!/usr/bin/env bash'
+    echo "$MARK"
+    echo "ORC_KIT=$(printf %q "$KIT") ORC_STATE=$(printf %q "$STATE") exec $(printf %q "$KIT/bin/orc") \"\$@\""
+  } > "$tmp"
+  chmod +x "$tmp"
+  mv -f "$tmp" "$target"
+  echo "  wrote $target (kit $KIT, state folder $STATE). Try: orc status"
+  exit 0
+fi
+
+if [[ -z "$REPO_ROOT" ]]; then
+  common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || {
+    echo "Not inside a git checkout; pass --repo." >&2; exit 1; }
+  REPO_ROOT="$(dirname "$common")"
+  if [[ -f "$REPO_ROOT/LOCAL.md" && -f "$REPO_ROOT/BOARD.md" ]]; then
+    echo "This is the orchestrator's state folder, not your checkout: run setup.sh from the main" \
+         "checkout, or pass --repo." >&2; exit 1
+  fi
+fi
+REPO_ROOT="$(realpath "$REPO_ROOT")"
+git -C "$REPO_ROOT" rev-parse --git-dir >/dev/null 2>&1 || { echo "$REPO_ROOT is not a git checkout." >&2; exit 1; }
+GIT_COMMON="$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --git-common-dir)"
+
+STATE="$(realpath -m "${STATE:-$REPO_ROOT/.orchestrator/state}")"
+HANDOFFS="$(realpath -m "${HANDOFFS:-$(dirname "$STATE")/handoffs}")"
+
+if [[ -n "$CLAUDE_CONFIG" ]]; then
+  [[ -d "$CLAUDE_CONFIG" ]] || { echo "--claude-config: $CLAUDE_CONFIG is no folder." >&2; exit 1; }
+  if [[ "$CLAUDE_CONFIG" == *"'"* || "$CLAUDE_CONFIG" =~ [[:cntrl:]] ]] \
+     || ! printf %s "$CLAUDE_CONFIG" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1; then
+    echo "--claude-config: the folder's name holds a single quote, a control character or bytes that are not UTF-8, which account.env cannot carry." >&2; exit 1
+  fi
+  if [[ -f "$STATE/LOCAL.md" ]]; then
+    echo "LOCAL.md exists and is kept. To pin the account you use now, add the line" \
+         "'- Claude config folder: $CLAUDE_CONFIG' to LOCAL.md and commit (board.py writes account.env" \
+         "from it); to move to another account, run board.py account switch." >&2; exit 1
+  fi
+fi
+
+if [[ ! -f "$STATE/LOCAL.md" && -z "$OWNER" ]]; then
+  echo "First setup needs --owner." >&2; exit 1
+fi
+
+# Keep personal folders out of the repository: add each to .git/info/exclude unless already ignored.
+exclude() {
+  local path="$1" rel top
+  case "$path" in "$REPO_ROOT"/*) ;; *) return 0 ;; esac
+  rel="${path#"$REPO_ROOT"/}"
+  top="${rel%%/*}/"
+  # The whole top folder only when the repository tracks nothing in it (as .orchestrator/);
+  # otherwise just this folder, so a tracked folder such as docs/ stays visible.
+  local pattern="$top"
+  if [[ "$rel" == .claude/* ]]; then
+    top="$rel/" pattern="$rel/"
+  elif [[ -n "$(git -C "$REPO_ROOT" ls-files -- "$top" | head -1)" ]]; then
+    top="$rel/" pattern="/$rel/"
+  fi
+  if ! git -C "$REPO_ROOT" check-ignore -q "$top"; then
+    mkdir -p "$GIT_COMMON/info"
+    echo "$pattern" >> "$GIT_COMMON/info/exclude"
+    echo "  excluded from git: $pattern"
+  fi
+}
+
+# The state folder and board.py commit, so git needs an identity (a local repository, never pushed).
+# Checked outside any repository: the new state repository does not see the checkout's own config.
+if ! git -C / var GIT_COMMITTER_IDENT >/dev/null 2>&1; then
+  echo "git has no identity here: set one first (git config --global user.name \"<name>\";" \
+       "git config --global user.email <email>)." >&2
+  exit 1
+fi
+
+mkdir -p "$STATE/inbox" "$HANDOFFS/active" "$HANDOFFS/archive"
+exclude "$STATE"
+exclude "$HANDOFFS"
+exclude "$REPO_ROOT/.claude/worktrees"
+
+# Workers write these at their worktree's root, untracked (RULES.md): keep them out of every commit.
+for pattern in "/INBOX_*.md" "/DECISIONS_*.md" "/HANDOFF*.md"; do
+  if ! grep -qxF "$pattern" "$GIT_COMMON/info/exclude" 2>/dev/null; then
+    mkdir -p "$GIT_COMMON/info"
+    echo "$pattern" >> "$GIT_COMMON/info/exclude"
+    echo "  excluded from git: $pattern"
+  fi
+done
+
+if [[ ! -f "$HANDOFFS/INDEX.md" ]]; then
+  cat > "$HANDOFFS/INDEX.md" <<'EOF'
+# Handoffs
+
+Rules: `HANDOFFS.md` in the orchestrator kit.
+
+## Active
+
+| File | Topic | Issues / PRs | Written |
+|---|---|---|---|
+
+## Archived
+
+| File | Topic | Issues / PRs | Written | Why archived |
+|---|---|---|---|---|
+EOF
+  echo "  wrote $HANDOFFS/INDEX.md"
+fi
+
+if [[ ! -f "$STATE/BOARD.md" ]]; then
+  command cp "$KIT/BOARD.template.md" "$STATE/BOARD.md"
+  echo "  wrote $STATE/BOARD.md"
+fi
+
+if [[ ! -f "$STATE/LOCAL.md" ]]; then
+  # The machine's name as board.py reads it (the kernel's hostname up to its first dot), so the
+  # two never disagree; `hostname -s` may answer from /etc/hosts instead.
+  NODE="$(python3 -I -c 'import socket; print(socket.gethostname().split(".")[0])')"
+  [[ -n "$NODE" ]] || { echo "Could not read this machine's hostname." >&2; exit 1; }
+  cat > "$STATE/LOCAL.md" <<EOF
+# Local settings
+
+Personal values for this orchestrator. The kit's files refer to these.
+
+- Owner: $OWNER
+- Node: $NODE
+- Main checkout: \`$REPO_ROOT\`
+${CLAUDE_CONFIG:+- Claude config folder: \`$CLAUDE_CONFIG\`
+}- Kit: \`$KIT\`
+- State folder (this one): \`$STATE\`
+- Handoffs folder: \`$HANDOFFS\`
+- Handoff rules: \`$KIT/HANDOFFS.md\`
+${REPORTS:+- Report list (optional; \`board.py retire\` checks it): \`$REPORTS\`
+}
+## Optional settings
+
+Each is off while its value is \`none\`. To turn one on, replace \`none\` with a value (SETUP.md,
+step 6, says what each takes).
+
+- Review bot: none
+- Keep Warm: none
+- Permission mode: none
+- Worker model: none
+- Worker effort: none
+- Orchestrator model: none
+- Orchestrator effort: none
+
+## Maps
+
+Parent issues whose open sub-issues the sweep lists as ready to take, one per line:
+\`- #<number> [map] <a few words>\` (COMMANDS.md, Maps). None yet.
+
+## Notes
+
+Your own rules and gotchas go here. A bullet that starts with "- Briefs also carry" is copied, word
+for word, into every brief under "Owner's rules", such as a line reading
+\`- Briefs also carry: run the linters before every commit.\`
+EOF
+  echo "  wrote $STATE/LOCAL.md"
+  if [[ -n "$CLAUDE_CONFIG" ]]; then
+    # The one source of the account (COMMANDS.md, Switch the account); the LOCAL.md line is for people.
+    # Single quotes, the form board.py reads and any POSIX shell sources the same way.
+    printf "# The Claude account every orchestrator session runs under. Written by \`board.py account switch\`;\n# board.py reads it and shells may source it. One line only.\nCLAUDE_CONFIG_DIR='%s'\n" \
+      "$CLAUDE_CONFIG" > "$STATE/account.env"
+    echo "  wrote $STATE/account.env"
+  fi
+elif [[ -n "$REPORTS" ]] && ! grep -q '^- Report list' "$STATE/LOCAL.md"; then
+  echo "  LOCAL.md exists, so it is left as it is. To have retire check the report list, add:"
+  echo "    - Report list (optional; \`board.py retire\` checks it): \`$REPORTS\`"
+fi
+
+if [[ ! -d "$STATE/.git" ]]; then
+  git -C "$STATE" init -q
+  echo "  started a local git repo in $STATE (never pushed)"
+fi
+# Free-form workers append their reports to inbox/; those files stay out of the board's commits.
+if [[ ! -f "$STATE/.gitignore" ]]; then
+  echo "inbox/" > "$STATE/.gitignore"
+  echo "  wrote $STATE/.gitignore"
+fi
+git -C "$STATE" add LOCAL.md BOARD.md .gitignore
+[[ -f "$STATE/account.env" ]] && git -C "$STATE" add account.env
+if ! git -C "$STATE" diff --cached --quiet; then
+  git -C "$STATE" commit -q -m "Orchestrator setup"
+  echo "  committed the state folder's files"
+fi
+
+SKILL_DIR="$REPO_ROOT/.claude/skills/orchestrator"
+if [[ -L "$SKILL_DIR" ]]; then
+  command rm -f "$SKILL_DIR"
+fi
+mkdir -p "$SKILL_DIR"
+# Plain text replacement (no sed), so any character in a path is copied as it is; the command in
+# the skill gets the path shell-quoted.
+STATE_DIR="$STATE" KIT_DIR="$KIT" BOARD_PY="$(printf %q "$KIT/board.py")" python3 -I -c '
+import os, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+for key in ("STATE_DIR", "KIT_DIR", "BOARD_PY"):
+    text = text.replace("{{" + key + "}}", os.environ[key])
+open(sys.argv[2], "w", encoding="utf-8").write(text)
+' "$KIT/skill/SKILL.template.md" "$SKILL_DIR/SKILL.md"
+exclude "$SKILL_DIR"
+echo "  wrote $SKILL_DIR/SKILL.md"
+
+# The account, for the start line below: account.env, sourced in a subshell; a state folder made
+# before it has only LOCAL.md's line (board.py writes account.env from it on its first run).
+if [[ -f "$STATE/account.env" ]]; then
+  CLAUDE_CONFIG="$(unset CLAUDE_CONFIG_DIR; . "$STATE/account.env" >/dev/null; printf %s "${CLAUDE_CONFIG_DIR:-}")"
+else
+  CLAUDE_CONFIG="$(sed -n 's/^- Claude config folder: *`\{0,1\}\([^`]*\)`\{0,1\} *$/\1/p' "$STATE/LOCAL.md" | head -1)"
+fi
+START=""
+[[ -n "$CLAUDE_CONFIG" ]] && START="CLAUDE_CONFIG_DIR=$(printf %q "$CLAUDE_CONFIG") "
+# The by-hand start line carries the flags board.py start would add from LOCAL.md.
+MODE_FLAG=""
+for pair in "Permission mode:--permission-mode" "Orchestrator model:--model" "Orchestrator effort:--effort"; do
+  value="$(sed -n "s/^- ${pair%%:*}: *\`\{0,1\}\([^\`]*\)\`\{0,1\} *$/\1/p" "$STATE/LOCAL.md" | head -1)"
+  # Unset as board.py reads it: none, off, no or -, in any case.
+  case "${value,,}" in ""|none|off|no|-) ;; *) MODE_FLAG+=" ${pair#*:} $(printf %q "$value")" ;; esac
+done
+
+cat <<EOF
+
+Done. Check LOCAL.md first (SETUP.md, step 6), then start the orchestrator (step 7) with
+  python3 $(printf %q "$KIT/board.py") --board $(printf %q "$STATE/BOARD.md") start
+or by hand, from $REPO_ROOT:
+  cd $(printf %q "$REPO_ROOT") && ${START}claude -n orchestrator --remote-control orchestrator${MODE_FLAG}     then run /orchestrator
+Worker sessions need Claude Code with 'claude --bg' and 'claude agents' (see $KIT/COMMANDS.md).
+EOF
