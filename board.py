@@ -592,6 +592,30 @@ def main_checkout(board, encoding=None):
     return os.path.normpath(checkout) if checkout else None  # 'a/b/' and 'a/b' are one folder
 
 
+def row_checkout(board, row, encoding=None, strict=False):
+    """The checkout ROW's relative worktree belongs to: its Repo cell's Checkout in LOCAL.md's
+    Repos table, else main_checkout(board). With STRICT, exits when the Repo cell names an
+    unknown repo, a board with no Repos table, or a repo with no Checkout."""
+    cell = blank(row.get("repo", "")) if row else ""
+    if not cell:
+        return main_checkout(board, encoding)
+    table = repos_table(board, encoding)
+    if not table:
+        if strict:
+            sys.exit(f"{key(row['session'])}'s Repo cell is {cell!r}, but LOCAL.md has no Repos table.")
+        return None
+    found = next((r for r in table if r.name == cell), None)
+    if found is None:
+        if strict:
+            sys.exit(f"{key(row['session'])}'s Repo cell: " + unknown_repo(board, cell))
+        return None
+    if not found.checkout:
+        if strict:
+            sys.exit(f"LOCAL.md's Repos table gives no Checkout for repo {cell!r}.")
+        return None
+    return os.path.normpath(found.checkout)
+
+
 NO_CHECKOUT = ("LOCAL.md names no checkout: give the Repos table's first row a Checkout, or add "
                "'- Main checkout: <folder>'.")
 
@@ -630,7 +654,7 @@ class Ref:
 
 def refs(board, text):
     """Each issue or PR ref in TEXT, in order, each (repo, number) once. A bare '#N' is in the
-    default repo (decision 8). With a Repos table, 'alpha#N' and 'owner/alpha#N' name a repo there
+    default repo. With a Repos table, 'alpha#N' and 'owner/alpha#N' name a repo there
     by its exact name or GitHub name; any other name gives a Ref whose repo is None. Without the
     table every ref is read as bare, as before the table existed."""
     table = repos_table(board)
@@ -678,7 +702,7 @@ def worktree_path(checkout, row):
     checkout unless absolute), else the checkout."""
     for path in re.findall(r"`([^`\s]*/[^`\s]*)`", row["worktree"]):
         path = path.rstrip("/")
-        return path if path.startswith("/") else f"{checkout}/{path}"
+        return path if path.startswith("/") else (f"{checkout}/{path}" if checkout else "")
     return checkout
 
 
@@ -819,7 +843,6 @@ def liveness(board, lines):
     STALE_AFTER ago or its entry gives no time), "stale" (listed, no process, woken longer ago:
     an entry left by a session that ended, as on a new node; not live), or None (dead)."""
     live, sockets = live_sessions(), socket_dir()
-    checkout = main_checkout(board) or ""
     owners, listed, taken = None, None, set(live.values())
     out = []
     for r in active_rows(lines):
@@ -832,8 +855,9 @@ def liveness(board, lines):
         if sid and not pid:
             if owners is None:
                 owners, listed = socket_owners(), listed_sessions()
-            wt = worktree_path(checkout, r)
-            cand = owners.get(wt) if wt != checkout else None
+            r_co = row_checkout(board, r) or ""
+            wt = worktree_path(r_co, r)
+            cand = owners.get(wt) if (wt and wt != r_co) else None
             if cand and cand not in taken:
                 pid, how = cand, "folder"
                 taken.add(cand)
@@ -998,16 +1022,19 @@ def resume(board, lines, args):
             print(f"{stale_line(name, sid, stop=False)}; not woken: {not_built(r)}" if how == "stale"
                   else f"{name}: not woken: {not_built(r)}")
         elif how == "stale":
+            r_co = row_checkout(board, r) or checkout
             print(f"{stale_line(name, sid)}; then wake it:")
-            print(f"{name}: (cd {shlex.quote(session_cwd(checkout, r, sid))} && {claude_line()} --bg --resume {sid} {message})")
+            print(f"{name}: (cd {shlex.quote(session_cwd(r_co, r, sid))} && {claude_line()} --bg --resume {sid} {message})")
         elif sid and current is not None and sid not in current:
-            print(f"{name}: (cd {shlex.quote(session_cwd(checkout, r, sid))} && {claude_line()} --bg --resume {sid} {message})"
+            r_co = row_checkout(board, r) or checkout
+            print(f"{name}: (cd {shlex.quote(session_cwd(r_co, r, sid))} && {claude_line()} --bg --resume {sid} {message})"
                   "\n  new to this account: it comes back without Remote Control and at the account's "
                   f"default effort. For Remote Control, type /remote-control {name} in it "
                   f"(`{claude_line()} attach {sid[:8]}`; one dialog, Continue). Never send it /effort: "
                   "that sets the default for every session")
         elif sid:
-            print(f"{name}: (cd {shlex.quote(session_cwd(checkout, r, sid))} && {claude_line()} --bg --resume {sid} {message})")
+            r_co = row_checkout(board, r) or checkout
+            print(f"{name}: (cd {shlex.quote(session_cwd(r_co, r, sid))} && {claude_line()} --bg --resume {sid} {message})")
         else:
             print(f"{name}: no session id in the row (COMMANDS.md says where to find it)")
         if forecast:
@@ -1337,32 +1364,46 @@ INBOX_HEADING = re.compile(r"## (\d{4}-\d{2}-\d{2} \d{2}:\d{2})")
 
 def inbox_files(board):
     """Sorted list of worker inbox files: inbox/*.md beside BOARD, INBOX_*.md in linked worktrees,
-    and INBOX_<row>.md in any Active row's own worktree/job folder distinct from the checkout."""
-    checkout = main_checkout(board)
+    and INBOX_<row>.md in any Active row's own worktree/job folder distinct from its checkout."""
     files = sorted((board.parent / "inbox").glob("*.md"))
     seen = {os.path.realpath(str(f)) for f in files}
-    if checkout:
-        for f in sorted(pathlib.Path(checkout).glob(".claude/worktrees/*/INBOX_*.md")):
+    try:
+        checkouts = []
+        mc = main_checkout(board)
+        if mc:
+            checkouts.append(mc)
+        for repo in repos_table(board):
+            if repo.checkout:
+                nc = os.path.normpath(repo.checkout)
+                if nc not in checkouts:
+                    checkouts.append(nc)
+    except SystemExit:
+        checkouts = []
+    for co in checkouts:
+        for f in sorted(pathlib.Path(co).glob(".claude/worktrees/*/INBOX_*.md")):
             rp = os.path.realpath(str(f))
             if rp not in seen:
                 seen.add(rp)
                 files.append(f)
+    try:
+        b_lines = board.read_text(encoding="utf-8", errors="replace").split("\n")
+        rows = active_rows(b_lines)
+    except (OSError, IndexError, ValueError, StopIteration):
+        rows = []
+    for r in rows:
         try:
-            b_lines = board.read_text(encoding="utf-8", errors="replace").split("\n")
-            rows = active_rows(b_lines)
-        except (OSError, IndexError, ValueError, StopIteration):
-            rows = []
-        chk_real = os.path.realpath(checkout)
-        for r in rows:
-            wt = worktree_path(checkout, r)
-            if not wt or os.path.realpath(wt) == chk_real or not os.path.isdir(wt):
-                continue
-            for cand in sorted(pathlib.Path(wt).glob("INBOX_*.md")):
-                if cand.is_file():
-                    rp = os.path.realpath(str(cand))
-                    if rp not in seen:
-                        seen.add(rp)
-                        files.append(cand)
+            r_co = row_checkout(board, r) or ""
+        except SystemExit:
+            r_co = ""
+        wt = worktree_path(r_co, r)
+        if not wt or (r_co and os.path.realpath(wt) == os.path.realpath(r_co)) or not os.path.isdir(wt):
+            continue
+        for cand in sorted(pathlib.Path(wt).glob("INBOX_*.md")):
+            if cand.is_file():
+                rp = os.path.realpath(str(cand))
+                if rp not in seen:
+                    seen.add(rp)
+                    files.append(cand)
     return files
 
 
@@ -1683,12 +1724,12 @@ def row_for(lines, name):
 def inbox_path(board, lines, name, folder=None, checkout=None):
     """Where worker NAME appends its reports: INBOX_<row>.md at the root of FOLDER or of its
     row's worktree, else inbox/NAME.md in the state folder (a worker with no worktree). The
-    main checkout is LOCAL.md's, unless CHECKOUT gives it (peer, which has read it already)."""
+    checkout is the row's repo checkout in LOCAL.md, unless CHECKOUT gives it (peer)."""
     row = row_for(lines, name)
     if not folder and row:
-        checkout = (main_checkout(board) or "") if checkout is None else checkout
+        checkout = (row_checkout(board, row) or "") if checkout is None else checkout
         wt = worktree_path(checkout, row)
-        folder = wt if wt != checkout else None
+        folder = wt if (wt and wt != checkout) else None
     if folder:
         return f"{folder.rstrip('/')}/INBOX_{key(row['session']) if row else name}.md"
     return str(board.parent.resolve() / "inbox" / f"{name}.md")
@@ -1769,8 +1810,10 @@ def brief(board, lines, git, args):
     if unfilled:
         print(f"warning: {len(unfilled)} <...> placeholder(s) still to write by hand, first: "
               f"{' '.join(unfilled[0].split())[:70]}", file=sys.stderr)
-    row_chk, chk = row_for(lines, name), main_checkout(board) or ""
-    if "--in" in opts and not (row_chk and os.path.realpath(worktree_path(chk, row_chk))
+    row_chk = row_for(lines, name)
+    chk = row_checkout(board, row_chk) or ""
+    if "--in" in opts and not (row_chk and worktree_path(chk, row_chk)
+                               and os.path.realpath(worktree_path(chk, row_chk))
                                == os.path.realpath(opts["--in"])):
         in_dir = opts["--in"]
         print(f"warning: the sweep reads that inbox only when {name}'s row names the folder: "
@@ -1784,9 +1827,9 @@ def brief(board, lines, git, args):
         # Under an agy orchestrator (`brief` is allowlisted), confine `--out` to state, handoffs,
         # or the row's own worktree (and refuse symlinks and kit/agy-state/memory/.git folders)
         # so `brief --out` can never overwrite allowlisted scripts or host files.
-        checkout = main_checkout(board)
-        handoffs = local_value(board, "Handoffs folder")
         row = row_for(lines, name)
+        checkout = row_checkout(board, row)
+        handoffs = local_value(board, "Handoffs folder")
         allowed_roots = [os.path.realpath(str(state))]
         if handoffs:
             allowed_roots.append(os.path.realpath(handoffs))
@@ -2256,11 +2299,11 @@ def launch(board, lines, git, args):
     brief_file = pathlib.Path(opts["--brief"]).resolve()
     if not brief_file.is_file():
         sys.exit(f"No brief at {brief_file}.")
-    checkout = main_checkout(board)
-    if not checkout:
-        sys.exit(NO_CHECKOUT)
     if not row or at is None:
         sys.exit(f"No Active row for {opts.get('--row') or name}: add the row first (or pass --row).")
+    checkout = row_checkout(board, active_rows(lines)[at - lo], strict=True)
+    if not checkout:
+        sys.exit(NO_CHECKOUT)
     wait = float(opts.get("--wait", "120"))
     if "-w" in opts:
         start_in, home = checkout, f"{checkout}/.claude/worktrees/{name}"
@@ -2948,7 +2991,7 @@ def launch_agy(board, lines, git, name, row, at, cell, agent, opts):
     brief_file = pathlib.Path(opts["--brief"]).resolve()
     if not brief_file.is_file():
         sys.exit(f"No brief at {brief_file}.")
-    checkout = main_checkout(board)
+    checkout = row_checkout(board, active_rows(lines)[at - section(lines, "Active")[0]], strict=True)
     if not checkout:
         sys.exit(NO_CHECKOUT)
     wait = agy_wait(opts.get("--wait"), "120", LAUNCH_USAGE)
@@ -3272,11 +3315,13 @@ def agy_inbox_file(board, lines, name, wt, checkout=None, rowkey=None):
     inbox/<row>.md in the state folder. The row is ROWKEY, the one launch and wake resolved
     (`--row` may name a row the worker's name does not lead to); without it, NAME's row. Nothing
     is written. The main checkout is LOCAL.md's, unless CHECKOUT gives it (peer)."""
-    checkout = (main_checkout(board) or "") if checkout is None else checkout
     if not rowkey:
         row = row_for(lines, name)
         rowkey = key(row["session"]) if row else name
-    if os.path.dirname(os.path.realpath(wt)) == os.path.realpath(f"{checkout}/.claude/worktrees"):
+    else:
+        row = row_for(lines, rowkey)
+    checkout = (row_checkout(board, row) or "") if checkout is None else checkout
+    if checkout and os.path.dirname(os.path.realpath(wt)) == os.path.realpath(f"{checkout}/.claude/worktrees"):
         return f"{wt.rstrip('/')}/INBOX_{rowkey}.md", False
     return str(board.parent.resolve() / "inbox" / f"{rowkey}.md"), True
 
@@ -3314,8 +3359,9 @@ def peer(board_file, sender, recipient, cwd):
         lines = board.read_text(encoding="utf-8").split("\n")
         agy_is_on = agy_on(board, "utf-8")
         cop_is_on = copilot_on(board, "utf-8")
-        checkout = main_checkout(board, "utf-8")
         s_row, r_row = row_for(lines, sender), row_for(lines, recipient)
+        r_co = row_checkout(board, r_row, "utf-8", strict=True) if r_row else main_checkout(board, "utf-8")
+        s_co = row_checkout(board, s_row, "utf-8", strict=True) if s_row else main_checkout(board, "utf-8")
     except UnicodeError:
         raise ValueError(f"{board} or LOCAL.md beside it is not UTF-8 text")
     except (StopIteration, IndexError):
@@ -3345,18 +3391,20 @@ def peer(board_file, sender, recipient, cwd):
     if "copilot" in (s_vendor, r_vendor) and not cop_is_on:
         raise ValueError(f"copilot workers are off (LOCAL.md has no `- {copilot.SWITCH}: on`): Claude workers "
                          "message each other with SendMessage")
-    if not checkout:
+    if not r_co or not s_co:
         raise ValueError(NO_CHECKOUT)
-    checkout = path(checkout)
-    main = os.path.realpath(checkout)
-    r_wt = os.path.realpath(path(worktree_path(checkout, r_row)))
-    if r_wt == main:
+    r_co_p, s_co_p = path(r_co), path(s_co)
+    r_main, s_main = os.path.realpath(r_co_p), os.path.realpath(s_co_p)
+    r_wt_raw = worktree_path(r_co_p, r_row)
+    r_wt = os.path.realpath(path(r_wt_raw)) if r_wt_raw else r_main
+    if r_wt == r_main:
         raise ValueError(f"{r_key}'s row names no worktree of its own (its Worktree cell): the kit writes no "
                          "message into the main checkout")
     if not os.path.isdir(r_wt):
         raise ValueError(f"{r_key}'s worktree, as its row names it, is no folder")
-    s_wt, here = os.path.realpath(path(worktree_path(checkout, s_row))), os.path.realpath(cwd)
-    if s_vendor not in HERDR_VENDORS and s_wt == main:  # every folder under the checkout would pass for its worktree
+    s_wt_raw = worktree_path(s_co_p, s_row)
+    s_wt, here = (os.path.realpath(path(s_wt_raw)) if s_wt_raw else s_main), os.path.realpath(cwd)
+    if s_vendor not in HERDR_VENDORS and s_wt == s_main:  # every folder under the checkout would pass for its worktree
         raise ValueError(f"{s_key}'s row names no worktree of its own (its Worktree cell), so a run under its name "
                          "cannot be told from another worker's: ask the orchestrator to pass it on")
     if here != s_wt and not here.startswith(s_wt.rstrip("/") + "/"):
@@ -3366,9 +3414,9 @@ def peer(board_file, sender, recipient, cwd):
     held = FULL_ID.search(r_row["id"])
     out["session"] = held.group(0) if held else ""
     if s_vendor in HERDR_VENDORS:
-        out["inbox"] = agy_inbox_file(board, lines, sender, s_wt, checkout, s_key)[0]
+        out["inbox"] = agy_inbox_file(board, lines, sender, s_wt, s_co_p, s_key)[0]
     else:
-        out["inbox"] = path(inbox_path(board, lines, sender, checkout=checkout))
+        out["inbox"] = path(inbox_path(board, lines, sender, checkout=s_co))
     if r_vendor in HERDR_VENDORS:
         rec = agy.read_json(agy.record_path(r_key))
         at = rec.get("worktree")
@@ -3800,8 +3848,8 @@ def _open_kit_messages_dir(msg_dir, create=False):
 
 def kit_messages_dir(board, row):
     """Path to ROW's `.kit-messages` folder when ROW has its own existing worktree/folder distinct
-    from the main checkout (and neither is a symlink), else None."""
-    checkout = main_checkout(board)
+    from its checkout (and neither is a symlink), else None."""
+    checkout = row_checkout(board, row)
     if not checkout:
         return None
     wt = worktree_path(checkout, row)
@@ -5262,7 +5310,7 @@ def agy_wake(board, lines, git, args):
         print(f"  herdr agent prompt {name} {shlex.quote(text)}")
         return
     agy_clean(board, git)  # before the worker starts, as launch does
-    checkout = main_checkout(board) or ""
+    checkout = row_checkout(board, row) or ""
     if vendor == "copilot":
         try:
             copilot.ensure_plugin(name, kit)
@@ -5540,13 +5588,13 @@ def unattached_rows(board, lines, rows):
     workspace attaches; [] outside Herdr. ROWS is liveness()'s."""
     if os.environ.get("HERDR_ENV") != "1":
         return []
-    checkout = main_checkout(board) or ""
     out = []
     for r, sid, pid, _, how in rows:
-        wt = worktree_path(checkout, r)
-        if how == "herdr" or not (sid and is_live(how) and wt != checkout and os.path.isdir(wt)):
+        r_co = row_checkout(board, r) or ""
+        wt = worktree_path(r_co, r)
+        if how == "herdr" or not (sid and is_live(how) and wt and wt != r_co and os.path.isdir(wt)):
             continue
-        open_id = herdr_workspace(checkout, wt)
+        open_id = herdr_workspace(r_co, wt)
         if not open_id:
             out.append((key(r["session"]), "no workspace is open on its worktree"))
             continue
@@ -5593,7 +5641,7 @@ def wake(board, lines, git, args):
     if not row:
         sys.exit(f"No Active row for {name}.")
     name = key(row["session"])
-    checkout = main_checkout(board)
+    checkout = row_checkout(board, row, strict=True)
     if not checkout:
         sys.exit(NO_CHECKOUT)
     sid = full_id(row)
@@ -6212,8 +6260,9 @@ def switch_account(board, lines, git, new, opts):
         if is_herdr_worker(r):  # no Claude session, with an id in its row or without: nothing to move
             continue
         if not sid:
-            wt = worktree_path(checkout, r)
-            if wt != checkout and wt in owners:
+            r_co = row_checkout(board, r) or ""
+            wt = worktree_path(r_co, r)
+            if wt and wt != r_co and wt in owners:
                 problems.append(f"{name} has no session id in its row, but pid {owners[wt]} runs in "
                                 f"{wt}: record its id (`board.py row`) or stop it first")
             elif state_word(r) in ("running", "idle", "blocked"):
@@ -6856,13 +6905,13 @@ def retire(board, lines, git, args):
     if i is None:
         sys.exit(f"No Active row for {session}.")
     row = active_rows(lines)[i - lo]
-    checkout = main_checkout(board) or ""
+    checkout = row_checkout(board, row) or ""
     wt = worktree_path(checkout, row)
-    # Only a linked worktree of the checkout's repo is moved out of and removed; a job folder,
+    # Only a linked worktree of the row's repo checkout is moved out of and removed; a job folder,
     # another repo's worktree or the checkout itself keeps its files.
     linked = linked_worktrees(checkout) if checkout else {}
-    has_wt = wt != checkout and os.path.realpath(wt) in linked
-    not_wt = wt != checkout and os.path.isdir(wt) and not has_wt
+    has_wt = bool(wt) and wt != checkout and os.path.realpath(wt) in linked
+    not_wt = bool(wt) and wt != checkout and os.path.isdir(wt) and not has_wt
     others = {key(r["session"]) for r in active_rows(lines)} - {session}
     logged = log_path(board, session).read_text() if log_path(board, session).exists() else ""
     agy_row = is_herdr_worker(row)
@@ -7615,13 +7664,13 @@ def handoff_files(wt):
 
 def handoff_flags(board, lines):
     """A row whose worktree holds a handoff newer than its placed copy, or one with no placed copy."""
-    checkout = main_checkout(board) or ""
     folder = local_value(board, "Handoffs folder")
     clock = lambda p: datetime.datetime.fromtimestamp(p.stat().st_mtime).strftime("%m-%d %H:%M")
     flags = []
     for r in active_rows(lines):
-        wt = worktree_path(checkout, r)
-        if wt == checkout or not os.path.isdir(wt):
+        r_co = row_checkout(board, r) or ""
+        wt = worktree_path(r_co, r)
+        if not wt or wt == r_co or not os.path.isdir(wt):
             continue
         found = handoff_files(wt)
         if not found:
@@ -8384,12 +8433,12 @@ def leftovers(board, row, asked=False):
     agy row: its worker, while Herdr lists it or cannot be asked; ASKED: the caller (`retire`)
     has asked Herdr already, so it is not asked again."""
     left = []
-    checkout = main_checkout(board) or ""
+    checkout = row_checkout(board, row) or ""
     wt = worktree_path(checkout, row)
     # A folder under .claude/worktrees/ counts while it exists at all (untracked files keep it
     # there); any other path only when it is a git worktree (it holds a .git file).
-    if wt != checkout and (os.path.isdir(wt) if "/.claude/worktrees/" in wt
-                           else os.path.isfile(os.path.join(wt, ".git"))):
+    if wt and wt != checkout and (os.path.isdir(wt) if "/.claude/worktrees/" in wt
+                                  else os.path.isfile(os.path.join(wt, ".git"))):
         left.append(f"its worktree {wt} still exists")
     if is_herdr_worker(row) and not asked:  # no Claude session to list: Herdr says whether its worker still runs
         how = agy_how(row)

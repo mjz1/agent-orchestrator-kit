@@ -132,7 +132,9 @@ differently; check `--version` first.
   - **Reports & peer messages (`report` and `report --to`)**: `"allow": ["command(python3
     .agy-kit/report)"]` runs without a dialog; inside the sandbox it exits 3 with nothing written
     and `agy` retries outside. Reports append to the inbox and queue a notice for `wait-notice` (no
-    `agy` pane is typed into, and the notice holds no free text). End-to-end scratch trials tested:
+    `agy` pane is typed into, and the notice holds no free text in the Herdr notification; the
+    local `sends/` record keeps up to 200 characters of the first line as `preview`). End-to-end
+    scratch trials tested:
     agy to agy: a 202,140-byte file arrived with the same size in `.agy-kit/messages/`; agy to a
     Claude row: the file arrived in `.kit-messages/`; Claude to agy with `--as`, run by hand by a
     Claude session: delivered and notice typed. Not tried: a recipient that is busy or at a dialog
@@ -191,10 +193,10 @@ differently; check `--version` first.
 - A launch logs `(shell)`, `claude stop` logs `settled (killed)`, a `--resume` logs `(fleet)`;
   `claude rm` logs nothing. Where machines share a home folder, `~/.claude/daemon.log` holds lines
   from every machine's daemon.
-- Backgrounding a foreground Claude session via `/bg` logs `bg claimed-spare <id> (slash)`, writes
-  `continued-in` in the parent transcript and `derived-from` in the new transcript while Herdr's
-  pane keeps the old session id; `board.py here` verifies that bidirectional link (and
-  unidirectional `/clear` links) before binding a pane.
+- Backgrounding a foreground Claude session via `/bg` logs `bg claimed-spare <id> (slash)` and
+  writes `continued-in` in the parent transcript and `derived-from` in the new transcript while
+  Herdr's pane keeps the old session id; `board.py here` writes only `uds:<socket>` to `ADDRESS`
+  (omitting `herdr pane:` lines so nothing is ever typed into the orchestrator's pane).
 
 ## Switch the account
 

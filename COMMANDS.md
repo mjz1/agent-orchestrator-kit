@@ -153,7 +153,8 @@ names, Remote Control and sockets did in tests: `TESTED.md`, Address a worker.
 From the state folder, it runs the charter's sweep in one read and prints a line or two per
 source: unread notices and whether the watcher is armed (Notices), this session's address against
 `ADDRESS`, `alive` (with open prompts), `context`, the agents listing, `inbox`, `sync`'s
-differences, bot reviews not on a PR's head, `reviews`, Slurm jobs (only where `squeue` exists),
+differences, bot reviews not on a PR's head (in the default repository), `reviews` (in the default
+repository), Slurm jobs (only where `squeue` exists),
 each map's frontier, each Watching row as a checklist line with the issues and PRs it names read
 from GitHub, each open decision that names a closed or merged `#N`, and each worktree handoff
 (`HANDOFF*.md` at the worktree's root or up to two folders down) that is not placed or is newer
@@ -175,8 +176,9 @@ watcher is armed. What a live notification showed: `TESTED.md`, Notices.
 
 ## Read PRs
 
-Each is one `gh api graphql` read, prints facts and changes nothing. Use them instead of loops of
-`gh pr view`.
+Each is one `gh api graphql` read against the default repository, prints facts and changes nothing.
+Use them instead of loops of `gh pr view` (in another repository from `## Repos`, pass `-R <repo>`
+to `gh pr view` / `gh pr list`).
 
     board.py pr 12 15 18      # one line per PR, then one per PR whose bot review is not on its head
     board.py reviews          # every open PR that requests your review
@@ -295,7 +297,9 @@ without asking.
 
   Stages `.copilot-kit/` (`BRIEF.md`, `RULES.md`, `WORKER.md` from `COPILOT_WORKER.md`, `report`,
   `report.json`) and a worker-scoped `--plugin-dir` guard (`bin/copilot-guard`, outside the
-  worktree in `<state>/copilot-plugins/<name>/`, never in `~/.copilot` or `.github/`), generates a
+  worktree in the runtime worker-state folder `<runtime_state>/copilot-plugins/<name>/` —
+  `$BOARD_COPILOT_STATE` or `~/.gemini/antigravity-cli/kit-workers/`, separate from the `BOARD.md`
+  state folder and never in `~/.copilot` or `.github/`), generates a
   session UUID (`--session-id`), starts `copilot --allow-all-tools --add-dir <git common dir>
   --deny-tool shell(herdr) --no-ask-user --no-auto-update --sync-session=off` as Herdr agent
   `<name>`, sends `/rename <name>` then the brief, and records the session id. Optional `LOCAL.md`

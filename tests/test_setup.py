@@ -354,6 +354,29 @@ class TestOrchestratorDir(SetupCase):
         self.assertIn(f"--orchestrator-dir: {self.root / 'gone'} is no folder.", r.stderr)
         self.assertFalse((self.root / "s").exists())
 
+    def test_refuses_tracked_or_unrelated_existing_skills(self):
+        tracked = self.checkout / ".agents" / "skills" / "orchestrator" / "SKILL.md"
+        tracked.parent.mkdir(parents=True, exist_ok=True)
+        tracked.write_text("# My project's tracked orchestrator skill\n")
+        subprocess.run(["git", "-C", str(self.checkout), "add", str(tracked)], check=True)
+        subprocess.run(["git", "-C", str(self.checkout), "commit", "-qm", "add skill"], check=True)
+        r = setup("--owner", "T", "--state", str(self.root / "s_tracked"), cwd=str(self.checkout))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("tracked by git; refusing to overwrite", r.stderr)
+        self.assertEqual(tracked.read_text(), "# My project's tracked orchestrator skill\n")
+        self.assertFalse((self.root / "s_tracked").exists())
+
+        untracked_seat = self.root / "custom_seat"
+        other_skill = untracked_seat / ".claude" / "skills" / "orchestrator" / "SKILL.md"
+        other_skill.parent.mkdir(parents=True, exist_ok=True)
+        other_skill.write_text("# Unrelated custom skill\n")
+        r = setup("--owner", "T", "--repo", str(self.checkout), "--state", str(self.root / "s_custom"),
+                  "--orchestrator-dir", str(untracked_seat), cwd=str(untracked_seat))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("was not written by setup.sh", r.stderr)
+        self.assertEqual(other_skill.read_text(), "# Unrelated custom skill\n")
+        self.assertFalse((self.root / "s_custom").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

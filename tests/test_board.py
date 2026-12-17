@@ -100,8 +100,9 @@ class BoardCase(unittest.TestCase):
     def run_board(self, *args, ok=True, env=None):
         base = {k: v for k, v in os.environ.items()
                 if k not in ("ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_ROOT_CONVERSATION_ID")}
-        r = subprocess.run([sys.executable, str(BOARD_PY), *args], cwd=self.state, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           universal_newlines=True, env={**base, **(env or {})})
+        r = subprocess.run([sys.executable, str(BOARD_PY), *args], cwd=self.state, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+                           env={**base, **(env or {})})
         if ok:
             self.assertEqual(r.returncode, 0, r.stderr)
         return r

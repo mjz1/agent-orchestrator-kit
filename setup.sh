@@ -189,6 +189,28 @@ if [[ ! -f "$STATE/LOCAL.md" && -z "$OWNER" ]]; then
   echo "First setup needs --owner." >&2; exit 1
 fi
 
+# Refuse tracked or unrelated existing start skills before creating or overwriting anything.
+SEAT="${ORCH_DIR:-$REPO_ROOT}"
+for skill_dir in "$SEAT/.claude/skills/orchestrator" "$SEAT/.agents/skills/orchestrator"; do
+  skill_file="$skill_dir/SKILL.md"
+  if git -C "$SEAT" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+     && git -C "$SEAT" ls-files --error-unmatch "$skill_file" >/dev/null 2>&1; then
+    echo "$skill_file is tracked by git; refusing to overwrite it (pass --orchestrator-dir DIR)." >&2
+    exit 1
+  fi
+  if [[ ! -L "$skill_dir" && -L "$skill_file" ]]; then
+    echo "$skill_file is a symlink; refusing to overwrite it." >&2
+    exit 1
+  fi
+  if [[ ! -L "$skill_dir" && -e "$skill_file" ]] \
+     && { [[ ! -f "$skill_file" ]] \
+          || ! grep -q 'CHARTER\.md' "$skill_file" 2>/dev/null \
+          || ! grep -q 'account --check' "$skill_file" 2>/dev/null; }; then
+    echo "$skill_file already exists and was not written by setup.sh; move it aside or pass --orchestrator-dir DIR." >&2
+    exit 1
+  fi
+done
+
 # Keep personal folders out of the repository: add each to .git/info/exclude unless already ignored.
 exclude() {
   local path="$1" rel top

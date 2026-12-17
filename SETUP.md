@@ -22,7 +22,8 @@ Optional parts, each skippable without breaking anything:
 - **Herdr**, a terminal multiplexer: nests each worker's workspace under the orchestrator's
   (`COMMANDS.md`, Herdr) and hosts `agy` and `copilot` workers (`COMMANDS.md`, Workers in `agy`).
 - **Additional agent CLIs** (`agy` and/or GitHub Copilot CLI `copilot`): cross-vendor pre-push
-  reviews via `bin/review` (`RULES.md`, Pre-push reviews; `COMMANDS.md`, Cross-review with `agy`),
+  reviews via `bin/review` (`RULES.md`, Pre-push reviews; without a second CLI, `RULES.md`
+  defaults to one fresh `--vendor claude` review; `COMMANDS.md`, Cross-review with `agy`),
   workers in Herdr panes (`- agy workers: on`, `- copilot workers: on`), an `agy` orchestrator
   seat (`board.py start --agent agy`), and an account usage footer in `board_view.py` (`usage.py`).
 - **A second Claude account**: switch every Claude session between accounts (`COMMANDS.md`, Switch
@@ -133,16 +134,17 @@ action (such as `manual` or `acceptEdits`) stops a Claude worker at its first pr
 attach to it. Hence `none` gives Claude workers `auto`. Set the line to another mode only if you
 will answer workers' prompts.
 
-Under `## Notes` (or in a separate `BRIEF_RULES.md` file beside `LOCAL.md`, which keeps worker
-rules out of the orchestrator's start context), bullets are copied into every brief (`## Default
-repo only` sections in `BRIEF_RULES.md` apply only to the default repository). If your default
-branch is not `main`, add one:
+Under `## Notes` in `LOCAL.md`, `- Briefs also carry: ...` bullets are copied into every brief (or
+put worker rules in a separate `BRIEF_RULES.md` file beside `LOCAL.md`, where any top-level `- `
+bullet is copied and kept out of the orchestrator's start context; `## Default repo only` sections
+in `BRIEF_RULES.md` apply only to the default repository). If your default branch is not `main`,
+add one:
 
     - Briefs also carry: the default branch is <yours>; read origin/main as origin/<yours>.
 
-If you changed anything, commit it:
+If you changed or added anything, stage and commit it:
 
-    git -C <checkout>/.orchestrator/state commit -am "LOCAL.md: my settings"
+    git -C <checkout>/.orchestrator/state add -A && git -C <checkout>/.orchestrator/state commit -m "LOCAL.md: my settings"
 
 An agent following this guide stops here and hands over to the owner.
 
@@ -169,12 +171,14 @@ result by files plus a decision row; pre-approve pushing the branch." It asks wh
 close-out items to pre-approve, how the result reaches you), then, from the state folder, with
 `board.py` standing for `python3 <kit>/board.py`:
 
-1. adds the row: `board.py row orc-12 "kind=issue-bound; result: files" 'worktree=`.claude/worktrees/orc-12`' issues=#12 state=running`;
+1. adds the row: ``board.py row orc-12 "kind=issue-bound; result: files" 'worktree=`.claude/worktrees/orc-12`' issues=#12 state=running``;
 2. writes a draft from `BRIEF_TEMPLATE.md`, outside the state folder, and fills each `<...>`;
    `board.py brief orc-12 --from <draft> --out briefs/orc-12.md` then fills each `{...}` and
    warns about any `<...>` left;
 3. launches it: `board.py launch orc-12 --brief briefs/orc-12.md -w`, with `--dry-run` first to
-   print the exact command and start nothing (or `--agent agy` / `--agent copilot` inside Herdr);
+   print the exact command and start nothing (inside Herdr, `--agent agy` or `--agent copilot`
+   launches a non-Claude row once `LOCAL.md` enables that vendor and the row's `model=` cell names
+   its model);
 4. waits for the worker's one-line reply (or `UPDATE` inbox entry), which confirms it read the
    brief.
 

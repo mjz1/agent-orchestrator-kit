@@ -53,26 +53,26 @@ Next decision number: D3
 
 | # | Session | Question | Asked |
 |---|---|---|---|
-| D1 | `orc-10-cld` | Merge PR #412 now or wait? | 2026-12-10 07:00 |
+| D1 | `orc-10-cld` | Merge PR #101 now or wait? | 2026-12-10 07:00 |
 | D2 | `orc-20-agy` | Run array \\| or smoke test? | 2026-12-09 10:00 |
 
 ## Active
 
 | Session | Kind | Model / effort | Worktree / branch | Issues / PRs | Handoff | State | Waits on | In contact with | Jobs (ID, output) | Next action | Session id | PRs owned |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `orc-10-cld` | issue-bound | Opus / high | `.claude/worktrees/10`; `fix/a` | #10, PR #412 | active/a.md | waiting-merge since 2026-12-10 07:00 | owner: D1 | — | — | Merge #412 | id-10 | #412 open head abc1234 approved bot1 |
-| `orc-20-agy` | issue-bound | agy gemini-4-neon xhigh | `.claude/worktrees/20`; `feat/b` | #20, PR #419 | active/b.md | blocked since 2026-12-09 10:00; past 400k | owner: D2 | — | — | Relay D2 (435k tokens) | id-20 | #419 draft head def5678 |
-| `orc-30-cld` | issue-bound | Opus / medium | `.claude/worktrees/30`; `fix/c` | #30, PR #421 | none | blocked since 2026-12-09 16:00 | upstream #408 | — | — | Rebase after #408 | id-30 | #421 open head 111222a failing |
-| `orc-40-agy` | issue-bound | agy gemini-4-neon high | `.claude/worktrees/40`; `fix/d` | #40, PR #415 | none | waiting-review since 2026-12-09 18:00 | reviewer1 | — | — | Address comments | id-40 | #415 open head 333444b changes requested reviewer1 |
-| `orc-50` | issue-bound | Opus / medium | `.claude/worktrees/50`; `feat/e` | #50, PR #434 | none | running since 2026-12-10 09:20; 418k ctx | Slurm job 9181990 | — | slurm 9181990 -> out.log | Inspect peak mem | id-50 | #434 open head 555666c |
-| `orc-60-cld` | issue-bound | Opus / medium | `.claude/worktrees/60`; `old/f` | #60, PR #399 | active/f.md | stopped (node a; 2026-12-07 10:00) | reviewer2 | — | — | Wake later | id-60 | #399 open head 777888d |
-| `orc-70-agy` | issue-bound | agy gemini-4-neon xhigh | `.claude/worktrees/70`; `old/g` | #70, PR #408 | active/g.md | stopped (2026-12-08 10:00) | owner merge of #408 | — | — | Retire after merge | id-70 | #407 merged; #408 open head 999000e approved bot1 |
+| `orc-10-cld` | issue-bound | Opus / high | `.claude/worktrees/10`; `fix/a` | #10, PR #101 | active/a.md | waiting-merge since 2026-12-10 07:00 | owner: D1 | — | — | Merge #101 | id-10 | #101 open head abc1234 approved bot1 |
+| `orc-20-agy` | issue-bound | agy gemini-4-neon xhigh | `.claude/worktrees/20`; `feat/b` | #20, PR #102 | active/b.md | blocked since 2026-12-09 10:00; past 400k | owner: D2 | — | — | Relay D2 (435k tokens) | id-20 | #102 draft head def5678 |
+| `orc-30-cld` | issue-bound | Opus / medium | `.claude/worktrees/30`; `fix/c` | #30, PR #103 | none | blocked since 2026-12-09 16:00 | upstream #107 | — | — | Rebase after #107 | id-30 | #103 open head 111222a failing |
+| `orc-40-agy` | issue-bound | agy gemini-4-neon high | `.claude/worktrees/40`; `fix/d` | #40, PR #104 | none | waiting-review since 2026-12-09 18:00 | reviewer1 | — | — | Address comments | id-40 | #104 open head 333444b changes requested reviewer1 |
+| `orc-50` | issue-bound | Opus / medium | `.claude/worktrees/50`; `feat/e` | #50, PR #105 | none | running since 2026-12-10 09:20; 418k ctx | Slurm job 12345 | — | slurm 12345 -> out.log | Inspect peak mem | id-50 | #105 open head 555666c |
+| `orc-60-cld` | issue-bound | Opus / medium | `.claude/worktrees/60`; `old/f` | #60, PR #106 | active/f.md | stopped (node a; 2026-12-07 10:00) | reviewer2 | — | — | Wake later | id-60 | #106 open head 777888d |
+| `orc-70-agy` | issue-bound | agy gemini-4-neon xhigh | `.claude/worktrees/70`; `old/g` | #70, PR #107 | active/g.md | stopped (2026-12-08 10:00) | owner merge of #107 | — | — | Retire after merge | id-70 | #100 merged; #107 open head 999000e approved bot1 |
 
 ## Watching
 
 | Item | Condition | Action when met | Added |
 |---|---|---|---|
-| PR #408 merge | PR #408 merges | wake 30-cld | 2026-12-08 |
+| PR #107 merge | PR #107 merges | wake 30-cld | 2026-12-08 |
 """
 
 
@@ -129,10 +129,10 @@ class TestRender(unittest.TestCase):
             self.assertNotIn(noisy, text)
         self.assertIn("[435k]", text)
         self.assertIn("[418k]", text)
-        self.assertIn("#412 approved", text)
-        self.assertIn("#421 failing", text)
-        self.assertIn("#415 changes req", text)
-        self.assertNotIn("job 9181990  Slurm job 9181990", text)
+        self.assertIn("#101 approved", text)
+        self.assertIn("#103 failing", text)
+        self.assertIn("#104 changes req", text)
+        self.assertNotIn("job 12345  Slurm job 12345", text)
 
     def test_ages_advance_when_clock_advances(self):
         t0 = datetime.datetime(2026, 12, 10, 10, 0)
@@ -226,6 +226,24 @@ class TestRender(unittest.TestCase):
             text = "\n".join(board_view.spans_plain(e["spans"]) for e in entries)
             self.assertIn(must_have, text, flt)
             self.assertNotIn(must_not, text, flt)
+        cop_board = (
+            "# Board\n\n## Waiting on owner\n\n| # | Session | Question | Asked |\n|---|---|---|---|\n\n"
+            "## Active\n\n| Session | Model / effort | State |\n|---|---|---|\n"
+            "| `orc-80-cop` | copilot gpt-6.2-sol high | running |\n"
+            "| `orc-81` | copilot gpt-6.2-sol | running |\n"
+            "| `orc-10-cld` | Opus / high | running |\n\n"
+            "## Watching\n\n| Item | Condition |\n|---|---|\n"
+        )
+        cop_txt = "\n".join(board_view.spans_plain(e["spans"])
+                            for e in board_view.render_entries(cop_board, 80, flt="copilot", now=self.now))
+        self.assertIn("80-cop", cop_txt)
+        self.assertIn("81 (cop)", cop_txt)
+        self.assertNotIn("10-cld", cop_txt)
+        cld_txt = "\n".join(board_view.spans_plain(e["spans"])
+                            for e in board_view.render_entries(cop_board, 80, flt="claude", now=self.now))
+        self.assertIn("10-cld", cld_txt)
+        self.assertNotIn("80-cop", cld_txt)
+        self.assertNotIn("81", cld_txt)
         folded = board_view.render_entries(
             RICH_BOARD, 80, folds={"decisions", "stopped", "watching"}, now=self.now
         )
@@ -249,19 +267,19 @@ class TestRender(unittest.TestCase):
         kprs = data["known_prs"]
         d_text = "\n".join(board_view.spans_plain(s) for s in board_view.build_detail_lines(
             data["decisions"][0], 80, repo_url=data["default_repo_url"], known_prs=kprs))
-        self.assertIn("Merge PR #412 now or wait?", d_text)
+        self.assertIn("Merge PR #101 now or wait?", d_text)
         self.assertIn("fix/a", d_text)
-        self.assertIn("https://github.com/example/project/pull/412", d_text)
+        self.assertIn("https://github.com/example/project/pull/101", d_text)
         a_text = "\n".join(board_view.spans_plain(s) for s in board_view.build_detail_lines(
             data["active"][4], 80, repo_url=data["default_repo_url"], known_prs=kprs))
-        self.assertIn("slurm 9181990", a_text)
+        self.assertIn("slurm 12345", a_text)
         self.assertIn("[418k]", a_text)
         self.assertIn("https://github.com/example/project/issues/50", a_text)
-        self.assertIn("https://github.com/example/project/pull/434", a_text)
+        self.assertIn("https://github.com/example/project/pull/105", a_text)
         w_text = "\n".join(board_view.spans_plain(s) for s in board_view.build_detail_lines(
             data["watching"][0], 80, repo_url=data["default_repo_url"], known_prs=kprs))
         self.assertIn("wake 30-cld", w_text)
-        self.assertIn("https://github.com/example/project/pull/408", w_text)
+        self.assertIn("https://github.com/example/project/pull/107", w_text)
 
     def test_repo_url_normalization_credentials_ports_and_worktree_gitdir(self):
         self.assertEqual(board_view.normalize_repo_url("git@github.com:org/repo.git"),
@@ -299,7 +317,7 @@ class TestRender(unittest.TestCase):
             self.assertEqual(board_view.detect_repo_url(str(state / "BOARD.md")),
                              "https://github.com/acme/atlas")
 
-    def test_per_row_worktree_repo_prefix_and_blue_links(self):
+    def test_repos_table_bare_refs_stay_default_and_named_refs_link_per_repo(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             main_co = root / "atlas"
@@ -310,16 +328,23 @@ class TestRender(unittest.TestCase):
             (other_co / ".git" / "config").write_text('[remote "origin"]\n\turl = git@github.com:acme/toolkit.git\n')
             state = root / "state"
             state.mkdir()
-            (state / "LOCAL.md").write_text("- Main checkout: `%s`\n" % main_co)
+            (state / "LOCAL.md").write_text(
+                "- GitHub organization: acme\n\n"
+                "## Repos\n\n"
+                "| Name | Checkout | GitHub | Notes |\n"
+                "|---|---|---|---|\n"
+                "| atlas | `%s` | acme/atlas | default |\n"
+                "| toolkit | `%s` | | from organization |\n" % (main_co, other_co)
+            )
             btxt = (
                 "# Board\n\n## Waiting on owner\n\n"
                 "| # | Session | Question | Asked |\n|---|---|---|---|\n"
-                "| D1 | `orc-2-agy` | Merge PR #99 (see ext/lib#5)? | 2026-12-10 09:00 |\n\n"
+                "| D1 | `orc-2-agy` | Merge PR toolkit#99 after #99 (see ext/lib#5)? | 2026-12-10 09:00 |\n\n"
                 "## Active\n\n"
-                "| Session | Worktree / branch | State | Waits on | Next action | PRs owned |\n"
-                "|---|---|---|---|---|---|\n"
-                "| `orc-1-cld` | `%s`; `main` | running | — | Fix #99 | #412 open head aaa approved |\n"
-                "| `orc-2-agy` | `%s`; `fix/tk` | waiting-merge | owner: D1 (#99) | Merge #99 | #99 open head bbb approved |\n\n"
+                "| Session | Worktree / branch | State | Waits on | Next action | PRs owned | Repo |\n"
+                "|---|---|---|---|---|---|---|\n"
+                "| `orc-1-cld` | `%s`; `main` | running | — | Fix #99 | #101 open head aaa approved | — |\n"
+                "| `orc-2-agy` | `%s`; `fix/tk` | waiting-merge | owner: D1 (#99) | Merge toolkit#99 | toolkit#99 open head bbb approved | toolkit |\n\n"
                 "## Watching\n\n"
                 "| Item | Condition | Action when met | Added |\n|---|---|---|---|\n"
                 "| ext/lib#5 release | tagged | bump | 2026-12-09 |\n"
@@ -333,21 +358,23 @@ class TestRender(unittest.TestCase):
                  "--board", str(bpath), "--color", "--links", "--width", "90"],
                 env=env,
             ).decode("utf-8")
-            self.assertIn("\033[94m#412\033[0m", colored)
-            self.assertNotIn("acme/atlas#412", colored)
-            self.assertIn("\033[94macme/toolkit#99\033[0m", colored)
+            self.assertIn("\033[94m#101\033[0m", colored)
+            self.assertNotIn("acme/atlas#101", colored)
+            self.assertIn("\033[94mtoolkit#99\033[0m", colored)
             self.assertIn("\033[94mext/lib#5\033[0m", colored)
-            self.assertNotIn("acme/toolkitext/lib#5", colored)
-            # Cross-repo collision check: #99 in atlas stays /issues/99, #99 in toolkit is /pull/99
+            # Bare #99 (even on orc-2-agy's row and D1!) always links to default repo atlas/issues/99;
+            # toolkit#99 links to acme/toolkit/pull/99.
             self.assertIn("\033]8;;https://github.com/acme/atlas/issues/99\033\\", colored)
+            self.assertNotIn("https://github.com/acme/toolkit/issues/99", colored)
             self.assertIn("\033]8;;https://github.com/acme/toolkit/pull/99\033\\", colored)
-            self.assertIn("\033]8;;https://github.com/acme/atlas/pull/412\033\\", colored)
+            self.assertIn("\033]8;;https://github.com/acme/atlas/pull/101\033\\", colored)
             self.assertIn("\033]8;;https://github.com/ext/lib/issues/5\033\\", colored)
             parsed = board_view.annotate_row_repos(board_view.parse_board(btxt), board_path=str(bpath))
             det = "\n".join(board_view.spans_plain(s) for s in board_view.build_detail_lines(
                 parsed["active"][1], 90, repo_url=parsed["default_repo_url"],
-                known_prs=parsed["known_prs"]))
+                known_prs=parsed["known_prs"], repo_urls=parsed["repo_urls"]))
             self.assertIn("https://github.com/acme/toolkit/pull/99", det)
+            self.assertIn("https://github.com/acme/atlas/issues/99", det)
             self.assertIn("https://github.com/ext/lib/issues/5", det)
             nl = subprocess.check_output(
                 [sys.executable, "-I", str(KIT / "board_view.py"),
@@ -966,8 +993,8 @@ class TestRender(unittest.TestCase):
                 env=env,
             ).decode("utf-8")
             self.assertIn("\033[1;33m", linked)
-            self.assertIn("\033[94m#412\033[0m", linked)
-            self.assertIn("\033]8;;https://github.com/acme/atlas/pull/412\033\\", linked)
+            self.assertIn("\033[94m#101\033[0m", linked)
+            self.assertIn("\033]8;;https://github.com/acme/atlas/pull/101\033\\", linked)
             plain = subprocess.check_output(
                 [sys.executable, "-I", str(KIT / "board_view.py"),
                  "--board", str(bpath), "--plain",
@@ -984,7 +1011,7 @@ class TestRender(unittest.TestCase):
                 env=dict(env, NO_COLOR="1"),
             ).decode("utf-8")
             self.assertNotIn("\033[", nc)
-            self.assertIn("\033]8;;https://github.com/acme/atlas/pull/412\033\\", nc)
+            self.assertIn("\033]8;;https://github.com/acme/atlas/pull/101\033\\", nc)
             for bad_args in (["--filter", "bogus"], ["--width", "0"], ["--repo-url", "not-a-url"]):
                 res = subprocess.run(
                     [sys.executable, "-I", str(KIT / "board_view.py"), "--board", str(bpath)] + bad_args,
@@ -1129,7 +1156,7 @@ class TestRun(unittest.TestCase):
             self.assertIn(b"2-14/", out)
             self.assertIn(b"INSPECT", out)
             self.assertIn(b"Links:", out)
-            self.assertIn(b"https://github.com/acme/atlas/pull/412", out)
+            self.assertIn(b"https://github.com/acme/atlas/pull/101", out)
             self.assertIn(b"click or s", out)
             self.assertIn(b"click or w", out)
             self.assertIn(b"BOARD VIEW KEYS", out)

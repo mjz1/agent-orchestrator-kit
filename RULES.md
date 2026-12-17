@@ -80,12 +80,13 @@ the brief wins.
 ## Pre-push reviews
 
 Before the push that opens a pull request, and before each later push to it, run fresh, read-only
-reviews through `<kit>/bin/review`, neither given your reasoning or your conclusion: by default
-two (one by your own vendor and one by another — for example one `claude`, one `agy`, or
-`copilot`), or the single-vendor / multi-vendor pair your owner's rules set. Fix what a review
-finds blocking before pushing, or say why not; name each review's verdict in the PR body and in
-your report. Never push before the required reviews have run. The push still needs its own
-go-ahead unless pre-approved.
+reviews through `<kit>/bin/review`, neither given your reasoning or your conclusion: when a second
+vendor CLI (`agy` or `copilot`) is installed, run two (one by your own vendor and one by another —
+for example one `claude`, one `agy` or `copilot`); on a Claude-only setup with no second vendor
+CLI installed, run one fresh `--vendor claude` review unless your owner's rules configure another
+policy. Fix what a review finds blocking before pushing, or say why not; name each review's verdict
+in the PR body and in your report. Never push before the required reviews have run. The push still
+needs its own go-ahead unless pre-approved.
 
 This is the default for work that pushes code or docs. Your owner's rules (`BRIEF_RULES.md` or
 `LOCAL.md`, copied into your brief) may set the vendors, models and efforts, exemptions (such as a

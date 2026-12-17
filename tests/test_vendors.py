@@ -118,13 +118,13 @@ class TestNameSuffix(unittest.TestCase):
         for name, vendor in (("orc-x-cld", "claude"), ("orc-x-cld-2", "claude"),
                              ("orc-x-agy", "agy"), ("orc-x-agy-12", "agy"),
                              ("orc-x-cop", "copilot"), ("orc-x-cop-3", "copilot"),
-                             ("orc-769", None), ("orc-x-cldx", None), ("orc-x-copx", None),
+                             ("orc-42", None), ("orc-x-cldx", None), ("orc-x-copx", None),
                              ("orc-x-cld-2a", None), ("orc-cld-x", None)):
             self.assertEqual(vendors.name_vendor(name), vendor, name)
 
     def test_name_for(self):
-        for name, vendor, want in (("orc-769", "claude", "orc-769-cld"),
-                                   ("orc-769", "copilot", "orc-769-cop"),
+        for name, vendor, want in (("orc-42", "claude", "orc-42-cld"),
+                                   ("orc-42", "copilot", "orc-42-cop"),
                                    ("orc-x-agy-2", "claude", "orc-x-cld-2"),
                                    ("orc-x-agy-2", "copilot", "orc-x-cop-2"),
                                    ("orc-x-cop", "agy", "orc-x-agy"),

@@ -58,7 +58,7 @@ import unicodedata
 
 ORDER = ["blocked", "waiting-merge", "waiting-review", "running", "idle", "stopped"]
 NONE = ("", "—", "-", "none", "none yet")
-FILTERS = ("all", "you", "live", "agy", "claude")
+FILTERS = ("all", "you", "live", "agy", "claude", "copilot")
 
 # Plain-English section titles and subtle 16-colour styles (colour is never the sole signal).
 STATE_HEAD = {
@@ -95,9 +95,12 @@ OSC8_CLOSE = "\033]8;;\033\\"
 
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _TS_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2}))?\b")
-_VENDOR_SUFFIX_RE = re.compile(r"-(cld|agy)(-\d+)?\Z")
+_VENDOR_SUFFIX_RE = re.compile(r"-(cld|agy|cop)(-\d+)?\Z")
 _PR_NUM_RE = re.compile(r"#(\d+)")
-_PR_LIST_RE = re.compile(r"\bPRs?\s+((?:#\d+(?:\s*(?:and|&|,)\s*|\s+)?)+)", re.I)
+_PR_LIST_RE = re.compile(
+    r"\bPRs?\s+((?:(?:[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)?#\d+(?:\s*(?:and|&|,)\s*|\s+)?)+)",
+    re.I,
+)
 _JOB_ID_RE = re.compile(r"\b(\d{5,})\b")
 _STATE_CTX_RE = re.compile(
     r"(?:past|over|>=?)\s*400k\b|context\s+(?:limit|full|high)|"
@@ -110,12 +113,14 @@ _TEXT_CTX_RE = re.compile(
     r"context\s+(?:limit|full)",
     re.I,
 )
-_CHECKOUT_LINE_RE = re.compile(r"^-\s+[^:\n]*checkout\s*:\s*`([^`]+)`", re.I | re.M)
+_CHECKOUT_LINE_RE = re.compile(r"^-\s+[^:\n]*checkout\s*:\s*`?([^`\n]+?)`?\s*$", re.I | re.M)
+_ORG_LINE_RE = re.compile(r"^-\s+GitHub organization\s*:\s*`?([^`\n]+?)`?\s*$", re.I | re.M)
+_NOT_REPO_NAMES = frozenset(("pr", "prs", "issue", "issues"))
 _LINK_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_./-])(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)|#(\d+))\b"
+    r"(?<![A-Za-z0-9_./-])(?:([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)#(\d+)|#(\d+))\b"
 )
 _PR_PREFIX_RE = re.compile(
-    r"\bPRs?\s+(?:(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#\d+(?:\s*(?:and|&|,)\s*|\s+))*\Z",
+    r"\bPRs?\s+(?:(?:[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)?#\d+(?:\s*(?:and|&|,)\s*|\s+))*\Z",
     re.I,
 )
 _BACKTICK_RE = re.compile(r"`([^`]+)`")
@@ -312,17 +317,19 @@ def short_session(session):
 
 
 def parse_vendor(session, model_cell):
-    """Return ('agy'|'claude'|'', base_name, suffix_text)."""
+    """Return ('agy'|'claude'|'copilot'|'', base_name, suffix_text)."""
     short = short_session(session)
     m = _VENDOR_SUFFIX_RE.search(short)
     suffix = m.group(0) if m else ""
     base = short[:m.start()] if m else short
     if m:
-        return ("agy" if m.group(1) == "agy" else "claude"), base, suffix
+        v = "agy" if m.group(1) == "agy" else ("copilot" if m.group(1) == "cop" else "claude")
+        return v, base, suffix
     raw = plain(model_cell)
     if raw and raw.lower() not in NONE:
         first = unicodedata.normalize("NFKC", raw.split()[0]).lower().strip("`*_")
-        return ("agy" if first == "agy" else "claude"), base, ""
+        v = "agy" if first == "agy" else ("copilot" if first == "copilot" else "claude")
+        return v, base, ""
     return "", base, ""
 
 
@@ -344,20 +351,30 @@ def context_warning(row):
     return "400k" if found_generic else ""
 
 
+def _clean_ref_prefix(prefix):
+    if not prefix:
+        return ""
+    if "/" not in prefix and prefix.lower() in _NOT_REPO_NAMES:
+        return ""
+    return prefix
+
+
 def parse_prs(row):
     """Parse PRs owned (or PR #N fallback in Issues / PRs) into structured PR dicts."""
     cell = plain(row.get("PRs owned", ""))
     if cell and cell.lower() not in NONE:
-        nums = []
-        for n in _PR_NUM_RE.findall(cell):
-            if n not in nums:
-                nums.append(n)
+        matches = list(_LINK_TOKEN_RE.finditer(cell))
+        seen = []
         out = []
-        for n in nums:
-            start = re.search(r"#%s\b" % re.escape(n), cell)
-            rest = cell[start.end():] if start else ""
-            stop = rest.find("#")
-            seg = (rest[:stop] if stop >= 0 else rest).lower()
+        for idx, m in enumerate(matches):
+            pref = _clean_ref_prefix(m.group(1) or "")
+            n = m.group(2) if m.group(1) else m.group(3)
+            key_pair = (pref.lower(), n)
+            if key_pair in seen:
+                continue
+            seen.append(key_pair)
+            next_start = matches[idx + 1].start() if idx + 1 < len(matches) else len(cell)
+            seg = cell[m.end():next_start].lower()
             if "merged" in seg:
                 pstate = "merged"
             elif "closed" in seg:
@@ -374,18 +391,23 @@ def parse_prs(row):
                 pstatus = "ok"
             else:
                 pstatus = ""
-            out.append({"num": n, "state": pstate, "status": pstatus})
+            out.append({"num": n, "prefix": pref, "state": pstate, "status": pstatus})
         out.sort(key=lambda p: 1 if p["state"] in ("merged", "closed") else 0)
         return out
     issues = plain(row.get("Issues / PRs", ""))
     if issues and issues.lower() not in NONE:
         found = []
+        seen = []
         for m in _PR_LIST_RE.finditer(issues):
-            for n in _PR_NUM_RE.findall(m.group(1)):
-                if n not in found:
-                    found.append(n)
+            for rm in _LINK_TOKEN_RE.finditer(m.group(1)):
+                pref = _clean_ref_prefix(rm.group(1) or "")
+                n = rm.group(2) if rm.group(1) else rm.group(3)
+                key_pair = (pref.lower(), n)
+                if key_pair not in seen:
+                    seen.append(key_pair)
+                    found.append({"num": n, "prefix": pref, "state": "ref", "status": ""})
         if found:
-            return [{"num": n, "state": "ref", "status": ""} for n in found]
+            return found
     return []
 
 
@@ -607,24 +629,83 @@ def read_git_origin(checkout_dir):
     return None
 
 
-def detect_checkout(board_path):
-    """Read the main checkout path from LOCAL.md beside BOARD_PATH, else None."""
+def _blank_cell(cell):
+    v = (cell or "").strip().strip("`").strip()
+    return "" if v in ("—", "-", "none") else v
+
+
+def parse_local_repos(board_path):
+    """Read LOCAL.md beside BOARD_PATH (Main checkout, GitHub organization, and ## Repos table)."""
+    info = {"main_checkout": None, "default_url": None, "repo_urls": {}}
     if not board_path:
-        return None
+        return info
     local_md = os.path.join(os.path.dirname(os.path.abspath(board_path)), "LOCAL.md")
     try:
         with open(local_md, encoding="utf-8", errors="replace") as fh:
             text = fh.read()
     except OSError:
-        return None
-    m = _CHECKOUT_LINE_RE.search(text)
-    return os.path.expanduser(m.group(1).strip()) if m else None
+        return info
+    m_co = _CHECKOUT_LINE_RE.search(text)
+    line_co = os.path.expanduser(_blank_cell(m_co.group(1))) if m_co else ""
+    line_co = line_co or None
+    m_org = _ORG_LINE_RE.search(text)
+    org = _blank_cell(m_org.group(1)) if m_org else ""
+    lines = [l.rstrip() for l in text.splitlines()]
+    if "## Repos" in lines:
+        start = lines.index("## Repos") + 1
+        end = next((i for i in range(start, len(lines)) if lines[i].startswith("## ")), len(lines))
+        first = next((i for i in range(start, end) if lines[i].startswith("|")), None)
+        if first is not None and first + 1 < end and lines[first + 1].startswith("|---"):
+            hdr = [n.strip().lower() for n in split_row(lines[first])]
+            if "name" in hdr:
+                rows = []
+                for line in lines[first + 2:end]:
+                    if not line.startswith("|"):
+                        break
+                    rows.append(split_row(line))
+                col = lambda c, title: _blank_cell(
+                    c[hdr.index(title)] if title in hdr and hdr.index(title) < len(c) else ""
+                )
+                parsed_rows = []
+                for c in rows:
+                    rname = col(c, "name")
+                    if not rname or rname.lower() in _NOT_REPO_NAMES:
+                        continue
+                    rco = col(c, "checkout")
+                    rco = os.path.expanduser(rco) if rco else ""
+                    rgh = col(c, "github") or (("%s/%s" % (org, rname)) if org else "")
+                    parsed_rows.append([rname, rco, rgh])
+                if parsed_rows:
+                    if not parsed_rows[0][1] and line_co:
+                        parsed_rows[0][1] = line_co
+                    for idx, (rname, rco, rgh) in enumerate(parsed_rows):
+                        rurl = None
+                        if rgh and "/" in rgh and "://" not in rgh:
+                            rurl = normalize_repo_url("https://github.com/" + rgh)
+                        if not rurl and rco:
+                            rurl = normalize_repo_url(read_git_origin(rco))
+                        if idx == 0:
+                            info["main_checkout"] = rco or None
+                            info["default_url"] = rurl
+                        if rurl:
+                            info["repo_urls"][rname.lower()] = rurl
+                            rslug = repo_slug(rurl)
+                            if rslug:
+                                info["repo_urls"][rslug.lower()] = rurl
+                    return info
+    info["main_checkout"] = line_co
+    info["default_url"] = normalize_repo_url(read_git_origin(line_co)) if line_co else None
+    return info
+
+
+def detect_checkout(board_path):
+    """Read the default checkout path from LOCAL.md beside BOARD_PATH, else None."""
+    return parse_local_repos(board_path)["main_checkout"]
 
 
 def detect_repo_url(board_path):
     """Auto-detect https://<host>/<org>/<repo> from LOCAL.md beside BOARD_PATH, else None."""
-    co = detect_checkout(board_path)
-    return normalize_repo_url(read_git_origin(co)) if co else None
+    return parse_local_repos(board_path)["default_url"]
 
 
 def repo_slug(repo_url):
@@ -675,65 +756,93 @@ def detect_row_repo(worktree_cell, main_checkout=None, default_repo_url=None, ca
     return found or default_repo_url
 
 
+def _ref_slug(prefix, def_slug, repo_urls):
+    p = _clean_ref_prefix(prefix)
+    if not p:
+        return def_slug
+    mapped = (repo_urls or {}).get(p.lower())
+    if mapped:
+        return repo_slug(mapped).lower() or p.lower()
+    if "/" in p:
+        return p.lower()
+    return ""
+
+
 def collect_known_prs(data):
     """Set of (repo_slug_lower, num) pairs for PRs seen in PRs owned or 'PR #N' text."""
     prs = set()
     def_slug = repo_slug(data.get("default_repo_url")).lower()
+    repo_urls = data.get("repo_urls") or {}
+
+    def _scan_text(txt):
+        for m in _PR_LIST_RE.finditer(txt or ""):
+            for rm in _LINK_TOKEN_RE.finditer(m.group(1)):
+                pref = rm.group(1) or ""
+                n = rm.group(2) if rm.group(1) else rm.group(3)
+                slug = _ref_slug(pref, def_slug, repo_urls)
+                if slug or not _clean_ref_prefix(pref):
+                    prs.add((slug, n))
+
     for a in data["active"]:
-        slug = repo_slug(a.get("repo_url")).lower() or def_slug
         for p in a["prs"]:
-            prs.add((slug, p["num"]))
+            slug = _ref_slug(p.get("prefix", ""), def_slug, repo_urls)
+            if slug or not p.get("prefix"):
+                prs.add((slug, p["num"]))
         for col in ("Issues / PRs", "Waits on", "Next action"):
-            for m in _PR_LIST_RE.finditer(a["raw"].get(col, "")):
-                for n in _PR_NUM_RE.findall(m.group(1)):
-                    prs.add((slug, n))
+            _scan_text(a["raw"].get(col, ""))
     for d in data["decisions"]:
-        slug = repo_slug(d.get("repo_url")).lower() or def_slug
-        for m in _PR_LIST_RE.finditer(d["question"]):
-            for n in _PR_NUM_RE.findall(m.group(1)):
-                prs.add((slug, n))
+        _scan_text(d["question"])
     for w in data["watching"]:
-        slug = repo_slug(w.get("repo_url")).lower() or def_slug
         for txt in (w["item"], w["condition"], w["action"]):
-            for m in _PR_LIST_RE.finditer(txt):
-                for n in _PR_NUM_RE.findall(m.group(1)):
-                    prs.add((slug, n))
+            _scan_text(txt)
     return prs
 
 
 def annotate_row_repos(data, board_path=None, default_repo_url=None, main_checkout=None):
-    """Attach repo_url, repo_prefix ('org/repo' when non-default), and known_prs to DATA."""
-    main_co = main_checkout if main_checkout is not None else (detect_checkout(board_path) if board_path else None)
-    def_url = default_repo_url or (normalize_repo_url(read_git_origin(main_co)) if main_co else None)
-    def_slug = repo_slug(def_url)
-    cache = {}
+    """Attach default repo_url, LOCAL.md repo_urls map, and known_prs to DATA.
+
+    Consistent with board.py and BOARD.template.md, a bare '#N' always refers to the default
+    repository; 'repo#N' (from LOCAL.md's ## Repos table) or 'org/repo#N' names another repository.
+    """
+    repos_info = parse_local_repos(board_path)
+    main_co = main_checkout if main_checkout is not None else repos_info["main_checkout"]
+    def_url = default_repo_url or repos_info["default_url"] or (
+        normalize_repo_url(read_git_origin(main_co)) if main_co else None
+    )
+    repo_urls = dict(repos_info["repo_urls"])
+    if def_url:
+        dslug = repo_slug(def_url)
+        if dslug:
+            repo_urls.setdefault(dslug.lower(), def_url)
     for a in data["active"]:
-        r_url = detect_row_repo(a["raw"].get("Worktree / branch", ""), main_co, def_url, cache)
-        r_slug = repo_slug(r_url)
-        a["repo_url"] = r_url
-        a["repo_prefix"] = r_slug if (r_slug and def_slug and r_slug.lower() != def_slug.lower()) else ""
+        a["repo_url"] = def_url
+        a["repo_prefix"] = ""
     for d in data["decisions"]:
-        linked = d.get("linked")
-        if linked:
-            d["repo_url"] = linked.get("repo_url") or def_url
-            d["repo_prefix"] = linked.get("repo_prefix", "")
-        else:
-            d["repo_url"] = def_url
-            d["repo_prefix"] = ""
+        d["repo_url"] = def_url
+        d["repo_prefix"] = ""
     for w in data["watching"]:
         w["repo_url"] = def_url
         w["repo_prefix"] = ""
     data["default_repo_url"] = def_url
+    data["repo_urls"] = repo_urls
     data["known_prs"] = collect_known_prs(data)
     return data
 
 
-def resolve_ref_url(explicit_slug, num, row_repo, known_prs=None, is_pr=False):
+def resolve_ref_url(explicit_slug, num, row_repo, known_prs=None, is_pr=False, repo_urls=None):
     """Build https://<host>/<org>/<repo>/(pull|issues)/<num> for a reference, or None."""
-    if explicit_slug:
-        host = repo_host(row_repo)
-        target = "%s/%s" % (host, explicit_slug)
-        slug_key = explicit_slug.lower()
+    pref = _clean_ref_prefix(explicit_slug or "")
+    if pref:
+        mapped = (repo_urls or {}).get(pref.lower())
+        if mapped:
+            target = mapped
+            slug_key = repo_slug(mapped).lower() or pref.lower()
+        elif "/" in pref:
+            host = repo_host(row_repo)
+            target = "%s/%s" % (host, pref)
+            slug_key = pref.lower()
+        else:
+            return None
     elif row_repo:
         target = row_repo
         slug_key = repo_slug(row_repo).lower()
@@ -745,17 +854,21 @@ def resolve_ref_url(explicit_slug, num, row_repo, known_prs=None, is_pr=False):
 
 
 def expand_repo_refs(text, repo_prefix=""):
-    """Prefix bare '#N' in TEXT with REPO_PREFIX (leaving explicit 'org/repo#N' untouched)."""
+    """Prefix bare '#N' in TEXT with REPO_PREFIX (leaving explicit 'repo#N' / 'org/repo#N' untouched)."""
     if not repo_prefix or not text:
         return text
 
     def _sub(m):
-        return m.group(0) if m.group(1) else ("%s#%s" % (repo_prefix, m.group(3)))
+        if m.group(1):
+            if "/" not in m.group(1) and m.group(1).lower() in _NOT_REPO_NAMES:
+                return "%s%s#%s" % (m.group(1), repo_prefix, m.group(2))
+            return m.group(0)
+        return "%s#%s" % (repo_prefix, m.group(3))
 
     return _LINK_TOKEN_RE.sub(_sub, text)
 
 
-def style_link_spans(spans, repo_prefix="", repo_url=None, known_prs=None, blue_links=True):
+def style_link_spans(spans, repo_prefix="", repo_url=None, known_prs=None, blue_links=True, repo_urls=None):
     """Expand bare '#N' with REPO_PREFIX, colour clickable links blue, and attach resolved URLs
     BEFORE clipping so truncated '#123…' tokens never produce links to the wrong issue."""
     if not repo_prefix and not blue_links and not repo_url:
@@ -770,14 +883,28 @@ def style_link_spans(spans, repo_prefix="", repo_url=None, known_prs=None, blue_
                 chunk = text[pos:m.start()]
                 out.append((chunk, style, None))
                 prev_text += chunk
-            explicit = m.group(1)
-            num = m.group(2) if explicit else m.group(3)
-            is_pr = bool(_PR_PREFIX_RE.search(prev_text))
-            if explicit:
-                tok = m.group(0)
+            raw_explicit = m.group(1)
+            num = m.group(2) if raw_explicit else m.group(3)
+            if raw_explicit and "/" not in raw_explicit and raw_explicit.lower() in _NOT_REPO_NAMES:
+                out.append((raw_explicit, style, None))
+                prev_text += raw_explicit
+                explicit = None
+                is_pr = raw_explicit.lower().startswith("pr")
+                base_tok = "#" + num
             else:
-                tok = ("%s#%s" % (repo_prefix, num)) if repo_prefix else m.group(0)
-            url = resolve_ref_url(explicit, num, repo_url, known_prs=known_prs, is_pr=is_pr)
+                explicit = raw_explicit
+                is_pr = bool(_PR_PREFIX_RE.search(prev_text))
+                base_tok = m.group(0)
+            if explicit and "/" not in explicit and explicit.lower() not in (repo_urls or {}):
+                out.append((base_tok, style, None))
+                prev_text += base_tok
+                pos = m.end()
+                continue
+            if explicit:
+                tok = base_tok
+            else:
+                tok = ("%s#%s" % (repo_prefix, num)) if repo_prefix else base_tok
+            url = resolve_ref_url(explicit, num, repo_url, known_prs=known_prs, is_pr=is_pr, repo_urls=repo_urls)
             out.append((tok, "link" if blue_links else style, url if blue_links else None))
             prev_text += tok
             pos = m.end()
@@ -870,7 +997,7 @@ def filter_board(data, flt):
         return data["decisions"], [a for a in data["active"] if a["needs_you"]], []
     if flt == "live":
         return data["decisions"], [a for a in data["active"] if a["state"] != "stopped"], data["watching"]
-    if flt in ("agy", "claude"):
+    if flt in ("agy", "claude", "copilot"):
         return (
             [d for d in data["decisions"] if d["vendor"] == flt],
             [a for a in data["active"] if a["vendor"] == flt],
@@ -888,6 +1015,8 @@ def _session_spans(item, dimmed=False):
         return ([(base, "normal")] if base else []) + [(suffix, v_style)]
     if vendor == "agy":
         return [(base, "normal"), (" (agy)", "agy")]
+    if vendor == "copilot":
+        return [(base, "normal"), (" (cop)", "dim")]
     return [(base, "normal")]
 
 
@@ -899,7 +1028,7 @@ def _pr_spans(prs, dimmed=False):
     for idx, p in enumerate(shown[:2]):
         if idx:
             out.append(("  ", "normal"))
-        num = "#" + p["num"]
+        num = ("%s#%s" % (p["prefix"], p["num"])) if p.get("prefix") else ("#" + p["num"])
         st, flag = p["state"], p["status"]
         if dimmed:
             out.append((num, "stopped"))
@@ -928,6 +1057,7 @@ def build_view(data, width, done_n=None, flt="all", folds=None, blue_links=True)
     folds = folds or set()
     decs, acts, wtcs = filter_board(data, flt)
     known_prs = data.get("known_prs") or set()
+    repo_urls = data.get("repo_urls") or {}
     out = []
 
     if data.get("error"):
@@ -963,7 +1093,8 @@ def build_view(data, width, done_n=None, flt="all", folds=None, blue_links=True)
             if p_len + 18 <= width:
                 wrapped = _wrap_text(q_text, width - p_len)
                 q_first = style_link_spans(
-                    [(wrapped[0], "normal")], repo_url=d_repo, known_prs=known_prs, blue_links=blue_links
+                    [(wrapped[0], "normal")], repo_url=d_repo, known_prs=known_prs,
+                    blue_links=blue_links, repo_urls=repo_urls,
                 )
                 out.append(line_entry(fit_spans(prefix + q_first, width), item=d))
                 rest = " ".join(wrapped[1:]) if len(wrapped) > 1 else ""
@@ -971,7 +1102,7 @@ def build_view(data, width, done_n=None, flt="all", folds=None, blue_links=True)
                     for wl in _wrap_text(rest, max(10, width - 6)):
                         cont = style_link_spans(
                             [("      " + wl, "normal")], repo_url=d_repo,
-                            known_prs=known_prs, blue_links=blue_links,
+                            known_prs=known_prs, blue_links=blue_links, repo_urls=repo_urls,
                         )
                         out.append(line_entry(fit_spans(cont, width), item=d))
             else:
@@ -980,7 +1111,7 @@ def build_view(data, width, done_n=None, flt="all", folds=None, blue_links=True)
                 for wl in _wrap_text(q_text, max(1, width - len(indent))):
                     cont = style_link_spans(
                         [(indent + wl, "normal")], repo_url=d_repo,
-                        known_prs=known_prs, blue_links=blue_links,
+                        known_prs=known_prs, blue_links=blue_links, repo_urls=repo_urls,
                     )
                     out.append(line_entry(fit_spans(cont, width), item=d))
             out.append(line_entry([("", "normal")]))
@@ -1031,13 +1162,14 @@ def build_view(data, width, done_n=None, flt="all", folds=None, blue_links=True)
                 sp.append(("  ", "normal"))
                 sp.append((tail, tstyle))
             sp = style_link_spans(
-                sp, repo_prefix=rpref, repo_url=r_repo, known_prs=known_prs, blue_links=blue_links
+                sp, repo_prefix=rpref, repo_url=r_repo, known_prs=known_prs,
+                blue_links=blue_links, repo_urls=repo_urls,
             )
             out.append(line_entry(fit_spans(sp, width), item=a))
             if not is_stopped and a["next"]:
                 nsp = [("    next: ", "dim")] + style_link_spans(
                     [(a["next"], "normal")], repo_prefix=rpref, repo_url=r_repo,
-                    known_prs=known_prs, blue_links=blue_links,
+                    known_prs=known_prs, blue_links=blue_links, repo_urls=repo_urls,
                 )
                 out.append(line_entry(fit_spans(nsp, width), item=a))
         out.append(line_entry([("", "normal")]))
@@ -1060,7 +1192,8 @@ def build_view(data, width, done_n=None, flt="all", folds=None, blue_links=True)
                     sp.append((" (%s)" % w["age"], "dim"))
                 if w["condition"]:
                     sp.append((": when " + w["condition"], "dim"))
-                sp = style_link_spans(sp, repo_url=w_repo, known_prs=known_prs, blue_links=blue_links)
+                sp = style_link_spans(sp, repo_url=w_repo, known_prs=known_prs,
+                                      blue_links=blue_links, repo_urls=repo_urls)
                 out.append(line_entry(fit_spans(sp, width), item=w))
 
     if done_n is not None:
@@ -1090,8 +1223,8 @@ def render(text, width, done_count=None):
 # ── Detail & help overlays ────────────────────────────────────────────────────
 
 
-def _item_links(item, repo_url, known_prs=None):
-    """Collect deduplicated (label, full_url) pairs for every #N and org/repo#N in ITEM."""
+def _item_links(item, repo_url, known_prs=None, repo_urls=None):
+    """Collect deduplicated (label, full_url) pairs for every #N, repo#N and org/repo#N in ITEM."""
     if item is None:
         return []
     row_repo = item.get("repo_url") or repo_url
@@ -1118,18 +1251,26 @@ def _item_links(item, repo_url, known_prs=None):
     seen, links = set(), []
     for txt in texts:
         for m in _LINK_TOKEN_RE.finditer(txt or ""):
-            explicit = m.group(1)
-            num = m.group(2) if explicit else m.group(3)
-            is_pr = bool(_PR_PREFIX_RE.search((txt or "")[:m.start()]))
-            url = resolve_ref_url(explicit, num, row_repo, known_prs=known_prs, is_pr=is_pr)
+            raw_explicit = m.group(1)
+            num = m.group(2) if raw_explicit else m.group(3)
+            if raw_explicit and "/" not in raw_explicit and raw_explicit.lower() in _NOT_REPO_NAMES:
+                explicit = None
+                is_pr = raw_explicit.lower().startswith("pr")
+                label = "#" + num
+            else:
+                explicit = raw_explicit
+                is_pr = bool(_PR_PREFIX_RE.search((txt or "")[:m.start()]))
+                label = m.group(0)
+            url = resolve_ref_url(explicit, num, row_repo, known_prs=known_prs,
+                                  is_pr=is_pr, repo_urls=repo_urls)
             if not url or url in seen:
                 continue
             seen.add(url)
-            links.append((m.group(0), url))
+            links.append((label, url))
     return links
 
 
-def build_detail_lines(item, width, repo_url=None, known_prs=None, blue_links=True):
+def build_detail_lines(item, width, repo_url=None, known_prs=None, blue_links=True, repo_urls=None):
     """Render every field of a Decision, Active row, or Watching row, wrapped to WIDTH."""
     width = max(1, width)
     out = []
@@ -1145,17 +1286,17 @@ def build_detail_lines(item, width, repo_url=None, known_prs=None, blue_links=Tr
         val_w = max(8, width - len(lbl))
         wrapped = _wrap_text(value, val_w)
         first = style_link_spans([(wrapped[0], val_style)], repo_url=item_repo,
-                                 known_prs=known_prs, blue_links=blue_links)
+                                 known_prs=known_prs, blue_links=blue_links, repo_urls=repo_urls)
         out.append(fit_spans([(lbl, "dim")] + first, width))
         for cont in wrapped[1:]:
             csp = style_link_spans([(cont, val_style)], repo_url=item_repo,
-                                   known_prs=known_prs, blue_links=blue_links)
+                                   known_prs=known_prs, blue_links=blue_links, repo_urls=repo_urls)
             out.append(fit_spans([(" " * len(lbl), "normal")] + csp, width))
 
     def add_links():
         if not blue_links:
             return
-        links = _item_links(item, repo_url, known_prs)
+        links = _item_links(item, repo_url, known_prs, repo_urls=repo_urls)
         if not links:
             return
         out.append([("", "normal")])
@@ -1205,7 +1346,7 @@ def build_detail_lines(item, width, repo_url=None, known_prs=None, blue_links=Tr
         if item["prs"]:
             pr_sp = style_link_spans(
                 _pr_spans(item["prs"]), repo_prefix=item.get("repo_prefix", ""),
-                repo_url=item_repo, known_prs=known_prs, blue_links=blue_links,
+                repo_url=item_repo, known_prs=known_prs, blue_links=blue_links, repo_urls=repo_urls,
             )
             add_field("PRs", "", raw_spans=pr_sp)
             raw_prs = plain(r.get("PRs owned", ""))
@@ -1246,8 +1387,8 @@ def build_help_lines(width):
         ("Sections", "Tab or ] next section · Shift-Tab or [ previous section"),
         ("Fold", "click any section header · s stopped · w watching · z current section"),
         ("Inspect", "o or Enter pick a row, Enter opens all 13 columns + URLs · Esc back to scroll"),
-        ("Filter", "f cycle (all/you/live/agy/claude) · u needs-you · l live-only"),
-        ("Links", "Option+Cmd-click (or Cmd-click) any blue #N or org/repo#N"),
+        ("Filter", "f cycle (all/you/live/agy/claude/copilot) · u needs-you · l live-only"),
+        ("Links", "Option+Cmd-click (or Cmd-click) any blue #N, repo#N or org/repo#N"),
         ("Other", "r reload board · ? toggle help · q quit"),
     ]
     out = [fit_spans([("BOARD VIEW KEYS", "bold")], width), [("", "normal")]]
@@ -2839,10 +2980,11 @@ def interactive(board, flt="all", no_color=False, repo_url=None,
                 else:
                     sel_repo = (selected_item.get("repo_url") if selected_item else None) or repo_url
                     known_prs = parsed_data.get("known_prs") if parsed_data else set()
+                    repo_urls_map = parsed_data.get("repo_urls") if parsed_data else None
                     dlines = build_detail_lines(
                         selected_item, usable_w,
                         repo_url=sel_repo if blue_links else None,
-                        known_prs=known_prs, blue_links=blue_links,
+                        known_prs=known_prs, blue_links=blue_links, repo_urls=repo_urls_map,
                     )
                     if key == "wheel_up":
                         state["overlay_top"] = clamp(state["overlay_top"] - 3, len(dlines), body_h)

@@ -11,7 +11,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from test_board import BoardCase, NO_PROC, git  # noqa: E402
+from test_board import BoardCase, FAKE_CLAUDE, FAKE_HERDR, FAKE_RM, INDEX, NO_PROC, SID_T, git  # noqa: E402
 
 # gh per repo: the data file is {where: test_board's FAKE_GH data}, WHERE being the repo the call
 # names ('-R acme/alpha', or owner= and repo= in GraphQL), or "local" for a call that names none
@@ -406,6 +406,97 @@ class TestNoTable(ReposCase):
             self.assertNotIn("-R", c)
             if "graphql" in c:
                 self.assertIn("owner={owner}", c)
+
+
+class TestMultiRepoLifecycle(ReposCase):
+    """End-to-end worker lifecycle across two actual git repositories (`mainrepo` and `alpha`)."""
+
+    def _init_git_repo(self, path):
+        origin = self.root / f"{path.name}.origin.git"
+        git(self.root, "init", "-q", "--bare", str(origin))
+        for k, v in (("user.email", "t@example.com"), ("user.name", "t")):
+            git(self.root, "-C", str(origin), "config", k, v)
+        git(self.root, "init", "-q", str(path))
+        for k, v in (("user.email", "t@example.com"), ("user.name", "t")):
+            git(path, "config", k, v)
+        git(path, "remote", "add", "origin", str(origin))
+        (path / "README.md").write_text(f"# {path.name}\n")
+        git(path, "add", ".")
+        git(path, "commit", "-qm", "init")
+        git(path, "push", "-q", "origin", "HEAD")
+
+    def test_brief_launch_inbox_retire_and_done_across_two_actual_repos(self):
+        alpha = self.root / "project" / "alpha"
+        self._init_git_repo(self.checkout)
+        self._init_git_repo(alpha)
+        for d in ("active", "archive"):
+            (self.handoffs / d).mkdir(parents=True, exist_ok=True)
+        (self.handoffs / "INDEX.md").write_text(INDEX)
+
+        self.board_("row", "orc-7", "worktree=`.claude/worktrees/orc-7`", "state=running")
+        self.board_("row", "alpha-orc-3", "repo=alpha",
+                    "worktree=`.claude/worktrees/alpha-orc-3`; `worktree-alpha-orc-3`",
+                    "issues=alpha#3", "state=running")
+
+        draft = self.root / "draft.md"
+        draft.write_text("# Brief: {name}\nRepo: {repo} ({repo_github}) at {repo_checkout}\nInbox: {inbox}\n")
+        b_main = self.board_("brief", "orc-7", "--from", str(draft)).stdout
+        b_alpha = self.board_("brief", "alpha-orc-3", "--from", str(draft)).stdout
+        self.assertIn(f"at {self.checkout}\nInbox: {self.checkout}/.claude/worktrees/orc-7/INBOX_orc-7.md", b_main)
+        self.assertIn(f"Repo: alpha (acme/alpha) at {alpha}\n"
+                      f"Inbox: {alpha}/.claude/worktrees/alpha-orc-3/INBOX_alpha-orc-3.md", b_alpha)
+
+        # Launch -w dispatches into each row's own repo checkout.
+        (self.root / "fake_launch.py").write_text(FAKE_CLAUDE)
+        (self.root / "fake_herdr.py").write_text(FAKE_HERDR)
+        st = self.root / "claude_state.json"
+        hst = self.root / "herdr_state.json"
+        st.write_text(json.dumps({"mode": "ok", "calls": [], "agents": []}))
+        hst.write_text(json.dumps({"calls": [], "worktrees": [], "linked": True}))
+        brief_file = self.root / "alpha_brief.md"
+        brief_file.write_text(b_alpha)
+        launch_env = dict(self.env,
+                          BOARD_CLAUDE=f"{sys.executable} {self.root / 'fake_launch.py'} {st}",
+                          BOARD_HERDR=f"{sys.executable} {self.root / 'fake_herdr.py'} {hst}",
+                          BOARD_POLL="0.01")
+        dry = self.run_board("launch", "alpha-orc-3", "-w", "--brief", str(brief_file), "--dry-run", env=launch_env)
+        self.assertIn(f"(cd {alpha} &&", dry.stdout)
+        self.run_board("launch", "alpha-orc-3", "-w", "--brief", str(brief_file), "--wait", "1", env=launch_env)
+        started = [c for c in json.loads(st.read_text())["calls"] if c["args"][0] != "agents"]
+        self.assertEqual(len(started), 1)
+        self.assertEqual(started[0]["cwd"], str(alpha))
+
+        # Linked worktrees in both repos: inbox reads both, retire and done resolve alpha's worktree.
+        wt_main = self.checkout / ".claude" / "worktrees" / "orc-7"
+        wt_alpha = alpha / ".claude" / "worktrees" / "alpha-orc-3"
+        git(self.checkout, "worktree", "add", "-q", "-b", "worktree-orc-7", str(wt_main))
+        git(alpha, "worktree", "add", "-q", "-b", "worktree-alpha-orc-3", str(wt_alpha))
+        (wt_main / "INBOX_orc-7.md").write_text("## 2026-12-10 10:00\n\nUPDATE mainrepo note.\n")
+        (wt_alpha / "INBOX_alpha-orc-3.md").write_text("## 2026-12-10 10:05\n\nDONE alpha finished.\n")
+        (wt_alpha / "scratch.txt").write_text("leftover\n")
+
+        inboxes = self.board_("inbox", "--since", "2026-12-10 00:00").stdout
+        self.assertIn("orc-7", inboxes)
+        self.assertIn("alpha-orc-3", inboxes)
+        self.assertIn("DONE alpha finished.", inboxes)
+
+        (self.root / "fake_rm.py").write_text(FAKE_RM)
+        self.listed.write_text(json.dumps([
+            {"id": SID_T[:8], "sessionId": SID_T, "name": "alpha-orc-3", "cwd": str(alpha), "state": "done"}
+        ]))
+        rm_env = dict(self.env, BOARD_CLAUDE=f"{sys.executable} {self.root / 'fake_rm.py'} {self.listed}")
+
+        # `done` refuses while alpha's worktree exists.
+        refused_done = self.run_board("done", "alpha-orc-3", "alpha#3", "shipped", ok=False, env=rm_env)
+        self.assertIn(f"its worktree {wt_alpha} still exists", refused_done.stderr)
+
+        dest = self.root / "retired_alpha"
+        dry_ret = self.run_board("retire", "alpha-orc-3", "--to", str(dest), "--dry-run", env=rm_env)
+        self.assertIn(f"git worktree remove {wt_alpha}", dry_ret.stdout)
+        self.run_board("retire", "alpha-orc-3", "--to", str(dest), "--outcome", "shipped", env=rm_env)
+        self.assertTrue((dest / "scratch.txt").is_file())
+        self.assertFalse(wt_alpha.exists())
+        self.assertIn("alpha-orc-3", (self.state / "DONE.md").read_text())
 
 
 if __name__ == "__main__":

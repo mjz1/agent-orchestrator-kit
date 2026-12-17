@@ -233,14 +233,14 @@ def _suffix_at_end(name, vendor):
 
 def name_vendor(name):
     """The vendor whose SUFFIX NAME ends in, before an optional replacement number (`x-cld`,
-    `x-agy-2`), or None for a name without one (`orc-769`)."""
+    `x-agy-2`), or None for a name without one (`orc-42`)."""
     return next((v for v in SUFFIX if _suffix_at_end(name, v)), None)
 
 
 def name_for(name, vendor):
     """NAME with VENDOR's suffix: another vendor's suffix is swapped, keeping its replacement
-    number (`x-agy-2` -> `x-cld-2`); a name without one gets it at the end (`orc-769` ->
-    `orc-769-cld`: a trailing number may be an issue's, not a replacement's)."""
+    number (`x-agy-2` -> `x-cld-2`); a name without one gets it at the end (`orc-42` ->
+    `orc-42-cld`: a trailing number may be an issue's, not a replacement's)."""
     has = name_vendor(name)
     if has:
         m = _suffix_at_end(name, has)
