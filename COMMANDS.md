@@ -371,9 +371,12 @@ prints it. Without the table, refs and `gh` work as before.
   worktree whose commits are on no remote; after a squash merge whose branch GitHub deleted, check
   the PR merged, get the owner's word, and pass `--owner-agreed`. With `- Report list:` in
   `LOCAL.md`, it refuses while an entry names a file inside the worktree. For an `agy` or `copilot`
-  row (or any row with Herdr launch state), it checks Herdr liveness even when the vendor switch is
-  off, refusing outside Herdr or without a valid launch record; moving a stopped Herdr row to
-  Claude requires a fresh Claude `board.py launch` inside Herdr to clear the old record.
+  row (or any row with un-superseded Herdr launch log, runtime state, or staged `.agy-kit` /
+  `.copilot-kit` files), it checks Herdr liveness even when the vendor switch is off: an unstarted
+  Herdr row passes once Herdr confirms `agent_not_found`, while running outside Herdr or missing a
+  valid launch record on a started/staged row refuses (relaunch, remove leftover staged/state files
+  after confirming stopped in Herdr, or pass `--force` to `done`); moving a stopped Herdr row to
+  Claude requires a fresh Claude `board.py launch` inside Herdr to clear the old Herdr state.
 
 ## Daemon log
 

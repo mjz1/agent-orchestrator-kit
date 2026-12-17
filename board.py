@@ -871,7 +871,7 @@ def _verify_new_worktree_ref_excludes(checkout, worker_names):
             unign = [p.decode("utf-8", "replace") for p in probes_b if p not in ignored]
             if unign:
                 sys.exit(f"Private worker files are not ignored in {label_str} of {checkout} "
-                         f"({', '.join(unign)}); refusing `-w` launch.")
+                         f"({', '.join(unign)}); refusing new-worktree launch.")
 
     # 1. `<common>/info/exclude` alone must ignore all worker private files without relying on an
     # untracked or modified `.gitignore` in CHECKOUT.
@@ -897,7 +897,7 @@ def _verify_new_worktree_ref_excludes(checkout, worker_names):
             found = [p.decode("utf-8", "replace") for p in lt.stdout.split(b"\0") if p]
             if found:
                 sys.exit(f"Private worker path(s) are tracked in {ref_str} of {checkout} "
-                         f"({', '.join(found[:5])}); refusing `-w` launch.")
+                         f"({', '.join(found[:5])}); refusing new-worktree launch.")
         show_gi = subprocess.run([b"git", b"-C", top_b, b"show", oid + b":.gitignore"],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env)
         if show_gi.returncode == 0:
@@ -1205,13 +1205,35 @@ _HERDR_LAUNCH_LOG_RE = re.compile(r"\bLaunched ([A-Za-z0-9][A-Za-z0-9._-]*) \((a
 _CLAUDE_LAUNCH_LOG_RE = re.compile(
     r"\bLaunched [^\n,]+, session ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}), in "
 )
+_CLAUDE_PENDING_LOG_RE = re.compile(r"\bLaunched [^\n]+\(Claude session ([0-9a-f-]+)\), in ")
+_ROW_CLOSED_LOG_RE = re.compile(
+    r"^\s*-\s*(?:\d{4}-\d\d-\d\d\s+\d\d:\d\d\s+)?(?:Retired at|Moved to DONE\.md at)\b"
+)
+
+
+def _herdr_record_identity_problem(rec, rowkey):
+    """Shared identity validation for a non-empty Herdr launch record dict REC belonging to ROWKEY.
+    Checks field types first (`agy.record_problem`), then vendor, row, and required valid `name`."""
+    prob = agy.record_problem(rec)
+    if prob:
+        return prob
+    if not rec:
+        return None
+    if rec.get("vendor") is not None and rec.get("vendor") not in HERDR_VENDORS:
+        return f"names unknown vendor {rec.get('vendor')!r}"
+    if rec.get("row") is not None and rec.get("row") != rowkey:
+        return f"names row {rec.get('row')!r}, not {rowkey!r}"
+    if not isinstance(rec.get("name"), str) or not agy.NAME.match(rec["name"]):
+        return f"holds no valid agent name ({rec.get('name')!r})"
+    return None
 
 
 def _herdr_missing_record_evidence(row, rowkey, row_v, rec_path, board=None):
-    """When `<agy_state>/<rowkey>.json` is absent, inspect runtime state, `log/<rowkey>.md`, and
-    staged worktree files to determine whether ROW still represents (or has un-superseded evidence
-    of) a Herdr worker. Returns `(vendor, rec_problem)` or `(None, None)` when ROW is purely a
-    non-Herdr row."""
+    """When `<agy_state>/<rowkey>.json` is absent, inspect runtime state, `log/<rowkey>.md`
+    (ignoring finished lifecycles prior to a `Retired` or `Moved to DONE.md` line), and staged
+    worktree files to determine whether ROW still represents (or has un-superseded evidence of) a
+    Herdr worker. Returns `(vendor, rec_problem)` or `(None, None)` when ROW is purely a non-Herdr
+    row."""
     pdir = copilot.plugin_dir(rowkey) if agy.NAME.match(rowkey) else None
     has_cop_plugin = bool(pdir and (
         os.path.lexists(str(pdir / "plugin.json")) or os.path.lexists(str(pdir / "hooks" / "hooks.json"))
@@ -1225,13 +1247,20 @@ def _herdr_missing_record_evidence(row, rowkey, row_v, rec_path, board=None):
         lp = log_path(board, rowkey)
         if lp.exists():
             for line in lp.read_text(errors="replace").splitlines():
+                if _ROW_CLOSED_LOG_RE.search(line):
+                    last_kind, last_vendor, last_claude_sid = None, None, None
+                    continue
                 mh = _HERDR_LAUNCH_LOG_RE.search(line)
                 if mh:
-                    last_kind, last_vendor = "herdr", mh.group(2)
+                    last_kind, last_vendor, last_claude_sid = "herdr", mh.group(2), None
                     continue
                 mc = _CLAUDE_LAUNCH_LOG_RE.search(line)
                 if mc:
-                    last_kind, last_claude_sid = "claude", mc.group(1)
+                    last_kind, last_vendor, last_claude_sid = "claude", None, mc.group(1)
+                    continue
+                mp = _CLAUDE_PENDING_LOG_RE.search(line)
+                if mp:
+                    last_kind, last_vendor, last_claude_sid = "claude", None, mp.group(1)
         try:
             rco = row_checkout(board, row) or ""
         except SystemExit:
@@ -1248,23 +1277,31 @@ def _herdr_missing_record_evidence(row, rowkey, row_v, rec_path, board=None):
         return v, (f"no launch record at {rec_path} while {state_ev} runtime state exists for {rowkey}: "
                    "confirm no Herdr agent runs for it in Herdr, then relaunch or remove the leftover state "
                    "(or pass --force to done)")
+    # Staged `.agy-kit/report.json` or `.copilot-kit/report.json` takes precedence even over an
+    # earlier Claude log line (replacement Claude launches clear old staged `report.json` files, so
+    # any staged `report.json` remaining on disk comes from a subsequent Herdr launch/staging).
+    if stage_ev:
+        v = row_v if row_v in HERDR_VENDORS else stage_ev
+        return v, (f"no launch record at {rec_path} while staged {stage_ev} files exist in {rwt}: "
+                   "confirm no Herdr agent runs for it in Herdr, then relaunch or remove the staged folder "
+                   "(or pass --force to done)")
     if last_kind == "herdr":
         v = row_v if row_v in HERDR_VENDORS else last_vendor
         return v, (f"no launch record at {rec_path} for a started {last_vendor} row, so its Herdr agent name "
                    "cannot be verified: confirm no Herdr agent runs for it in Herdr, then relaunch "
                    "(or pass --force to done)")
     row_sid = full_id(row)
-    if last_kind == "claude" and row_sid and row_sid == last_claude_sid:
+    claude_matched = bool(last_kind == "claude" and last_claude_sid and (
+        (row_sid and (row_sid == last_claude_sid or row_sid.startswith(last_claude_sid)))
+        or (not row_sid and len(last_claude_sid) >= 8)
+    ))
+    if claude_matched:
         if row_v in HERDR_VENDORS:
-            return row_v, (f"no launch record at {rec_path}: {rowkey}'s session {row_sid[:8]} was launched as "
+            shown_id = (row_sid or last_claude_sid)[:8]
+            return row_v, (f"no launch record at {rec_path}: {rowkey}'s session {shown_id} was launched as "
                            f"Claude while its Model cell names {row_v}; restore its Model cell to Claude or "
                            f"launch {row_v} first")
         return None, None
-    if stage_ev:
-        v = row_v if row_v in HERDR_VENDORS else stage_ev
-        return v, (f"no launch record at {rec_path} while staged {stage_ev} files exist in {rwt}: "
-                   "confirm no Herdr agent runs for it in Herdr, then relaunch or remove the staged folder "
-                   "(or pass --force to done)")
     if row_v in HERDR_VENDORS:
         if started_id(row.get("id", "")) or last_kind == "claude":
             return row_v, (f"no launch record at {rec_path} for a started {row_v} row, so its Herdr agent name "
@@ -1318,15 +1355,9 @@ def real_herdr_info(row, board=None):
         if not rec:
             rec_problem = f"its launch record {rec_path} could not be read"
         else:
-            prob = agy.record_problem(rec)
-            if prob:
-                rec_problem = f"its launch record {rec_path} cannot be used ({prob})"
-            elif rec.get("vendor") is not None and rec.get("vendor") not in HERDR_VENDORS:
-                rec_problem = f"its launch record {rec_path} names unknown vendor {rec.get('vendor')!r}"
-            elif rec.get("row") is not None and rec.get("row") != rowkey:
-                rec_problem = f"its launch record {rec_path} names row {rec.get('row')!r}, not {rowkey!r}"
-            elif not isinstance(rec.get("name"), str) or not agy.NAME.match(rec["name"]):
-                rec_problem = f"its launch record {rec_path} holds no valid agent name ({rec.get('name')!r})"
+            id_prob = _herdr_record_identity_problem(rec, rowkey)
+            if id_prob:
+                rec_problem = f"its launch record {rec_path} cannot be used ({id_prob})"
     rec_v = rec.get("vendor") if isinstance(rec, dict) and rec.get("vendor") in HERDR_VENDORS else (
         "agy" if rec else None)
     vendor = rec_v or (row_v if row_v in HERDR_VENDORS else "agy")
@@ -2933,13 +2964,14 @@ def launch(board, lines, git, args):
         sys.exit(f"The row's session {current[:8]} is still running: stop it first (a replacement "
                  "starts after the old session ends).")
     cur_row = active_rows(lines)[at - lo]
+    row_key = key(cur_row["session"])
     had_herdr_rec, old_hv, old_hw, h_how, h_why = real_herdr_check(cur_row, board=board)
     if had_herdr_rec:
         if h_how == "herdr":
             sys.exit(f"The row's earlier {old_hv} worker {old_hw} still runs in Herdr: stop it first "
-                     f"(/exit in its pane, or restore the Model cell to `{old_hv} ...` and `board.py stop {row}`).")
+                     f"(/exit in its pane, or restore the Model cell to `{old_hv} ...` and `board.py stop {row_key}`).")
         if h_how == "unknown":
-            sys.exit(f"The row has an earlier {old_hv} launch record ({agy.record_path(row)}), and its "
+            sys.exit(f"The row has an earlier {old_hv} launch record ({agy.record_path(row_key)}), and its "
                      f"{old_hv} worker {old_hw} is not known to be stopped ({h_why}): run this inside Herdr "
                      "once it is stopped so the old launch record can be cleared.")
 
@@ -2947,7 +2979,7 @@ def launch(board, lines, git, args):
         q = lambda cmd: " ".join(shlex.quote(c) for c in cmd)
         print(f"row {row}; brief {brief_file}; dry run, nothing started:")
         if had_herdr_rec:
-            print(f"  clear earlier {old_hv} launch record ({agy.record_path(row)})")
+            print(f"  clear earlier {old_hv} launch record ({agy.record_path(row_key)})")
         account = f"CLAUDE_CONFIG_DIR={shlex.quote(ACCOUNT['folder'])} " if ACCOUNT["folder"] else ""
         print(f"(cd {shlex.quote(start_in)} && {account}{q(first)})")
         print(f"  read the full id from `{q(claude)} agents --all --json`; record it in {row}'s Session id cell")
@@ -2968,6 +3000,7 @@ def launch(board, lines, git, args):
         print(f"message: {message}")
         return
 
+    row = row_key
     wnames = tuple(dict.fromkeys(w for w in (row, name) if w))
     row_wt = worktree_path(checkout, cur_row)
     has_worktrees_dir = ("-w" in opts or bool(wt)
@@ -2984,6 +3017,7 @@ def launch(board, lines, git, args):
                 ensure_worker_excludes(cand_dir, worker_names=wnames)
                 checked_dirs.add(rcand)
     saved_herdr_rec = None
+    saved_stage_reports = []
     herdr_rec_path = agy.record_path(row)
     if had_herdr_rec:
         if os.path.isfile(str(herdr_rec_path)) and not os.path.islink(str(herdr_rec_path)):
@@ -2991,48 +3025,99 @@ def launch(board, lines, git, args):
                 saved_herdr_rec = herdr_rec_path.read_bytes()
             except OSError:
                 saved_herdr_rec = None
-        kept_herdr = agy_forget(cur_row, quiet=True)
+        kept_herdr = list(agy_forget(cur_row, quiet=True))
+        seen_stage_p = set()
+        for cand_dir in (start_in, home, row_wt):
+            if not cand_dir or not os.path.isdir(cand_dir):
+                continue
+            for sd in (agy.STAGE, copilot.STAGE):
+                sdir = os.path.join(cand_dir, sd)
+                rp = pathlib.Path(os.path.join(sdir, "report.json"))
+                rp_s = str(rp)
+                if rp_s in seen_stage_p or not os.path.lexists(rp_s):
+                    continue
+                seen_stage_p.add(rp_s)
+                if os.path.islink(sdir):
+                    kept_herdr.append(rp)
+                    continue
+                if os.path.isfile(rp_s) and not os.path.islink(rp_s):
+                    try:
+                        saved_stage_reports.append((rp, rp.read_bytes()))
+                    except OSError:
+                        pass
+                try:
+                    os.unlink(rp_s)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    kept_herdr.append(rp)
         if kept_herdr or os.path.lexists(str(herdr_rec_path)):
             if saved_herdr_rec is not None and not os.path.lexists(str(herdr_rec_path)):
                 try:
                     herdr_rec_path.write_bytes(saved_herdr_rec)
                 except OSError:
                     pass
+            for rp, rp_bytes in saved_stage_reports:
+                if not os.path.lexists(str(rp)):
+                    try:
+                        rp.write_bytes(rp_bytes)
+                    except OSError:
+                        pass
             left_str = ", ".join(str(p) for p in (kept_herdr or [herdr_rec_path]))
             sys.exit(f"Could not clear earlier {old_hv} runtime state ({left_str}): "
                      "fix permissions or remove it by hand before launching Claude.")
 
-    def _restore_herdr_rec():
+    def _restore_herdr_before_start():
         if saved_herdr_rec is not None and not os.path.lexists(str(herdr_rec_path)):
             try:
                 herdr_rec_path.write_bytes(saved_herdr_rec)
             except OSError:
                 pass
+        for rp, rp_bytes in saved_stage_reports:
+            if not os.path.lexists(str(rp)):
+                try:
+                    rp.write_bytes(rp_bytes)
+                except OSError:
+                    pass
+
+    def _note_claude_started_log(started_id_str):
+        # Once Claude has backgrounded, never restore the old Herdr launch record; record a
+        # best-effort Claude launch line in `log/<row>.md` so even if `record_id` cannot commit yet,
+        # the row's current lifecycle is recognized as Claude once the user commits and sets `id=`.
+        if not had_herdr_rec:
+            return
+        try:
+            append_log(board, row,
+                       f"Launched {name} (Claude session {started_id_str}), in {start_in}, "
+                       f"by board.py launch at {stamp()}; brief {brief_file}")
+        except OSError:
+            pass
 
     pids_before = set(socket_pids())
     res = subprocess.run(first, cwd=start_in, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          universal_newlines=True, env=claude_env())
     m = re.search(r"backgrounded\W+([0-9a-f]{8})", res.stdout)
     if res.returncode or not m:
-        _restore_herdr_rec()
+        _restore_herdr_before_start()
         hint = (f"\nThis account has not trusted {start_in}: run `cd {shlex.quote(start_in)} && "
                 f"{claude_line()}` once, accept the trust prompt, then /exit."
                 if "not trusted" in res.stdout else "")
         sys.exit(f"The launch failed (exit {res.returncode}):\n{res.stdout.strip()}{hint}")
     short = m.group(1)
-    # From here the session runs: every stop below still prints the message to send it.
+    # From here the session runs: never restore the old Herdr record, and every stop below still
+    # prints the message to send it.
     resend = (f"\nThe session runs; once that is settled, send it (by its socket from `board.py "
               f"alive`, or the name {name}):\nmessage: {message}") if keepwarm else ""
     entry = poll(lambda: agent_entry(short), 10)
     sid = (entry or {}).get("sessionId")
     if not sid or not FULL_ID.fullmatch(sid):
-        _restore_herdr_rec()
+        _note_claude_started_log(short)
         sys.exit(f"Launched {short}, but `claude agents --all --json` gives no full id for it." + resend)
     try:
         record_id(board, git, row, sid, f"Launched {name}, session {sid}, in {start_in}"
                   + (" with -w" if "-w" in opts else "") + f", by board.py launch at {{now}}; brief {brief_file}")
     except SystemExit as e:
-        _restore_herdr_rec()
+        _note_claude_started_log(sid)
         sys.exit(f"{e}{resend}")
     print(f"launched {name}: {sid}", file=sys.stderr)
     if len(account_folders()) > 1:
@@ -4070,14 +4155,16 @@ def peer(board_file, sender, recipient, cwd):
     else:
         out["inbox"] = path(inbox_path(board, lines, sender, checkout=s_co))
     if r_vendor in HERDR_VENDORS:
-        rec = agy.read_json(agy.record_path(r_key))
+        r_rec_path = agy.record_path(r_key)
+        rec = {} if os.path.islink(str(r_rec_path)) else agy.read_json(r_rec_path)
+        id_prob = _herdr_record_identity_problem(rec, r_key) if rec else "unreadable"
         at = rec.get("worktree")
         if isinstance(at, str) and at and os.path.realpath(path(at)) != r_wt:
             raise ValueError(f"{r_key}'s launch record names another worktree than its row (its Worktree cell): "
                              "the board decides where a message goes; correct the row")
         name = rec.get("name")
-        out["name"] = name if isinstance(name, str) and agy.NAME.match(name) else r_key
-        out["started_at"] = agy.number(rec.get("started_at"))
+        out["name"] = name if (not id_prob and isinstance(name, str) and agy.NAME.match(name)) else r_key
+        out["started_at"] = None if id_prob else agy.number(rec.get("started_at"))
         if r_vendor == "copilot":
             out["session"] = agy_conversation(r_row, rec) or ""
     return out
@@ -4125,11 +4212,18 @@ def agy_worker(row):
 
 
 def agy_record_refusal(rowkey, rec, what):
-    """Exit with one line when the launch record REC of ROWKEY holds a value of the wrong type
-    (agy.record_problem): WHAT was not done."""
-    no = agy.record_problem(rec)
+    """Exit with one line when the launch record REC of ROWKEY is a symlink, unreadable on disk,
+    missing a valid agent identity, or holds a value of the wrong type: WHAT was not done."""
+    rec_path = agy.record_path(rowkey)
+    if os.path.islink(str(rec_path)):
+        sys.exit(f"{what}: the launch record of {rowkey} ({rec_path}) cannot be used: is a symlink. "
+                 "Launch it again.")
+    if os.path.lexists(str(rec_path)) and not rec:
+        sys.exit(f"{what}: the launch record of {rowkey} ({rec_path}) cannot be used: could not be read. "
+                 "Launch it again.")
+    no = _herdr_record_identity_problem(rec, rowkey)
     if no:
-        sys.exit(f"{what}: the launch record of {rowkey} ({agy.record_path(rowkey)}) cannot be used: {no}. "
+        sys.exit(f"{what}: the launch record of {rowkey} ({rec_path}) cannot be used: {no}. "
                  "Launch it again.")
 
 
@@ -4205,8 +4299,12 @@ def agy_target(lines, name, verb):
     if os.environ.get("HERDR_ENV") != "1":
         sys.exit(f"{vendor} workers are reached through Herdr: run this inside Herdr (HERDR_ENV=1).")
     rowkey = key(row["session"])
+    rec_path = agy.record_path(rowkey)
+    if os.path.islink(str(rec_path)):
+        sys.exit(f"Nothing typed: the launch record of {rowkey} ({rec_path}) is a symlink. "
+                 f"If a {vendor} runs for it, stop it by hand (/exit in its pane); then launch it again.")
     if not rec:
-        sys.exit(f"No launch record for {rowkey} that can be read ({agy.record_path(rowkey)}): the start time "
+        sys.exit(f"No launch record for {rowkey} that can be read ({rec_path}): the start time "
                  f"of its {vendor} is not known, so a dialog in its pane cannot be ruled out and nothing is "
                  f"typed. If a {vendor} runs for it, stop it by hand (/exit in its pane); then launch it again.")
     if agy.number(rec.get("started_at")) is None:
@@ -5275,16 +5373,8 @@ def claude_send(board, lines, git, row, body, wait, via_wake=False):
             # idle `done` session or already dead; never wait 3600s on a dead entry.
             unproven_done = state == "done" and not still_live
             if idle(entry, acct_dir) or unproven_done:
-                # Re-read the current board row/checkout, check git cleanliness, re-probe any newly
-                # selected `.kit-messages/` waiter, and run wake exclusion preflight on the FRESH
-                # row right before stopping so a committed worktree change never stops the worker first.
-                agy_clean(board, git)
-                _, row, r_co = _reload_active_row(board, name, action="Not sent",
-                                                  expected_sid=sid, expected_vendor="claude")
-                msg_dir = None if via_wake else kit_messages_dir(board, row)
                 if try_wait_message(session_pid=cur_pid):
                     return
-                _claude_wake_preflight(row, r_co, sid, action="Not sent", board=board)
                 cur_pid2 = current_pid()
                 entry2, st2 = _find_claude_entry(sid, cur_pid2, default_acct)
                 proc_live2 = bool(cur_pid2) or sid in live_sessions()
@@ -5299,6 +5389,16 @@ def claude_send(board, lines, git, row, body, wait, via_wake=False):
                 if st2 == "live" and entry2:
                     unproven2 = entry2.get("state") == "done" and not still_live2
                     if idle(entry2, entry2.get("_account") or acct_dir) or unproven2:
+                        # Re-read the current board row/checkout, check git cleanliness, re-probe any
+                        # newly selected `.kit-messages/` waiter, and run wake exclusion preflight on
+                        # the FRESH row immediately before `claude stop` (after all listing calls).
+                        agy_clean(board, git)
+                        _, row, r_co = _reload_active_row(board, name, action="Not sent",
+                                                          expected_sid=sid, expected_vendor="claude")
+                        msg_dir = None if via_wake else kit_messages_dir(board, row)
+                        if try_wait_message(session_pid=cur_pid2):
+                            return
+                        _claude_wake_preflight(row, r_co, sid, action="Not sent", board=board)
                         err = stop_and_wait_settled(sid, entry2["id"], entry2.get("_account"),
                                                     pid=cur_pid2, allow_done_noop=unproven2)
                         if err:
@@ -5310,6 +5410,9 @@ def claude_send(board, lines, git, row, body, wait, via_wake=False):
                 sys.exit(f"Not sent: {name} did not become idle within {wait:.0f}s (state {state}); nothing sent.")
             time.sleep(max(0.0, min(step, left)))
 
+    _, row, r_co = _reload_active_row(board, name, action="Not sent",
+                                      expected_sid=sid, expected_vendor="claude")
+    _claude_wake_preflight(row, r_co, sid, action="Not sent", board=board)
     delivered_at = stamp()
     payload = agy.stamp_message("orchestrator", name, body, written_at, delivered_at)
     fd, tmp_path = tempfile.mkstemp(prefix=f"send-{name}-", suffix=".md")
@@ -5318,7 +5421,9 @@ def claude_send(board, lines, git, row, body, wait, via_wake=False):
             fh.write(payload + "\n")
         wake_wait = min(max(wait, 1.0), 60.0)
         fresh_lines = board.read_text().split("\n")
-        wake_status = wake(board, fresh_lines, git, [name, "--message-file", tmp_path, "--wait", str(wake_wait)])
+        wake_status = wake(board, fresh_lines, git,
+                           [name, "--message-file", tmp_path, "--wait", str(wake_wait)],
+                           expected_sid=sid)
     finally:
         try:
             os.unlink(tmp_path)
@@ -6478,7 +6583,7 @@ def unattached_rows(board, lines, rows):
     return out
 
 
-def wake(board, lines, git, args):
+def wake(board, lines, git, args, expected_sid=None):
     """Wake a row's session as COMMANDS.md, Wake a worker, says: the `resume` line, then read its
     transcript for a turn or a prompt a hook dropped, and under Herdr attach it in its pane.
     Sends nothing a second time: after a drop it prints the socket and the one message to
@@ -6516,6 +6621,8 @@ def wake(board, lines, git, args):
     sid = full_id(row)
     if not sid:
         sys.exit(f"{name}: no session id in the row (COMMANDS.md says where to find it).")
+    if expected_sid is not None and sid != expected_sid:
+        sys.exit(f"Not sent: {name}'s Session id changed before wake ran; message was not delivered.")
     found = next((x for x in liveness(board, lines) if x[1] == sid), (row, sid, None, None, None))
     how, pid = found[4], found[2]
     if how == "stale":
@@ -7807,6 +7914,7 @@ def retire(board, lines, git, args):
     if i is None:
         sys.exit(f"No Active row for {session}.")
     row = active_rows(lines)[i - lo]
+    session = key(row["session"])
     checkout = row_checkout(board, row, strict=True) or ""
     wt = worktree_path(checkout, row)
     # Only a linked worktree of the row's repo checkout is moved out of and removed; a job folder,
@@ -9380,13 +9488,15 @@ def op_done(b, session, issues, outcome, force=False, asked=False):
     if i is None:
         sys.exit(f"No Active row for {session}.")
     row = active_rows(b.lines)[i - lo]
+    rkey = key(row["session"])
     left = leftovers(b.path, row, asked)
     if left and not force:
         sys.exit(f"{session} is not finished: " + "; ".join(left) + ". Remove them first, "
                  "or pass --force.")
     if real_herdr_info(row, board=b.path)[0] and not asked:  # once the row is committed as done: its launch record, status/plugin, markers
         b.forget.append(row)
-    rkey = key(row["session"])
+    if not asked and log_path(b.path, rkey).exists():
+        b.log(rkey, f"Moved to DONE.md at {{now}}: {outcome}")
     b.forget_inboxes.append(str(b.path.parent.resolve() / "inbox" / f"{rkey}.md"))
     try:
         rco = row_checkout(b.path, row) or ""
@@ -9523,15 +9633,30 @@ def check_ops(board, ops):
     refuse(cells_message(long_cells), path_message(paths), "\n".join(refs_bad) or None)
 
 
+def _atomic_write_text(path, text):
+    """Atomically replace PATH with UTF-8 TEXT so concurrent readers never see a half-written file."""
+    path = pathlib.Path(path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{os.urandom(3).hex()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(str(tmp), str(path))
+    except BaseException:
+        try:
+            os.unlink(str(tmp))
+        except OSError:
+            pass
+        raise
+
+
 def commit(b, git, msg):
-    b.path.write_text("\n".join(b.lines))
+    _atomic_write_text(b.path, "\n".join(b.lines))
     written = {append_log(b.path, w, t) for w, t in b.logs}
     paths = [b.path.name] + sorted(str(p.relative_to(b.path.parent)) for p in written)
     if b.done:  # newest first: the last row added goes on top
         done = done_lines(b.path)
         lo, _ = section(done, "Done")
         done[lo:lo] = list(reversed(b.done))
-        (b.path.parent / "DONE.md").write_text("\n".join(done))
+        _atomic_write_text(b.path.parent / "DONE.md", "\n".join(done))
         paths.append("DONE.md")
     subprocess.run(git + ["add"] + paths, check=True)
     if not subprocess.run(git + ["diff", "--cached", "--quiet", "--"] + paths).returncode:

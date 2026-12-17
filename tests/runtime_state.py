@@ -75,14 +75,21 @@ def _discover_real_state_dirs():
 
 
 def apply_isolated_env(root, target_env=None):
-    """Populate TARGET_ENV (default os.environ) with isolated runtime-state paths under ROOT."""
+    """Populate TARGET_ENV (default os.environ) with isolated runtime-state and HOME paths under ROOT."""
     env = os.environ if target_env is None else target_env
+    iso_home = os.path.join(str(root), "home")
     agy_state = os.path.join(str(root), "agy-state")
     xdg_state = os.path.join(str(root), "xdg-state")
+    os.makedirs(iso_home, exist_ok=True)
     os.makedirs(agy_state, exist_ok=True)
     os.makedirs(xdg_state, exist_ok=True)
+    gitconfig = os.path.join(iso_home, ".gitconfig")
+    if not os.path.lexists(gitconfig):
+        with open(gitconfig, "w", encoding="utf-8") as fh:
+            fh.write("[user]\n\tname = Tester\n\temail = tester@example.com\n")
     for key in _CLEARED_SESSION_VARS:
         env.pop(key, None)
+    env["HOME"] = iso_home
     env["HERDR_ENV"] = ""
     env["BOARD_AGY_STATE"] = agy_state
     env["XDG_STATE_HOME"] = xdg_state
@@ -136,12 +143,14 @@ def install():
     orig_popen_init = subprocess.Popen.__init__
 
     def _guarded_popen_init(self, args, *pos, **kw):
+        # In subprocess.Popen.__init__(self, args, bufsize, executable, stdin, stdout, stderr,
+        # preexec_fn, close_fds, shell, cwd, env, ...), `pos[8]` is `cwd` and `pos[9]` is `env`.
         if "env" in kw and kw["env"] is not None:
             kw = dict(kw)
             kw["env"] = _inject_forbid_env(kw["env"])
-        elif len(pos) >= 9 and pos[8] is not None:
+        elif len(pos) >= 10 and pos[9] is not None:
             pos = list(pos)
-            pos[8] = _inject_forbid_env(pos[8])
+            pos[9] = _inject_forbid_env(pos[9])
             pos = tuple(pos)
         return orig_popen_init(self, args, *pos, **kw)
 

@@ -775,11 +775,28 @@ class TestRuntimeStateIsolation(ReposCase):
         self.assertTrue(runtime_state.FORBIDDEN_STATE_DIRS)
         cur_state = os.path.realpath(str(herdr_workers.state_dir()))
         env_state = os.path.realpath(self.env["BOARD_AGY_STATE"])
+        cur_home = os.path.realpath(str(pathlib.Path.home()))
         for forbid in runtime_state.FORBIDDEN_STATE_DIRS:
             self.assertNotEqual(cur_state, forbid)
             self.assertFalse(cur_state.startswith(forbid + os.sep))
             self.assertNotEqual(env_state, forbid)
             self.assertFalse(env_state.startswith(forbid + os.sep))
+            # HOME itself is isolated per test so ~/.claude and ~/.claude.json are never the user's real ones.
+            self.assertFalse(forbid.startswith(cur_home + os.sep))
+
+        # Positional `cwd` (`pos[8]`) and positional `env` (`pos[9]`) in subprocess.Popen both work cleanly.
+        pos_env = {"PATH": os.environ.get("PATH", ""), "HOME": str(self.root)}
+        p = subprocess.Popen(
+            [sys.executable, "-c",
+             "import os, sys; sys.stdout.write(os.getcwd() + '\\n' + os.environ.get('BOARD_FORBID_STATE_DIRS', ''))"],
+            0, None, subprocess.DEVNULL, subprocess.PIPE, subprocess.PIPE,
+            None, True, False, str(self.root), pos_env,
+        )
+        out_b, err_b = p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 0, err_b)
+        lines = out_b.decode("utf-8", "replace").splitlines()
+        self.assertEqual(os.path.realpath(lines[0]), os.path.realpath(str(self.root)))
+        self.assertIn(runtime_state.FORBIDDEN_STATE_DIRS[0], lines[1])
 
     def test_done_in_repos_case_and_forbidden_state_guard_protect_real_state(self):
         import os
@@ -818,20 +835,28 @@ class TestRuntimeStateIsolation(ReposCase):
             else:
                 os.environ[runtime_state.FORBID_STATE_ENV] = old_forbid
 
-        # 3) Subprocess `board.py` stripped of BOARD_AGY_STATE and XDG_STATE_HOME fails before touching
-        # the machine's real state folder (Popen hook keeps BOARD_FORBID_STATE_DIRS active).
+        # 3) Subprocess `board.py` stripped of BOARD_AGY_STATE and XDG_STATE_HOME under a simulated
+        # HOME registered in BOARD_FORBID_STATE_DIRS fails closed before touching simulated state.
+        sim_home = self.root / "simulated_home"
+        sim_state = sim_home / ".local" / "state" / "orchestrator-kit" / "agy"
+        sim_state.mkdir(parents=True)
+        sim_rec = sim_state / "orc-guard.json"
+        sim_rec.write_text('{"name": "orc-guard", "vendor": "agy"}\n', encoding="utf-8")
+        sim_forbid = os.pathsep.join(list(runtime_state.FORBIDDEN_STATE_DIRS) + [str(sim_state)])
         self.board_("row", "orc-guard", "state=done")
         stripped = {k: v for k, v in self.env.items()
-                    if k not in ("BOARD_AGY_STATE", "XDG_STATE_HOME", runtime_state.FORBID_STATE_ENV)}
+                    if k not in ("BOARD_AGY_STATE", "XDG_STATE_HOME")}
         stripped["PATH"] = os.environ.get("PATH", "")
-        stripped["HOME"] = os.environ.get("HOME", "")
+        stripped["HOME"] = str(sim_home)
+        stripped[runtime_state.FORBID_STATE_ENV] = sim_forbid
         r_board = subprocess.run(
-            [sys.executable, str(kit_dir / "board.py"), "done", "orc-guard", "none", "done", "--force"],
+            [sys.executable, str(kit_dir / "board.py"), "done", "orc-guard", "none", "done"],
             cwd=str(self.state), stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, env=stripped,
         )
         self.assertNotEqual(r_board.returncode, 0)
         self.assertIn("Refusing to access real runtime state folder", r_board.stderr)
+        self.assertTrue(sim_rec.is_file())
 
         # 4) Subprocess `bin/agy-report` whose report.json names a forbidden state folder refuses before writing.
         stage_dir = self.root / "stage_guard"
@@ -907,13 +932,42 @@ class TestIdentityExclusionsAndFreshPreflight(ReposCase):
                     BOARD_HERDR=f"{sys.executable} {self.root / 'fake_herdr_id.py'} {hst}")
         ret_dest = self.root / "ret_id"
 
-        # 2A: Record missing `"name"` (`{"vendor": "agy"}`) refuses instead of checking `orc-7`.
-        (agystate / "orc-7.json").write_text('{"vendor": "agy"}\n', encoding="utf-8")
+        # 2A: Record missing `"name"` (`{"vendor": "agy", "started_at": 100.0}`) refuses across
+        # `retire`, `done`, Herdr `send`, Herdr `stop`, Herdr `wake`, and `peer`.
+        local_p.write_text(local_p.read_text(encoding="utf-8") + "\n- agy workers: on\n", encoding="utf-8")
+        git(self.state, "commit", "-qam", "agy on")
+        (agystate / "orc-7.json").write_text('{"vendor": "agy", "started_at": 100.0}\n', encoding="utf-8")
         r_nameless = self.run_board("retire", "orc-7", "--to", str(ret_dest), ok=False, env=henv)
         self.assertIn("holds no valid agent name", r_nameless.stderr)
         self.assertTrue(wt7.is_dir())
         r_done_nameless = self.run_board("done", "orc-7", "#7", "done", ok=False, env=henv)
         self.assertIn("holds no valid agent name", r_done_nameless.stderr)
+        for verb_args in (("send", "orc-7", "hi"), ("stop", "orc-7"), ("wake", "orc-7")):
+            r_hv = self.run_board(*verb_args, ok=False, env=henv)
+            self.assertIn("holds no valid agent name", r_hv.stderr, verb_args)
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+        import board as board_mod
+        wt_peer_src = self.checkout / ".claude" / "worktrees" / "orc-peer-src"
+        wt_peer_src.mkdir(parents=True, exist_ok=True)
+        self.board_("row", "orc-peer-src", "model=claude-opus-5-5",
+                    "worktree=`.claude/worktrees/orc-peer-src`", "state=running")
+        old_st = os.environ.get("BOARD_AGY_STATE")
+        old_agy_on = board_mod.AGY["on"]
+        os.environ["BOARD_AGY_STATE"] = str(agystate)
+        board_mod.AGY["on"] = True
+        try:
+            peer_info = board_mod.peer(
+                self.state / "BOARD.md",
+                "orc-peer-src", "orc-7", str(wt_peer_src),
+            )
+            # Nameless record forces `started_at=None` so peer delivery never types into `orc-7`.
+            self.assertIsNone(peer_info["started_at"])
+        finally:
+            board_mod.AGY["on"] = old_agy_on
+            if old_st is None:
+                os.environ.pop("BOARD_AGY_STATE", None)
+            else:
+                os.environ["BOARD_AGY_STATE"] = old_st
 
         # 2B: Record deleted AND Model cell edited to Claude while Herdr launch log / staged files exist:
         # retire, done, account switch, wake, and send --via-wake all refuse instead of skipping Herdr.
@@ -963,6 +1017,72 @@ class TestIdentityExclusionsAndFreshPreflight(ReposCase):
         r_cld_edit = self.run_board("retire", "orc-cld-edit", "--to", str(ret_dest), ok=False, env=henv)
         self.assertIn("was launched as Claude while its Model cell names agy", r_cld_edit.stderr)
         self.assertIn("restore its Model cell to Claude", r_cld_edit.stderr)
+
+        # Partial Herdr staging AFTER an earlier Claude launch (record disappears, Model cell reverted
+        # to Claude with old Claude ID intact): staged `.agy-kit/report.json` still blocks `retire`.
+        self.board_("row", "orc-cld-edit", "model=claude-opus-5-5")
+        (wt_cld / ".agy-kit").mkdir(exist_ok=True)
+        (wt_cld / ".agy-kit" / ".gitignore").write_text("*\n", encoding="utf-8")
+        (wt_cld / ".agy-kit" / "report.json").write_text('{"name": "orc-cld-edit-2"}\n', encoding="utf-8")
+        r_after_cld = self.run_board("retire", "orc-cld-edit", "--to", str(ret_dest), ok=False, env=henv)
+        self.assertIn("staged agy files exist", r_after_cld.stderr)
+        self.assertTrue(wt_cld.is_dir())
+
+        # Reusing a retired OR `done` Herdr row's name for a new Claude row does NOT inherit old Herdr logs.
+        fake_herdr_gone = self.root / "fake_herdr_gone.py"
+        fake_herdr_gone.write_text(
+            "import json, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args[:2] == ['agent', 'get']:\n"
+            "    print(json.dumps({'error': {'code': 'agent_not_found', 'message': 'not found'}, 'id': 'cli:agent:get'}))\n"
+            "else:\n"
+            "    print(json.dumps({'result': {'worktrees': []}}))\n",
+            encoding="utf-8",
+        )
+        gone_henv = dict(self.env, HERDR_ENV="1", BOARD_HERDR=f"{sys.executable} {fake_herdr_gone}")
+        wt_reuse = self.checkout / ".claude" / "worktrees" / "orc-reuse"
+        git(self.checkout, "worktree", "add", "-q", "-b", "worktree-orc-reuse", str(wt_reuse))
+        git(wt_reuse, "push", "-q", "-u", "origin", "worktree-orc-reuse")
+        self.board_("row", "orc-reuse", "model=agy gemini-4-neon high",
+                    "worktree=`.claude/worktrees/orc-reuse`", f"id={SID_T}", "state=stopped")
+        (agystate / "orc-reuse.json").write_text(json.dumps({
+            "name": "orc-reuse", "row": "orc-reuse", "vendor": "agy",
+            "worktree": str(wt_reuse), "started": True, "started_at": 50.0,
+        }), encoding="utf-8")
+        (log_dir / "orc-reuse.md").write_text(
+            f"- Launched orc-reuse (agy gemini-4-neon high, auto mode), conversation {SID_T}, "
+            f"in {wt_reuse}, Herdr pane w1:p1, by board.py launch at 2026-12-10 09:00; brief b.md\n",
+            encoding="utf-8",
+        )
+        git(self.state, "add", "log/orc-reuse.md")
+        git(self.state, "commit", "-qm", "orc-reuse log")
+        self.run_board("retire", "orc-reuse", "--to", str(self.root / "ret_reuse"), env=gone_henv)
+        # Re-add `orc-reuse` as a brand-new Claude row and launch it (even outside Herdr!).
+        self.board_("row", "orc-reuse", "model=claude-opus-5-5", "worktree=none", "state=running")
+        (self.root / "fake_cl_reuse.py").write_text(FAKE_CLAUDE, encoding="utf-8")
+        st_reuse = self.root / "cl_reuse.json"
+        st_reuse.write_text(json.dumps({"mode": "ok", "calls": [], "agents": []}), encoding="utf-8")
+        brief_reuse = self.root / "b_reuse.md"
+        brief_reuse.write_text("# Brief\n", encoding="utf-8")
+        cl_reuse_env = dict(self.env, HERDR_ENV="",
+                            BOARD_CLAUDE=f"{sys.executable} {self.root / 'fake_cl_reuse.py'} {st_reuse}",
+                            BOARD_POLL="0.01")
+        self.run_board("launch", "orc-reuse", "--in", str(self.checkout), "--no-keepwarm",
+                       "--brief", str(brief_reuse), "--wait", "1", env=cl_reuse_env)
+        # Same after `done --force` on a Herdr row with a log.
+        self.board_("row", "orc-done-reuse", "model=agy gemini-4-neon high", "worktree=none", "state=stopped")
+        (log_dir / "orc-done-reuse.md").write_text(
+            f"- Launched orc-done-reuse (agy gemini-4-neon high, auto mode), conversation {SID_T}, "
+            f"in {self.checkout}, Herdr pane w1:p2, by board.py launch at 2026-12-10 09:00; brief b.md\n",
+            encoding="utf-8",
+        )
+        git(self.state, "add", "log/orc-done-reuse.md")
+        git(self.state, "commit", "-qm", "orc-done-reuse log")
+        self.run_board("done", "orc-done-reuse", "none", "finished", "--force", env=cl_reuse_env)
+        self.board_("row", "orc-done-reuse", "model=claude-opus-5-5", "worktree=none", "state=running")
+        st_reuse.write_text(json.dumps({"mode": "ok", "calls": [], "agents": []}), encoding="utf-8")
+        self.run_board("launch", "orc-done-reuse", "--in", str(self.checkout), "--no-keepwarm",
+                       "--brief", str(brief_reuse), "--wait", "1", env=cl_reuse_env)
 
     def test_account_switch_catches_live_claude_under_disabled_herdr_model_and_unwritable_forget(self):
         import os
@@ -1051,17 +1171,86 @@ class TestIdentityExclusionsAndFreshPreflight(ReposCase):
         cl_st.write_text(json.dumps({"calls": [], "listed": []}), encoding="utf-8")
         rep_env = dict(sw_env, HERDR_ENV="1",
                        BOARD_HERDR=f"{sys.executable} {fake_herdr_rep}")
-        os.chmod(str(agystate), 0o555)
+        # Point 8 (root-safe): Replacement Claude launch refuses BEFORE starting Claude if `agy_forget`
+        # cannot remove old Herdr state (directory at `orc-rep.status.json` fails `os.unlink` even as root).
+        status_blocker = agystate / "orc-rep.status.json"
+        status_blocker.mkdir()
         try:
-            r_unw = self.run_board("launch", "orc-rep-2", "--row", "orc-rep", "--in", str(wt_rep),
+            r_unw = self.run_board("launch", "orc-rep-2", "--row", "`orc-rep`", "--in", str(wt_rep),
                                    "--no-keepwarm", "--brief", str(brief_p), "--wait", "1",
                                    ok=False, env=rep_env)
         finally:
-            os.chmod(str(agystate), 0o755)
+            status_blocker.rmdir()
         self.assertIn("Could not clear earlier agy runtime state", r_unw.stderr)
         self.assertTrue(rec_p.is_file())
         bg_calls = [a for a in json.loads(cl_st.read_text(encoding="utf-8"))["calls"] if "--bg" in a]
         self.assertEqual(bg_calls, [])
+
+        # Pre-backgrounding `claude --bg` failure (exit 1) DOES restore `orc-rep.json`, whereas
+        # post-backgrounding failure (Claude started, but `claude agents --all` returns no full ID)
+        # keeps `orc-rep.json` and staged `report.json` cleared and logs Claude start so manual
+        # `board.py row orc-rep id=<sid>` leaves no conflicting Herdr state (including backticked `--row`).
+        (wt_rep / ".agy-kit").mkdir(exist_ok=True)
+        (wt_rep / ".agy-kit" / ".gitignore").write_text("*\n", encoding="utf-8")
+        (wt_rep / ".agy-kit" / "report.json").write_text('{"name": "orc-rep"}\n', encoding="utf-8")
+        fail_cl = self.root / "fake_fail_cl.py"
+        fail_mode = self.root / "fail_mode.txt"
+        fail_cl.write_text(
+            "import json, pathlib, sys\n"
+            "mode = pathlib.Path(sys.argv[1]).read_text().strip(); args = sys.argv[2:]\n"
+            "if args[:1] == ['agents']:\n"
+            "    print('[]')\n"
+            "elif '--bg' in args:\n"
+            "    if mode == 'pre':\n"
+            "        print('not trusted'); sys.exit(1)\n"
+            "    print('backgrounded · 99887766')\n",
+            encoding="utf-8",
+        )
+        fail_env = dict(rep_env, BOARD_CLAUDE=f"{sys.executable} {fail_cl} {fail_mode}", BOARD_POLL="0.01")
+        # 1) Pre-backgrounding failure restores record and staged report.json.
+        fail_mode.write_text("pre", encoding="utf-8")
+        r_pre = self.run_board("launch", "orc-rep-2", "--row", "`orc-rep`", "--in", str(wt_rep),
+                               "--no-keepwarm", "--brief", str(brief_p), "--wait", "0.2",
+                               ok=False, env=fail_env)
+        self.assertIn("The launch failed", r_pre.stderr)
+        self.assertTrue(rec_p.is_file())
+        self.assertTrue((wt_rep / ".agy-kit" / "report.json").is_file())
+
+        # 2) Post-backgrounding missing-full-id failure leaves record & staged report.json cleared
+        # and logs Claude launch so manual `board.py row` + `account switch` sees a pure Claude row.
+        fail_mode.write_text("post", encoding="utf-8")
+        orig_poll = "10"
+        fast_launch_code = (
+            "import sys; sys.path.insert(0, sys.argv[1]); import board; "
+            "orig_poll = board.poll; "
+            "board.poll = lambda fn, w, *a, **k: orig_poll(fn, min(float(w), 0.05), *a, **k); "
+            "board.main(sys.argv[2:])"
+        )
+        kit_dir = pathlib.Path(__file__).resolve().parent.parent
+        r_post = subprocess.run(
+            [sys.executable, "-c", fast_launch_code, str(kit_dir),
+             "launch", "orc-rep-2", "--row", "`orc-rep`", "--in", str(wt_rep),
+             "--no-keepwarm", "--brief", str(brief_p), "--wait", "0.1"],
+            cwd=str(self.state), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+            env={**os.environ, **fail_env},
+        )
+        self.assertNotEqual(r_post.returncode, 0)
+        self.assertIn("gives no full id", r_post.stderr)
+        self.assertFalse(rec_p.exists())
+        self.assertFalse((wt_rep / ".agy-kit" / "report.json").exists())
+        git(self.state, "add", "log")
+        git(self.state, "commit", "-qm", "pending claude log")
+        manual_sid = "99887766-1111-4222-8333-444455556666"
+        self.board_("row", "orc-rep", f"id={manual_sid}", "state=stopped")
+        self.board_("done", "orc-notes", "none", "done", "--force")
+        git(self.state, "add", "-A")
+        subprocess.run(["git", "-C", str(self.state), "commit", "-qm", "clean"],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        os.unlink(str(proc_dir / "3"))
+        cl_st.write_text(json.dumps({"calls": [], "listed": []}), encoding="utf-8")
+        r_sw_clean = self.run_board("account", "switch", str(acct_b), "--dry-run", env=sw_env)
+        self.assertIn("Dry run: nothing changed.", r_sw_clean.stdout)
 
     def test_monotonic_excludes_lock_failure_and_temp_file_probes(self):
         import errno
@@ -1139,15 +1328,40 @@ class TestIdentityExclusionsAndFreshPreflight(ReposCase):
         chk_b_agy = subprocess.run(["git", "-C", str(wt_b), "check-ignore", "-q", ".agy-kit/messages/probe.md"])
         self.assertEqual(chk_b_agy.returncode, 0)
 
-        # Point 4A: `deliver_kit_message` refuses BEFORE creating `.tmp` when `*.md` is ignored
-        # but `*.tmp` is negated, and also checks selective real-filename rules and collision retries.
+        # Point 4A: `deliver_kit_message` refuses BEFORE creating `.send.<pid>.<hex>.tmp` when
+        # `*.md` and `.probe.*.tmp` are ignored, and ONLY `.send.*.tmp` (or `..waiter.json.*.tmp`
+        # or `.BRIEF.md.*.tmp`) is selectively negated!
         (wt_b / ".gitignore").write_text("!/.kit-messages/\n", encoding="utf-8")
         msg_dir_b = wt_b / ".kit-messages"
         msg_dir_b.mkdir()
-        (msg_dir_b / ".gitignore").write_text("*\n!*.tmp\n", encoding="utf-8")
+        (msg_dir_b / ".gitignore").write_text("*\n!.send.*.tmp\n", encoding="utf-8")
         with self.assertRaisesRegex(OSError, "not ignored by git"):
             board.deliver_kit_message(msg_dir_b, "orchestrator", "wt-b", "Secret payload.")
         self.assertEqual([p.name for p in msg_dir_b.iterdir() if p.name != ".gitignore"], [])
+
+        # `_put_in_dir_fd` (waiter / seen JSON) refuses selective `!..seen.json.*.tmp` before writing.
+        (msg_dir_b / ".gitignore").write_text("*\n!..seen.json.*.tmp\n", encoding="utf-8")
+        _, dfd_b = board._open_kit_messages_dir(msg_dir_b, create=True, worker_names=("wt-b",))
+        try:
+            with self.assertRaisesRegex(OSError, "not ignored by git"):
+                board._write_kit_seen(dfd_b, {"m.md"}, msg_dir=msg_dir_b)
+        finally:
+            os.close(dfd_b)
+        self.assertEqual([p.name for p in msg_dir_b.iterdir() if p.name != ".gitignore"], [])
+
+        # `agy_stage` refuses selective `!/.agy-kit/.BRIEF.md.*.tmp` before `stage_worker` writes `.tmp`.
+        (wt_b / ".gitignore").write_text("!/.agy-kit/\n/.agy-kit/*\n!/.agy-kit/.BRIEF.md.*.tmp\n", encoding="utf-8")
+        brief_tmp_test = self.root / "brief_stage_tmp.md"
+        brief_tmp_test.write_text("# Private brief\n", encoding="utf-8")
+        with self.assertRaises(SystemExit) as cm_st:
+            board.agy_stage(
+                self.state / "BOARD.md",
+                (self.state / "BOARD.md").read_text(encoding="utf-8").split("\n"),
+                str(wt_b), str(brief_tmp_test), "wt-b", str(kit_dir), rowkey="wt-b", vendor="agy",
+            )
+        self.assertIn(".BRIEF.md.", str(cm_st.exception.code))
+        self.assertFalse((wt_b / ".agy-kit").exists())
+        (wt_b / ".gitignore").write_text("!/.kit-messages/\n", encoding="utf-8")
 
         # Selective rule exposing only real orchestrator message filenames (not `probe.md`).
         (msg_dir_b / ".gitignore").write_text("*\n!*_orchestrator_*.md\n", encoding="utf-8")
@@ -1203,7 +1417,7 @@ class TestIdentityExclusionsAndFreshPreflight(ReposCase):
         agy_msg_b = wt_b / ".agy-kit" / "messages"
         agy_msg_b.mkdir(parents=True)
         (wt_b / ".agy-kit" / ".gitignore").write_text("*\n!messages/\n", encoding="utf-8")
-        (agy_msg_b / ".gitignore").write_text("*\n!*.tmp\n", encoding="utf-8")
+        (agy_msg_b / ".gitignore").write_text("*\n!.message.*.tmp\n", encoding="utf-8")
         fake_h_peer = self.root / "fake_h_peer.py"
         fake_h_peer.write_text(
             "import json\nprint(json.dumps({'result': {'agents': []}}))\n",
@@ -1418,6 +1632,48 @@ class TestIdentityExclusionsAndFreshPreflight(ReposCase):
         self.assertIn("not ignored by git", ref_send.stderr)
         stop_calls = [a for a in json.loads(cl_st.read_text(encoding="utf-8"))["calls"] if a[:1] == ["stop"]]
         self.assertEqual(stop_calls, [])
+
+        # If a session ID change happens on `BOARD.md` during `stop` settlement, `wake` refuses
+        # (`expected_sid` mismatch) instead of delivering the message to a different session!
+        other_sid = "77777777-2222-4333-8444-555555555555"
+        self.board_("row", "orc-fresh", f"id={SID_T}",
+                    "worktree=`.claude/worktrees/orc-good`", "state=running")
+        transcript_p.write_text(
+            json.dumps({"type": "system", "subtype": "turn_duration", "uuid": "u3", "durationMs": 10}) + "\n",
+            encoding="utf-8",
+        )
+        swap_cl = self.root / "fake_swap_cl.py"
+        swap_st = self.root / "swap_cl.json"
+        swap_st.write_text(json.dumps({"calls": [], "stopped": False}), encoding="utf-8")
+        swap_cl.write_text(
+            "import json, pathlib, subprocess, sys\n"
+            "sf = sys.argv[1]; args = sys.argv[2:]\n"
+            "st = json.load(open(sf)); st['calls'].append(args)\n"
+            "if args[:1] == ['agents']:\n"
+            "    state = 'stopped' if st['stopped'] else 'done'\n"
+            f"    items = [{{'id': {SID_T[:8]!r}, 'sessionId': {SID_T!r}, 'name': 'orc-fresh', 'cwd': {str(wt_good)!r}, 'state': state}}]\n"
+            "    if '--all' not in args:\n"
+            "        items = []\n"
+            "    json.dump(st, open(sf, 'w'))\n"
+            "    print(json.dumps(items))\n"
+            "elif args[:1] == ['stop']:\n"
+            "    st['stopped'] = True\n"
+            f"    bp = pathlib.Path({str(self.state / 'BOARD.md')!r})\n"
+            f"    bp.write_text(bp.read_text(encoding='utf-8').replace({SID_T!r}, {other_sid!r}), encoding='utf-8')\n"
+            f"    subprocess.run(['git', '-C', {str(self.state)!r}, 'commit', '-qam', 'swap sid'], check=True)\n"
+            "    json.dump(st, open(sf, 'w'))\n"
+            "    print('stopped')\n"
+            "else:\n"
+            "    json.dump(st, open(sf, 'w'))\n"
+            "    print('resumed')\n",
+            encoding="utf-8",
+        )
+        swap_env = dict(fresh_env, BOARD_CLAUDE=f"{sys.executable} {swap_cl} {swap_st}")
+        ref_swap = self.run_board("send", "orc-fresh", "Do not leak to other sid.", "--via-wake",
+                                  "--wait", "2", ok=False, env=swap_env)
+        self.assertIn("Session id changed", ref_swap.stderr)
+        resume_calls = [a for a in json.loads(swap_st.read_text(encoding="utf-8"))["calls"] if "--resume" in a]
+        self.assertEqual(resume_calls, [])
 
 
 if __name__ == "__main__":

@@ -20,10 +20,16 @@ def flat(name):
 
 
 def assert_no_machine_paths(testcase, text, label):
-    home = os.path.expanduser("~").rstrip("/")
+    import pwd
     testcase.assertIsNone(re.search(r"/home/(?!me/)|/Users/", text), label)
-    if home and home != "/":
-        testcase.assertNotIn(home, text, label)
+    homes = [os.path.expanduser("~").rstrip("/")]
+    try:
+        homes.append(pwd.getpwuid(os.getuid()).pw_dir.rstrip("/"))
+    except (KeyError, AttributeError):
+        pass
+    for home in homes:
+        if home and home != "/":
+            testcase.assertNotIn(home, text, label)
 
 
 class TestTested(unittest.TestCase):
