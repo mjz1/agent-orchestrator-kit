@@ -17,6 +17,7 @@ import unittest
 KIT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(KIT))
 sys.path.insert(0, str(KIT / "tests"))
+import runtime_state  # noqa: E402,F401
 
 import vendors  # noqa: E402
 # Only these: importing a TestCase subclass from test_board would run its tests a second time.

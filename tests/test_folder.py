@@ -13,6 +13,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import runtime_state  # noqa: E402,F401
 import test_agy  # noqa: E402
 import test_board  # noqa: E402
 import test_repos  # noqa: E402

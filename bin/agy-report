@@ -207,10 +207,27 @@ def proc_start_time(pid):
     return fields[19] if len(fields) >= 20 and fields[19].isdigit() else None
 
 
+def check_forbidden_state(path, code=1):
+    """Refuse when PATH resolves to or inside any folder in $BOARD_FORBID_STATE_DIRS (tests)."""
+    raw = os.environ.get("BOARD_FORBID_STATE_DIRS") or ""
+    if not raw or not path:
+        return
+    real = os.fsencode(os.path.realpath(os.path.abspath(native(path))))
+    sep = os.fsencode(os.sep)
+    for entry in raw.split(os.pathsep):
+        if not entry:
+            continue
+        forbid = os.fsencode(os.path.realpath(os.path.abspath(entry))).rstrip(sep)
+        if forbid and (real == forbid or real.startswith(forbid + sep)):
+            fail(f"report: refusing to access real runtime state folder: {native(path)}", code)
+
+
 def default_state_dir():
     """Fallback agy state folder matching agy.state_dir() when report.json lacks `state`."""
-    return os.environ.get("BOARD_AGY_STATE") or os.path.join(
+    out = os.environ.get("BOARD_AGY_STATE") or os.path.join(
         os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "orchestrator-kit", "agy")
+    check_forbidden_state(out)
+    return out
 
 
 def recent(stamp):
@@ -273,6 +290,7 @@ def record_undelivered(state_dir, address, kind, sender, recipient, written, rea
     the caller; True when the record was written."""
     if not state_dir or not isinstance(state_dir, str):
         return False
+    check_forbidden_state(state_dir)
     try:
         folder = os.path.join(native(state_dir), "sends")
         if os.path.islink(folder):
@@ -466,8 +484,8 @@ def _escape_git_rel_bytes(rel_b):
 def ensure_git_excluded(target_b, patterns_b, probes_b, tracked_b, on_refuse, on_sandbox):
     """Verify (and, when PATTERNS_B is non-empty, install in `<common>/info/exclude`) effective git
     exclusions for PROBES_B and untracked status for TRACKED_B inside TARGET_B (bytes). No-op when
-    TARGET_B is outside any git worktree. Rolls back `info/exclude` if `.gitignore` rules still
-    leave any probe unignored."""
+    TARGET_B is outside any git worktree. Appends patterns monotonically under `.exclude.lock`
+    (never rolling back shared exclusions and failing closed if `.exclude.lock` cannot be taken)."""
     if not target_b or not os.path.isdir(target_b):
         return
     git_env = dict(os.environ, LC_ALL="C")
@@ -555,26 +573,19 @@ def ensure_git_excluded(target_b, patterns_b, probes_b, tracked_b, on_refuse, on
     if not adj_patterns:
         names_str = ", ".join(p.decode("utf-8", "replace") for p in missing)
         on_refuse(f"private worker files are not ignored by git in {os.fsdecode(target_b)} ({names_str})")
-    had_info = os.path.isdir(info_b)
     lock_b = os.path.join(info_b, b".exclude.lock")
-    had_lock = os.path.lexists(lock_b)
     lock_fh = None
-    had_excl = False
-    prev_bytes = None
-    wrote_excl = False
     try:
         os.makedirs(info_b, exist_ok=True)
         lfd = os.open(lock_b, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
         lock_fh = os.fdopen(lfd, "rb")
-        try:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-        except OSError:
-            pass
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
         # Re-check under the lock in case a concurrent process already installed the exclusions.
         missing = _unignored()
         if not missing:
             return
         had_excl = os.path.isfile(excl_b)
+        prev_bytes = None
         existing = set()
         if had_excl:
             with open(excl_b, "rb") as fh:
@@ -588,7 +599,6 @@ def ensure_git_excluded(target_b, patterns_b, probes_b, tracked_b, on_refuse, on
                 for pat in to_add:
                     fh.write(pat + b"\n")
                 fh.flush()
-            wrote_excl = True
     except OSError as e:
         if lock_fh is not None:
             try:
@@ -601,15 +611,6 @@ def ensure_git_excluded(target_b, patterns_b, probes_b, tracked_b, on_refuse, on
     try:
         still_missing = _unignored()
         if still_missing:
-            if wrote_excl:
-                try:
-                    if had_excl and prev_bytes is not None:
-                        with open(excl_b, "wb") as fh:
-                            fh.write(prev_bytes)
-                    elif not had_excl:
-                        os.unlink(excl_b)
-                except OSError:
-                    pass
             names_str = ", ".join(p.decode("utf-8", "replace") for p in still_missing)
             on_refuse(f"private worker files are not ignored by git in {os.fsdecode(target_b)} "
                       f"({names_str}; check {os.fsdecode(excl_b)} and .gitignore rules)")
@@ -621,13 +622,6 @@ def ensure_git_excluded(target_b, patterns_b, probes_b, tracked_b, on_refuse, on
                 pass
             try:
                 lock_fh.close()
-            except OSError:
-                pass
-        if not had_info and not os.path.lexists(excl_b):
-            try:
-                if not had_lock:
-                    os.unlink(lock_b)
-                os.rmdir(info_b)
             except OSError:
                 pass
 
@@ -732,7 +726,7 @@ def delivered(folder, tail):
     return found
 
 
-def deliver(folder, src, sender, short, fixed_name=None):
+def deliver(folder, src, sender, short, fixed_name=None, tmp_name=None):
     """Copy the open file SRC into FOLDER (bytes) as FIXED_NAME (or
     `<YYYYMMDD-HHMMSS>_<sender>_<SHORT>.md`) and return (the file's name, its size, was it copied
     now?). The bytes are written in chunks under a temporary name in the same folder (O_EXCL,
@@ -744,7 +738,8 @@ def deliver(folder, src, sender, short, fixed_name=None):
     final = os.path.join(folder, utf8(name))
     if os.path.lexists(final):
         return name, None, False
-    tmp = os.path.join(folder, b".message." + str(os.getpid()).encode("ascii") + b".tmp")
+    tmp_b = utf8(tmp_name) if tmp_name else (b".message." + str(os.getpid()).encode("ascii") + b".tmp")
+    tmp = os.path.join(folder, tmp_b)
     try:
         try:
             os.unlink(tmp)
@@ -841,6 +836,7 @@ def message(argv):
         if not (one_path(kit) and one_path(state)):
             refuse("this report.json is of before messages (it names no kit and no state folder): ask the "
                    "orchestrator to wake or launch you again")
+        check_forbidden_state(state, REFUSED)
     # The body: a regular file, opened without following a link, or the text given.
     if path is not None:
         try:
@@ -923,11 +919,13 @@ def message(argv):
     rel_b = utf8(rel)
     r_inbox_b = b"INBOX_" + utf8(peer["row"]) + b".md"
     msg_filename = f"{datetime.datetime.now():%Y%m%d-%H%M%S}_{name}_{short}.md"
+    tmp_filename = f".message.{os.getpid()}.tmp"
     cand_msg_b = rel_b + b"/" + utf8(msg_filename)
+    cand_tmp_b = rel_b + b"/" + utf8(tmp_filename)
     ensure_git_excluded(
         wt,
         (b"/" + top_level_b + b"/", b"/INBOX_*.md", b"/DECISIONS_*.md", b"/HANDOFF*.md"),
-        (rel_b + b"/probe.md", cand_msg_b, top_level_b + b"/.gitignore", rel_b + b"/.lock", r_inbox_b),
+        (rel_b + b"/probe.md", cand_msg_b, cand_tmp_b, top_level_b + b"/.gitignore", rel_b + b"/.lock", r_inbox_b),
         (top_level_b, r_inbox_b),
         on_refuse=refuse,
         on_sandbox=out_of_reach,
@@ -973,7 +971,7 @@ def message(argv):
     # The same message twice (auto mode repeats a command that failed): nothing copied or typed.
     if not earlier:
         try:
-            file, copied, new = deliver(folder, src, name, short, fixed_name=msg_filename)
+            file, copied, new = deliver(folder, src, name, short, fixed_name=msg_filename, tmp_name=tmp_filename)
         except OSError as e:
             copy_failed(e)
         if not new:  # the name of this second, this sender and this hash exists: the same message
@@ -1044,6 +1042,7 @@ def main(argv):
         return message(argv)
     name, inbox, address, conf = read_config()
     state_dir = conf.get("state") if isinstance(conf.get("state"), str) and conf.get("state") else default_state_dir()
+    check_forbidden_state(state_dir)
     if not argv or argv[0].upper() not in TAGS:
         fail(f"{USAGE}\nTAG is one of {', '.join(TAGS)}")
     tag, rest, text, nudge, wait = argv[0].upper(), argv[1:], None, True, 120.0

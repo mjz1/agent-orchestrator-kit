@@ -139,13 +139,34 @@ def result(args, timeout=60, herdr_fn=None):
     return res
 
 
+FORBID_STATE_ENV = "BOARD_FORBID_STATE_DIRS"
+
+
+def check_forbidden_state(path):
+    """Fail if PATH resolves to or inside any directory in $BOARD_FORBID_STATE_DIRS (set by the
+    test suite so no test or subprocess can touch real worker state)."""
+    raw = os.environ.get(FORBID_STATE_ENV) or ""
+    if not raw or not path:
+        return
+    real = os.fsencode(os.path.realpath(os.path.abspath(str(path))))
+    sep = os.fsencode(os.sep)
+    for entry in raw.split(os.pathsep):
+        if not entry:
+            continue
+        forbid = os.fsencode(os.path.realpath(os.path.abspath(entry))).rstrip(sep)
+        if forbid and (real == forbid or real.startswith(forbid + sep)):
+            raise RuntimeError(f"Refusing to access real runtime state folder: {path}")
+
+
 def state_dir():
     """Where Herdr worker launch records, status files, plugins and send records live:
     $BOARD_AGY_STATE, else the user's state folder. Outside the board's git folder, which `check`
     wants clean."""
     base = os.environ.get("BOARD_AGY_STATE") or os.path.join(
         os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "orchestrator-kit", "agy")
-    return pathlib.Path(os.path.abspath(base))  # status hooks run in the worktree, board.py elsewhere
+    resolved = pathlib.Path(os.path.abspath(base))  # status hooks run in the worktree, board.py elsewhere
+    check_forbidden_state(resolved)
+    return resolved
 
 
 def record_path(name):

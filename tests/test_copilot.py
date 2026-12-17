@@ -17,7 +17,9 @@ import unittest
 from unittest import mock
 
 KIT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(KIT))
+import runtime_state  # noqa: E402,F401
 
 import copilot  # noqa: E402
 import herdr_workers  # noqa: E402

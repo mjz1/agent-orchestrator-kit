@@ -7,7 +7,9 @@ import os
 import unittest
 
 KIT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(KIT))
+import runtime_state  # noqa: E402,F401
 import check_post  # noqa: E402
 
 GOOD = """## Summary

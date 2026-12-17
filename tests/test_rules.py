@@ -10,6 +10,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import runtime_state  # noqa: E402,F401
 from test_board import BRIEF_LOCAL, KIT, git  # noqa: E402
 from test_repos import ReposCase  # noqa: E402
 

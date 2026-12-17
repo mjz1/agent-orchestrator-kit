@@ -12,6 +12,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import runtime_state  # noqa: E402
 from test_board import BoardCase, FAKE_CLAUDE, FAKE_HERDR, FAKE_RM, INDEX, NO_PROC, SID_T, git  # noqa: E402
 
 # gh per repo: the data file is {where: test_board's FAKE_GH data}, WHERE being the repo the call
@@ -758,6 +759,665 @@ class TestMultiRepoLifecycle(ReposCase):
         r_c = subprocess.run([sys.executable, "-c", code, kit_dir, os.fsencode(str(wt_accent))],
                              env=c_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(r_c.returncode, 0, r_c.stderr)
+
+
+class TestRuntimeStateIsolation(ReposCase):
+    def test_every_test_module_imports_runtime_state_and_isolates_state_dir(self):
+        import os
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+        import herdr_workers
+        tests_dir = pathlib.Path(__file__).resolve().parent
+        test_files = sorted(tests_dir.glob("test_*.py"))
+        self.assertTrue(test_files)
+        for tf in test_files:
+            self.assertIn("import runtime_state", tf.read_text(encoding="utf-8"), tf.name)
+
+        self.assertTrue(runtime_state.FORBIDDEN_STATE_DIRS)
+        cur_state = os.path.realpath(str(herdr_workers.state_dir()))
+        env_state = os.path.realpath(self.env["BOARD_AGY_STATE"])
+        for forbid in runtime_state.FORBIDDEN_STATE_DIRS:
+            self.assertNotEqual(cur_state, forbid)
+            self.assertFalse(cur_state.startswith(forbid + os.sep))
+            self.assertNotEqual(env_state, forbid)
+            self.assertFalse(env_state.startswith(forbid + os.sep))
+
+    def test_done_in_repos_case_and_forbidden_state_guard_protect_real_state(self):
+        import os
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+        import herdr_workers
+        kit_dir = pathlib.Path(__file__).resolve().parent.parent
+
+        # Simulate a real machine state directory registered in BOARD_FORBID_STATE_DIRS:
+        # 1) Normal `done orc-7 --force` under ReposCase touches only isolated state, never real_like.
+        real_like = self.root / "simulated_real_state"
+        real_like.mkdir()
+        live_rec = real_like / "orc-7.json"
+        live_rec.write_text('{"name": "orc-7", "vendor": "agy"}\n', encoding="utf-8")
+        self.board_("done", "orc-7", "#7", "done", "--force")
+        self.assertTrue(live_rec.is_file())
+
+        # 2) Direct in-process access to a forbidden state folder fails immediately.
+        forbid_val = os.pathsep.join(list(runtime_state.FORBIDDEN_STATE_DIRS) + [str(real_like)])
+        old_state = os.environ.get("BOARD_AGY_STATE")
+        old_forbid = os.environ.get(runtime_state.FORBID_STATE_ENV)
+        try:
+            os.environ[runtime_state.FORBID_STATE_ENV] = forbid_val
+            os.environ["BOARD_AGY_STATE"] = str(real_like)
+            with self.assertRaisesRegex(RuntimeError, "Refusing to access real runtime state folder"):
+                herdr_workers.state_dir()
+            os.environ["BOARD_AGY_STATE"] = str(real_like / "nested")
+            with self.assertRaisesRegex(RuntimeError, "Refusing to access real runtime state folder"):
+                herdr_workers.state_dir()
+        finally:
+            if old_state is None:
+                os.environ.pop("BOARD_AGY_STATE", None)
+            else:
+                os.environ["BOARD_AGY_STATE"] = old_state
+            if old_forbid is None:
+                os.environ.pop(runtime_state.FORBID_STATE_ENV, None)
+            else:
+                os.environ[runtime_state.FORBID_STATE_ENV] = old_forbid
+
+        # 3) Subprocess `board.py` stripped of BOARD_AGY_STATE and XDG_STATE_HOME fails before touching
+        # the machine's real state folder (Popen hook keeps BOARD_FORBID_STATE_DIRS active).
+        self.board_("row", "orc-guard", "state=done")
+        stripped = {k: v for k, v in self.env.items()
+                    if k not in ("BOARD_AGY_STATE", "XDG_STATE_HOME", runtime_state.FORBID_STATE_ENV)}
+        stripped["PATH"] = os.environ.get("PATH", "")
+        stripped["HOME"] = os.environ.get("HOME", "")
+        r_board = subprocess.run(
+            [sys.executable, str(kit_dir / "board.py"), "done", "orc-guard", "none", "done", "--force"],
+            cwd=str(self.state), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, env=stripped,
+        )
+        self.assertNotEqual(r_board.returncode, 0)
+        self.assertIn("Refusing to access real runtime state folder", r_board.stderr)
+
+        # 4) Subprocess `bin/agy-report` whose report.json names a forbidden state folder refuses before writing.
+        stage_dir = self.root / "stage_guard"
+        stage_dir.mkdir()
+        inbox_p = self.root / "INBOX_orc-guard.md"
+        report_copy = stage_dir / "report"
+        report_copy.write_bytes((kit_dir / "bin" / "agy-report").read_bytes())
+        (stage_dir / "report.json").write_text(json.dumps({
+            "name": "orc-guard",
+            "inbox": str(inbox_p),
+            "address": str(self.state / "ADDRESS"),
+            "kit": str(kit_dir),
+            "state": str(real_like),
+        }), encoding="utf-8")
+        rep_env = dict(self.env)
+        rep_env[runtime_state.FORBID_STATE_ENV] = forbid_val
+        r_rep = subprocess.run(
+            [sys.executable, str(report_copy), "DONE", "Finished."],
+            cwd=str(stage_dir), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, env=rep_env,
+        )
+        self.assertNotEqual(r_rep.returncode, 0)
+        self.assertIn("refusing to access real runtime state folder", r_rep.stderr)
+        self.assertFalse(inbox_p.exists())
+        self.assertTrue(live_rec.is_file())
+
+
+class TestIdentityExclusionsAndFreshPreflight(ReposCase):
+    def _init_repo(self, path):
+        origin = self.root / f"{path.name}.origin.git"
+        git(self.root, "init", "-q", "--bare", str(origin))
+        git(self.root, "init", "-q", str(path))
+        for k, v in (("user.email", "t@example.com"), ("user.name", "t")):
+            git(path, "config", k, v)
+        git(path, "remote", "add", "origin", str(origin))
+        (path / "README.md").write_text(f"# {path.name}\n", encoding="utf-8")
+        git(path, "add", ".")
+        git(path, "commit", "-qm", "init")
+        git(path, "push", "-q", "origin", "HEAD:main")
+        git(self.root, "--git-dir", str(origin), "symbolic-ref", "HEAD", "refs/heads/main")
+        git(path, "fetch", "-q", "origin")
+        git(path, "remote", "set-head", "origin", "main")
+        return origin
+
+    def test_ambiguous_herdr_identity_missing_record_under_claude_and_partial_launch_guidance(self):
+        import os
+        import socket
+        self._init_repo(self.checkout)
+        local_p = self.state / "LOCAL.md"
+        local_p.write_text(
+            local_p.read_text(encoding="utf-8").replace(
+                "- Node: nodeA", f"- Node: {socket.gethostname().split('.')[0]}"
+            ),
+            encoding="utf-8",
+        )
+        git(self.state, "commit", "-qam", "node")
+
+        wt7 = self.checkout / ".claude" / "worktrees" / "orc-7"
+        git(self.checkout, "worktree", "add", "-q", "-b", "worktree-orc-7", str(wt7))
+        git(wt7, "push", "-q", "-u", "origin", "worktree-orc-7")
+        self.board_("row", "orc-7", "model=agy gemini-4-neon high",
+                    "worktree=`.claude/worktrees/orc-7`", f"id={SID_T}", "state=running")
+
+        agystate = pathlib.Path(self.env["BOARD_AGY_STATE"])
+        hst = self.root / "herdr_id.json"
+        (self.root / "fake_herdr_id.py").write_text(FAKE_HERDR, encoding="utf-8")
+        # Replacement `orc-7-2 --row orc-7` runs live in Herdr while `orc-7` itself is not found.
+        hst.write_text(json.dumps({
+            "worktrees": [], "panes": {}, "calls": [],
+            "agents": {"orc-7-2": {"agent": "agy", "agent_status": "working", "pane_id": "w2:p1", "name": "orc-7-2"}},
+        }), encoding="utf-8")
+        henv = dict(self.env, HERDR_ENV="1",
+                    BOARD_HERDR=f"{sys.executable} {self.root / 'fake_herdr_id.py'} {hst}")
+        ret_dest = self.root / "ret_id"
+
+        # 2A: Record missing `"name"` (`{"vendor": "agy"}`) refuses instead of checking `orc-7`.
+        (agystate / "orc-7.json").write_text('{"vendor": "agy"}\n', encoding="utf-8")
+        r_nameless = self.run_board("retire", "orc-7", "--to", str(ret_dest), ok=False, env=henv)
+        self.assertIn("holds no valid agent name", r_nameless.stderr)
+        self.assertTrue(wt7.is_dir())
+        r_done_nameless = self.run_board("done", "orc-7", "#7", "done", ok=False, env=henv)
+        self.assertIn("holds no valid agent name", r_done_nameless.stderr)
+
+        # 2B: Record deleted AND Model cell edited to Claude while Herdr launch log / staged files exist:
+        # retire, done, account switch, wake, and send --via-wake all refuse instead of skipping Herdr.
+        (agystate / "orc-7.json").unlink()
+        log_dir = self.state / "log"
+        log_dir.mkdir(exist_ok=True)
+        (log_dir / "orc-7.md").write_text(
+            f"- Launched orc-7-2 (agy gemini-4-neon high, auto mode), conversation {SID_T}, "
+            f"in {wt7}, Herdr pane w2:p1, by board.py launch at 2026-12-10 10:00; brief b.md\n",
+            encoding="utf-8",
+        )
+        git(self.state, "add", "log/orc-7.md")
+        git(self.state, "commit", "-qm", "herdr launch log")
+        self.board_("row", "orc-7", "model=claude-opus-5-5")
+
+        r_gone_ret = self.run_board("retire", "orc-7", "--to", str(ret_dest), ok=False, env=henv)
+        self.assertIn("no launch record", r_gone_ret.stderr)
+        self.assertIn("relaunch", r_gone_ret.stderr)
+        self.assertTrue(wt7.is_dir())
+        r_gone_done = self.run_board("done", "orc-7", "#7", "done", ok=False, env=henv)
+        self.assertIn("no launch record", r_gone_done.stderr)
+
+        # Even without log/orc-7.md, staged `.agy-kit/report.json` under a Claude Model cell refuses.
+        git(self.state, "rm", "-q", "log/orc-7.md")
+        git(self.state, "commit", "-qm", "drop log")
+        (wt7 / ".agy-kit").mkdir(exist_ok=True)
+        (wt7 / ".agy-kit" / ".gitignore").write_text("*\n", encoding="utf-8")
+        (wt7 / ".agy-kit" / "report.json").write_text('{"name": "orc-7-2"}\n', encoding="utf-8")
+        r_stage_ret = self.run_board("retire", "orc-7", "--to", str(ret_dest), ok=False, env=henv)
+        self.assertIn("no launch record", r_stage_ret.stderr)
+        self.assertIn("staged agy files exist", r_stage_ret.stderr)
+        self.assertTrue(wt7.is_dir())
+
+        # Claude-launched row whose Model cell was edited to `agy` without launching `agy` names recovery.
+        wt_cld = self.checkout / ".claude" / "worktrees" / "orc-cld-edit"
+        git(self.checkout, "worktree", "add", "-q", "-b", "worktree-orc-cld-edit", str(wt_cld))
+        git(wt_cld, "push", "-q", "-u", "origin", "worktree-orc-cld-edit")
+        self.board_("row", "orc-cld-edit", "model=agy gemini-4-neon high",
+                    "worktree=`.claude/worktrees/orc-cld-edit`", f"id={SID_T}", "state=stopped")
+        log_dir.mkdir(exist_ok=True)
+        (log_dir / "orc-cld-edit.md").write_text(
+            f"- Launched orc-cld-edit, session {SID_T}, in {wt_cld}, by board.py launch at 2026-12-10 10:00; brief b.md\n",
+            encoding="utf-8",
+        )
+        git(self.state, "add", "log/orc-cld-edit.md")
+        git(self.state, "commit", "-qm", "claude launch log")
+        r_cld_edit = self.run_board("retire", "orc-cld-edit", "--to", str(ret_dest), ok=False, env=henv)
+        self.assertIn("was launched as Claude while its Model cell names agy", r_cld_edit.stderr)
+        self.assertIn("restore its Model cell to Claude", r_cld_edit.stderr)
+
+    def test_account_switch_catches_live_claude_under_disabled_herdr_model_and_unwritable_forget(self):
+        import os
+        import socket
+        self._init_repo(self.checkout)
+        acct_a = self.root / "acct_a"
+        acct_b = self.root / "acct_b"
+        for acc in (acct_a, acct_b):
+            (acc / "projects").mkdir(parents=True)
+            (acc / ".claude.json").write_text(json.dumps({
+                "projects": {
+                    str(self.checkout): {"hasTrustDialogAccepted": True},
+                    str(self.root / "project" / "alpha"): {"hasTrustDialogAccepted": True},
+                    str(self.root / "project" / "alpha-tools"): {"hasTrustDialogAccepted": True},
+                },
+                "mcpServers": {},
+            }), encoding="utf-8")
+        (self.state / "account.env").write_text(f"CLAUDE_CONFIG_DIR={acct_a}\n", encoding="utf-8")
+        local_p = self.state / "LOCAL.md"
+        local_p.write_text(
+            local_p.read_text(encoding="utf-8").replace(
+                "- Node: nodeA", f"- Node: {socket.gethostname().split('.')[0]}"
+            ),
+            encoding="utf-8",
+        )
+        git(self.state, "add", "account.env", "LOCAL.md")
+        git(self.state, "commit", "-qm", "accounts")
+
+        # Point 7: Live Claude session running in the main checkout (`worktree=none`), identified via
+        # tasks fd in BOARD_PROC, while its Model cell was changed to a disabled Herdr vendor (`agy`).
+        self.board_("done", "orc-7", "#7", "done", "--force")
+        self.board_("row", "orc-notes", f"id={SID_T}", "model=agy gemini-4-neon high",
+                    "worktree=none", "state=running")
+        proc_dir = pathlib.Path(self.env["BOARD_PROC"]) / "4242" / "fd"
+        proc_dir.mkdir(parents=True)
+        os.symlink(f"/tmp/claude-1000/mainrepo/{SID_T}/tasks", str(proc_dir / "3"))
+
+        fake_cl = self.root / "fake_sw_cl.py"
+        cl_st = self.root / "sw_cl.json"
+        cl_st.write_text(json.dumps({"calls": [], "listed": [
+            {"id": SID_T[:8], "sessionId": SID_T, "name": "orc-notes", "cwd": str(self.checkout), "state": "working"}
+        ]}), encoding="utf-8")
+        fake_cl.write_text(
+            "import json, sys\n"
+            "st = json.load(open(sys.argv[1])); args = sys.argv[2:]\n"
+            "st['calls'].append(args); json.dump(st, open(sys.argv[1], 'w'))\n"
+            "if args[:2] == ['auth', 'status']: print(json.dumps({'loggedIn': True}))\n"
+            "elif args[:1] == ['agents']: print(json.dumps(st['listed']))\n"
+            "elif '--bg' in args: print('backgrounded · 11223344')\n",
+            encoding="utf-8",
+        )
+        sw_env = dict(self.env, BOARD_CLAUDE=f"{sys.executable} {fake_cl} {cl_st}")
+        r_sw_off = self.run_board("account", "switch", str(acct_b), "--dry-run", ok=False, env=sw_env)
+        self.assertIn("orc-notes has a live Claude session while its Model cell names agy", r_sw_off.stderr)
+
+        # Also caught when `- agy workers: on` is enabled in LOCAL.md.
+        local_p.write_text(local_p.read_text(encoding="utf-8") + "\n- agy workers: on\n", encoding="utf-8")
+        git(self.state, "commit", "-qam", "agy on")
+        r_sw_on = self.run_board("account", "switch", str(acct_b), "--dry-run", ok=False, env=sw_env)
+        self.assertIn("orc-notes has a live Claude session while its Model cell names agy", r_sw_on.stderr)
+
+        # Point 8: Replacement Claude launch refuses BEFORE starting Claude if `agy_forget` cannot
+        # remove the old Herdr launch record (unwritable runtime state directory).
+        agystate = pathlib.Path(self.env["BOARD_AGY_STATE"])
+        wt_rep = self.checkout / ".claude" / "worktrees" / "orc-rep"
+        git(self.checkout, "worktree", "add", "-q", "-b", "worktree-orc-rep", str(wt_rep))
+        self.board_("row", "orc-rep", "model=claude-opus-5-5",
+                    "worktree=`.claude/worktrees/orc-rep`", "state=stopped")
+        rec_p = agystate / "orc-rep.json"
+        rec_p.write_text(json.dumps({
+            "name": "orc-rep", "row": "orc-rep", "vendor": "agy",
+            "worktree": str(wt_rep), "started": True, "started_at": 100.0,
+        }), encoding="utf-8")
+        fake_herdr_rep = self.root / "fake_herdr_rep.py"
+        fake_herdr_rep.write_text(
+            "import json, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args[:2] == ['agent', 'get']:\n"
+            "    print(json.dumps({'error': {'code': 'agent_not_found', 'message': 'not found'}, 'id': 'cli:agent:get'}))\n"
+            "else:\n"
+            "    print(json.dumps({'result': {'worktrees': []}}))\n",
+            encoding="utf-8",
+        )
+        brief_p = self.root / "rep_brief.md"
+        brief_p.write_text("# Brief\n", encoding="utf-8")
+        cl_st.write_text(json.dumps({"calls": [], "listed": []}), encoding="utf-8")
+        rep_env = dict(sw_env, HERDR_ENV="1",
+                       BOARD_HERDR=f"{sys.executable} {fake_herdr_rep}")
+        os.chmod(str(agystate), 0o555)
+        try:
+            r_unw = self.run_board("launch", "orc-rep-2", "--row", "orc-rep", "--in", str(wt_rep),
+                                   "--no-keepwarm", "--brief", str(brief_p), "--wait", "1",
+                                   ok=False, env=rep_env)
+        finally:
+            os.chmod(str(agystate), 0o755)
+        self.assertIn("Could not clear earlier agy runtime state", r_unw.stderr)
+        self.assertTrue(rec_p.is_file())
+        bg_calls = [a for a in json.loads(cl_st.read_text(encoding="utf-8"))["calls"] if "--bg" in a]
+        self.assertEqual(bg_calls, [])
+
+    def test_monotonic_excludes_lock_failure_and_temp_file_probes(self):
+        import errno
+        import fcntl
+        import importlib.machinery
+        import importlib.util
+        import os
+        from unittest import mock
+
+        kit_dir = pathlib.Path(__file__).resolve().parent.parent
+        sys.path.insert(0, str(kit_dir))
+        import board
+
+        loader = importlib.machinery.SourceFileLoader("agy_report_mod", str(kit_dir / "bin" / "agy-report"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        agy_report_mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(agy_report_mod)
+
+        self._init_repo(self.checkout)
+        wt_a = self.checkout / ".claude" / "worktrees" / "wt-a"
+        wt_b = self.checkout / ".claude" / "worktrees" / "wt-b"
+        git(self.checkout, "worktree", "add", "-q", "-b", "worktree-wt-a", str(wt_a))
+        git(self.checkout, "worktree", "add", "-q", "-b", "worktree-wt-b", str(wt_b))
+        excl_file = self.checkout / ".git" / "info" / "exclude"
+        if excl_file.exists():
+            excl_file.unlink()
+
+        # Point 3B: Lock acquisition failure fails closed without modifying `info/exclude` in both
+        # `board.ensure_worker_excludes` and `bin/agy-report.ensure_git_excluded`.
+        with mock.patch.object(fcntl, "flock", side_effect=OSError(errno.EIO, "simulated flock error")):
+            with self.assertRaises(SystemExit) as cm_b:
+                board.ensure_worker_excludes(str(wt_b), worker_names=("wt-b",))
+            self.assertIn("Could not write git exclusions", str(cm_b.exception.code))
+            self.assertFalse(excl_file.exists())
+
+            refused_msgs = []
+            with self.assertRaises(RuntimeError):
+                agy_report_mod.ensure_git_excluded(
+                    os.fsencode(str(wt_b)),
+                    (b"/INBOX_*.md",),
+                    (b"INBOX_wt-b.md",),
+                    (b"INBOX_wt-b.md",),
+                    on_refuse=lambda m: (refused_msgs.append(m), (_ for _ in ()).throw(RuntimeError(m))),
+                    on_sandbox=lambda m: (_ for _ in ()).throw(RuntimeError(m)),
+                )
+            self.assertTrue(any("could not write git exclusions" in m for m in refused_msgs))
+            self.assertFalse(excl_file.exists())
+
+        # Point 3A: Monotonic exclusions — when wt_a fails verification because wt_a/.gitignore
+        # negates `INBOX_wt-a.md`, shared `info/exclude` is NOT rolled back, so sibling wt_b keeps
+        # its exclusion.
+        (wt_a / ".gitignore").write_text("!INBOX_wt-a.md\n", encoding="utf-8")
+        with self.assertRaises(SystemExit) as cm_a:
+            board.ensure_worker_excludes(str(wt_a), worker_names=("wt-a",))
+        self.assertIn("INBOX_wt-a.md", str(cm_a.exception.code))
+        self.assertIn("/INBOX_*.md", excl_file.read_text(encoding="utf-8"))
+        chk_b = subprocess.run(["git", "-C", str(wt_b), "check-ignore", "-q", "INBOX_wt-b.md"])
+        self.assertEqual(chk_b.returncode, 0)
+
+        # Same monotonic guarantee in `bin/agy-report.ensure_git_excluded`.
+        (wt_a / ".gitignore").write_text(
+            "!/.agy-kit/\n!/.agy-kit/messages/\n!/.agy-kit/messages/probe.md\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(RuntimeError):
+            agy_report_mod.ensure_git_excluded(
+                os.fsencode(str(wt_a)),
+                (b"/.agy-kit/",),
+                (b".agy-kit/messages/probe.md",),
+                (b".agy-kit",),
+                on_refuse=lambda m: (_ for _ in ()).throw(RuntimeError(m)),
+                on_sandbox=lambda m: (_ for _ in ()).throw(RuntimeError(m)),
+            )
+        self.assertIn("/.agy-kit/", excl_file.read_text(encoding="utf-8"))
+        chk_b_agy = subprocess.run(["git", "-C", str(wt_b), "check-ignore", "-q", ".agy-kit/messages/probe.md"])
+        self.assertEqual(chk_b_agy.returncode, 0)
+
+        # Point 4A: `deliver_kit_message` refuses BEFORE creating `.tmp` when `*.md` is ignored
+        # but `*.tmp` is negated, and also checks selective real-filename rules and collision retries.
+        (wt_b / ".gitignore").write_text("!/.kit-messages/\n", encoding="utf-8")
+        msg_dir_b = wt_b / ".kit-messages"
+        msg_dir_b.mkdir()
+        (msg_dir_b / ".gitignore").write_text("*\n!*.tmp\n", encoding="utf-8")
+        with self.assertRaisesRegex(OSError, "not ignored by git"):
+            board.deliver_kit_message(msg_dir_b, "orchestrator", "wt-b", "Secret payload.")
+        self.assertEqual([p.name for p in msg_dir_b.iterdir() if p.name != ".gitignore"], [])
+
+        # Selective rule exposing only real orchestrator message filenames (not `probe.md`).
+        (msg_dir_b / ".gitignore").write_text("*\n!*_orchestrator_*.md\n", encoding="utf-8")
+        with self.assertRaisesRegex(OSError, "not ignored by git"):
+            board.deliver_kit_message(msg_dir_b, "orchestrator", "wt-b", "Secret payload.")
+        self.assertEqual([p.name for p in msg_dir_b.iterdir() if p.name != ".gitignore"], [])
+
+        # Collision retry re-checks exclusions on the new candidate filename.
+        (msg_dir_b / ".gitignore").write_text("*\n", encoding="utf-8")
+        real_ensure = board.ensure_worker_excludes
+        seen_probes = []
+
+        def spy_ensure(tdir, **kw):
+            eps = kw.get("extra_probes") or ()
+            seen_probes.append(eps)
+            if len(seen_probes) >= 2 and any(p.endswith(".md") and "probe.md" not in p for p in eps):
+                sys.exit("Private worker files are not ignored by git (collision retry)")
+            return real_ensure(tdir, **kw)
+
+        orig_link = os.link
+        link_calls = []
+
+        def collide_once(src, dst, **kw):
+            link_calls.append(dst)
+            if len(link_calls) == 1:
+                raise FileExistsError(errno.EEXIST, "File exists", dst)
+            return orig_link(src, dst, **kw)
+
+        with mock.patch.object(board, "ensure_worker_excludes", side_effect=spy_ensure), \
+                mock.patch.object(os, "link", side_effect=collide_once):
+            with self.assertRaisesRegex(OSError, "collision retry"):
+                board.deliver_kit_message(msg_dir_b, "orchestrator", "wt-b", "Secret payload.")
+        self.assertEqual([p.name for p in msg_dir_b.iterdir() if p.name.endswith(".tmp")], [])
+
+        # Point 4B: `bin/agy-report --to` refuses BEFORE writing `.message.<pid>.tmp` when `*.tmp` is unignored.
+        import socket
+        local_p = self.state / "LOCAL.md"
+        local_p.write_text(
+            local_p.read_text(encoding="utf-8").replace(
+                "- Node: nodeA", f"- Node: {socket.gethostname().split('.')[0]}"
+            ) + "\n- agy workers: on\n",
+            encoding="utf-8",
+        )
+        (self.state / "ADDRESS").write_text("agy:orchestrator\n", encoding="utf-8")
+        git(self.state, "add", "ADDRESS", "LOCAL.md")
+        git(self.state, "commit", "-qm", "agy peer")
+        self.board_("row", "wt-a", "model=claude-opus-5-5",
+                    "worktree=`.claude/worktrees/wt-a`", "state=running")
+        self.board_("row", "wt-b", "model=agy gemini-4-neon high",
+                    "worktree=`.claude/worktrees/wt-b`", "state=running")
+        (wt_a / ".gitignore").write_text("", encoding="utf-8")
+        (wt_b / ".gitignore").write_text("!/.agy-kit/\n!/.agy-kit/messages/\n", encoding="utf-8")
+        agy_msg_b = wt_b / ".agy-kit" / "messages"
+        agy_msg_b.mkdir(parents=True)
+        (wt_b / ".agy-kit" / ".gitignore").write_text("*\n!messages/\n", encoding="utf-8")
+        (agy_msg_b / ".gitignore").write_text("*\n!*.tmp\n", encoding="utf-8")
+        fake_h_peer = self.root / "fake_h_peer.py"
+        fake_h_peer.write_text(
+            "import json\nprint(json.dumps({'result': {'agents': []}}))\n",
+            encoding="utf-8",
+        )
+        peer_env = dict(self.env, HERDR_ENV="1", BOARD_HERDR=f"{sys.executable} {fake_h_peer}")
+        r_peer = subprocess.run(
+            [sys.executable, str(kit_dir / "bin" / "agy-report"), "--as", "wt-a",
+             "--address", str(self.state / "ADDRESS"), "--to", "wt-b", "--", "Private peer text."],
+            cwd=str(wt_a), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, env=peer_env,
+        )
+        self.assertNotEqual(r_peer.returncode, 0)
+        self.assertIn(".tmp", r_peer.stderr)
+        self.assertIn("not ignored by git", r_peer.stderr)
+        self.assertEqual([p.name for p in agy_msg_b.iterdir() if p.name != ".gitignore"], [])
+
+    def test_new_worktree_untracked_gitignore_ref_excludes_and_keepwarm_prestop_check(self):
+        import socket
+        self._init_repo(self.checkout)
+        local_p = self.state / "LOCAL.md"
+        local_p.write_text(
+            local_p.read_text(encoding="utf-8").replace(
+                "- Node: nodeA", f"- Node: {socket.gethostname().split('.')[0]}"
+            ),
+            encoding="utf-8",
+        )
+        git(self.state, "commit", "-qam", "node")
+
+        excl_file = self.checkout / ".git" / "info" / "exclude"
+        if excl_file.exists():
+            excl_file.unlink()
+        # Point 5A: Untracked checkout `.gitignore` supplies all rules locally while `HEAD` has no `.gitignore`.
+        (self.checkout / ".gitignore").write_text(
+            ".claude/worktrees/\n/INBOX_*.md\n/DECISIONS_*.md\n/HANDOFF*.md\n",
+            encoding="utf-8",
+        )
+        (self.root / "fake_cl_w.py").write_text(FAKE_CLAUDE, encoding="utf-8")
+        st = self.root / "cl_w.json"
+        st.write_text(json.dumps({"mode": "ok", "calls": [], "agents": []}), encoding="utf-8")
+        brief_p = self.root / "b_w.md"
+        brief_p.write_text("# Brief\n", encoding="utf-8")
+        w_env = dict(self.env,
+                     BOARD_CLAUDE=f"{sys.executable} {self.root / 'fake_cl_w.py'} {st}",
+                     BOARD_POLL="0.01")
+        self.board_("row", "orc-untracked", "state=running")
+        self.run_board("launch", "orc-untracked", "-w", "--no-keepwarm",
+                       "--brief", str(brief_p), "--wait", "1", env=w_env)
+        # Shared `info/exclude` MUST have received the exclusions so any new linked worktree inherits them.
+        excl_txt = excl_file.read_text(encoding="utf-8")
+        for pat in (".claude/worktrees/", "/INBOX_*.md", "/DECISIONS_*.md", "/HANDOFF*.md"):
+            self.assertIn(pat, excl_txt)
+        wt_new = self.checkout / ".claude" / "worktrees" / "orc-untracked-verify"
+        git(self.checkout, "worktree", "add", "-q", "-b", "worktree-orc-untracked-verify", str(wt_new))
+        self.assertEqual(
+            subprocess.run(["git", "-C", str(wt_new), "check-ignore", "-q", "INBOX_orc-untracked.md"]).returncode,
+            0,
+        )
+
+        # Claude minor #2: Benign `HEAD:.gitignore` (`*.pyc`) alongside local `.gitignore` succeeds cleanly.
+        alpha = self.root / "project" / "alpha"
+        self._init_repo(alpha)
+        (alpha / ".gitignore").write_text("*.pyc\n", encoding="utf-8")
+        git(alpha, "add", ".gitignore")
+        git(alpha, "commit", "-qm", "benign gitignore")
+        git(alpha, "push", "-q", "origin", "HEAD:main")
+        (alpha / ".gitignore").write_text("*.pyc\n/INBOX_*.md\n/DECISIONS_*.md\n/HANDOFF*.md\n.claude/worktrees/\n",
+                                          encoding="utf-8")
+        alpha_excl = alpha / ".git" / "info" / "exclude"
+        if alpha_excl.exists():
+            alpha_excl.unlink()
+        self.board_("row", "alpha-w", "repo=alpha", "state=running")
+        st.write_text(json.dumps({"mode": "ok", "calls": [], "agents": []}), encoding="utf-8")
+        self.run_board("launch", "alpha-w", "-w", "--no-keepwarm",
+                       "--brief", str(brief_p), "--wait", "1", env=w_env)
+        self.assertIn("/INBOX_*.md", alpha_excl.read_text(encoding="utf-8"))
+
+        # `_verify_new_worktree_ref_excludes` refuses when `origin/HEAD:.gitignore` negates `INBOX_*`,
+        # even if the local working-tree `.gitignore` was edited locally to remove the negation.
+        tools = self.root / "project" / "alpha-tools"
+        self._init_repo(tools)
+        (tools / ".gitignore").write_text("!INBOX_tools-w.md\n", encoding="utf-8")
+        git(tools, "add", ".gitignore")
+        git(tools, "commit", "-qm", "negate in ref")
+        git(tools, "push", "-q", "origin", "HEAD:main")
+        (tools / ".gitignore").write_text("# locally cleaned, not committed\n", encoding="utf-8")
+        self.board_("row", "tools-w", "repo=alpha-tools", "state=running")
+        st.write_text(json.dumps({"mode": "ok", "calls": [], "agents": []}), encoding="utf-8")
+        ref_w = self.run_board("launch", "tools-w", "-w", "--no-keepwarm",
+                               "--brief", str(brief_p), "--wait", "1", ok=False, env=w_env)
+        self.assertIn("INBOX_tools-w.md", ref_w.stderr)
+        self.assertEqual([c for c in json.loads(st.read_text(encoding="utf-8"))["calls"] if c["args"][0] != "agents"], [])
+
+        # Keep Warm pre-stop check under `ANTIGRAVITY_AGENT=1`: if the newly created `-w` worktree has
+        # a `.gitignore` negating `INBOX_*`, `launch --keepwarm` refuses BEFORE calling `claude stop`.
+        kw_cl = self.root / "fake_kw_cl.py"
+        kw_st = self.root / "kw_cl.json"
+        kw_sid = "88888888-4444-4333-8222-111111111111"
+        kw_wt = self.checkout / ".claude" / "worktrees" / "orc-kw"
+        kw_pjs = self.root / "kw_projects"
+        kw_pjs.mkdir()
+        kw_st.write_text(json.dumps({"calls": [], "listed": []}), encoding="utf-8")
+        kw_cl.write_text(
+            "import json, os, pathlib, subprocess, sys\n"
+            "sf = sys.argv[1]; args = sys.argv[2:]\n"
+            "st = json.load(open(sf)); st['calls'].append(args)\n"
+            "if args[:1] == ['agents']:\n"
+            "    print(json.dumps(st['listed']))\n"
+            "elif '--bg' in args and '-w' in args:\n"
+            f"    sid = {kw_sid!r}\n"
+            f"    wt = pathlib.Path({str(kw_wt)!r})\n"
+            f"    subprocess.run(['git', '-C', {str(self.checkout)!r}, 'worktree', 'add', '-q', '-b', 'worktree-orc-kw', str(wt)], check=True)\n"
+            "    (wt / '.gitignore').write_text('!INBOX_orc-kw.md\\n', encoding='utf-8')\n"
+            "    pdir = pathlib.Path(os.environ['BOARD_PROJECTS']) / 'kw'\n"
+            "    pdir.mkdir(parents=True, exist_ok=True)\n"
+            "    (pdir / f'{sid}.jsonl').write_text(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'keepwarm on for 8h'}]}})+'\\n', encoding='utf-8')\n"
+            "    st['listed'].append({'id': sid[:8], 'sessionId': sid, 'name': 'orc-kw', 'cwd': str(wt), 'state': 'done'})\n"
+            "    print('backgrounded · ' + sid[:8])\n"
+            "elif args[:1] == ['stop']:\n"
+            "    print('stopped')\n"
+            "json.dump(st, open(sf, 'w'))\n",
+            encoding="utf-8",
+        )
+        self.board_("row", "orc-kw", "state=running")
+        kw_env = dict(self.env,
+                      ANTIGRAVITY_AGENT="1",
+                      BOARD_PROJECTS=str(kw_pjs),
+                      BOARD_CLAUDE=f"{sys.executable} {kw_cl} {kw_st}",
+                      BOARD_POLL="0.01",
+                      BOARD_STOP_SETTLE="0")
+        kw_env.pop("CLAUDE_CODE_SESSION_ID", None)
+        kw_env.pop("CLAUDE_CODE_MESSAGING_SOCKET", None)
+        ref_kw = self.run_board("launch", "orc-kw", "-w", "--keepwarm",
+                                "--brief", str(brief_p), "--wait", "2", ok=False, env=kw_env)
+        self.assertIn("INBOX_orc-kw.md", ref_kw.stderr)
+        stop_kw = [a for a in json.loads(kw_st.read_text(encoding="utf-8"))["calls"] if a[:1] == ["stop"]]
+        self.assertEqual(stop_kw, [])
+
+    def test_send_via_wake_reloads_fresh_board_row_before_stopping_worker(self):
+        import socket
+        self._init_repo(self.checkout)
+        local_p = self.state / "LOCAL.md"
+        local_p.write_text(
+            local_p.read_text(encoding="utf-8").replace(
+                "- Node: nodeA", f"- Node: {socket.gethostname().split('.')[0]}"
+            ),
+            encoding="utf-8",
+        )
+        git(self.state, "commit", "-qam", "node")
+
+        wt_good = self.checkout / ".claude" / "worktrees" / "orc-good"
+        wt_bad = self.checkout / ".claude" / "worktrees" / "orc-bad"
+        git(self.checkout, "worktree", "add", "-q", "-b", "worktree-orc-good", str(wt_good))
+        git(self.checkout, "worktree", "add", "-q", "-b", "worktree-orc-bad", str(wt_bad))
+        (wt_bad / ".gitignore").write_text("!INBOX_orc-fresh.md\n", encoding="utf-8")
+        git(wt_bad, "add", ".gitignore")
+        git(wt_bad, "commit", "-qm", "unignore inbox in bad worktree")
+
+        self.board_("row", "orc-fresh", f"id={SID_T}",
+                    "worktree=`.claude/worktrees/orc-good`", "state=running")
+        pjs = self.root / "fresh_projs"
+        (pjs / "p").mkdir(parents=True)
+        # Initially mid-turn (user message only, not idle yet).
+        transcript_p = pjs / "p" / f"{SID_T}.jsonl"
+        transcript_p.write_text(
+            json.dumps({"type": "user", "uuid": "u1", "message": {"content": "working"}}) + "\n",
+            encoding="utf-8",
+        )
+
+        # Fake claude: on first `agents --all` poll it reports `working`; on the third `agents --all`
+        # call (inside the idle-wait loop), a committed board update switches `orc-fresh`'s Worktree
+        # cell to `.claude/worktrees/orc-bad` right as the session finishes its turn and becomes idle.
+        fake_cl = self.root / "fake_fresh_cl.py"
+        cl_st = self.root / "fresh_cl.json"
+        cl_st.write_text(json.dumps({"calls": [], "polls": 0}), encoding="utf-8")
+        fake_cl.write_text(
+            "import json, pathlib, subprocess, sys\n"
+            "sf = sys.argv[1]; args = sys.argv[2:]\n"
+            "st = json.load(open(sf)); st['calls'].append(args)\n"
+            "if args[:1] == ['agents']:\n"
+            "    if '--all' in args:\n"
+            "        st['polls'] += 1\n"
+            "    if st['polls'] >= 3:\n"
+            f"        bp = pathlib.Path({str(self.state / 'BOARD.md')!r})\n"
+            "        txt = bp.read_text(encoding='utf-8')\n"
+            "        if 'orc-good' in txt:\n"
+            "            bp.write_text(txt.replace('.claude/worktrees/orc-good', '.claude/worktrees/orc-bad'), encoding='utf-8')\n"
+            f"            subprocess.run(['git', '-C', {str(self.state)!r}, 'commit', '-qam', 'switch wt'], check=True)\n"
+            f"            tp = pathlib.Path({str(transcript_p)!r})\n"
+            "            tp.write_text(json.dumps({'type': 'system', 'subtype': 'turn_duration', 'uuid': 'u2', 'durationMs': 10}) + '\\n', encoding='utf-8')\n"
+            f"        state = 'done'\n"
+            "    else:\n"
+            "        state = 'working'\n"
+            f"    items = [{{'id': {SID_T[:8]!r}, 'sessionId': {SID_T!r}, 'name': 'orc-fresh', 'cwd': {str(self.checkout)!r}, 'state': state}}]\n"
+            "    if '--all' not in args and state == 'done':\n"
+            "        items = []\n"
+            "    json.dump(st, open(sf, 'w'))\n"
+            "    print(json.dumps(items))\n"
+            "else:\n"
+            "    json.dump(st, open(sf, 'w'))\n"
+            "    print('stopped')\n",
+            encoding="utf-8",
+        )
+        fresh_env = dict(self.env,
+                         BOARD_PROJECTS=str(pjs),
+                         BOARD_CLAUDE=f"{sys.executable} {fake_cl} {cl_st}",
+                         BOARD_POLL="0.02",
+                         BOARD_STOP_SETTLE="0")
+        ref_send = self.run_board("send", "orc-fresh", "Check fresh preflight.", "--via-wake",
+                                  "--wait", "3", ok=False, env=fresh_env)
+        self.assertIn("INBOX_orc-fresh.md", ref_send.stderr)
+        self.assertIn("not ignored by git", ref_send.stderr)
+        stop_calls = [a for a in json.loads(cl_st.read_text(encoding="utf-8"))["calls"] if a[:1] == ["stop"]]
+        self.assertEqual(stop_calls, [])
 
 
 if __name__ == "__main__":

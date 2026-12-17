@@ -20,6 +20,8 @@ import unittest
 from unittest import mock
 
 KIT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import runtime_state  # noqa: E402,F401
 REVIEW = KIT / "bin" / "review"
 SUFFIX = "End with one line: `Verdict: approve` or `Verdict: request changes`."
 LEAD = "Review instructions follow.\n\n"

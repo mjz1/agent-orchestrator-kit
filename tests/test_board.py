@@ -12,6 +12,8 @@ import tempfile
 import unittest
 
 KIT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import runtime_state  # noqa: E402,F401
 BOARD_PY = KIT / "board.py"
 
 # A board in the layout boards had before the Session id column, with one row.
@@ -172,9 +174,16 @@ IDN = "11111111-2222-4333-8444-555555555555"
 
 
 def NO_PROC(root):
-    """An environment with an empty /proc and no transcripts."""
+    """An environment with an empty /proc, isolated runtime state, and no transcripts."""
     (root / "proc").mkdir(exist_ok=True)
+    (root / "agy-state").mkdir(exist_ok=True)
+    (root / "xdg-state").mkdir(exist_ok=True)
     return {"BOARD_PROC": str(root / "proc"), "BOARD_PROJECTS": str(root / "projects"),
+            "BOARD_AGY_STATE": str(root / "agy-state"),
+            "XDG_STATE_HOME": str(root / "xdg-state"),
+            "BOARD_COPILOT_HOME": str(root / "copilot-home"),
+            "BOARD_AGY_SETTINGS": str(root / "agy-settings.json"),
+            "BOARD_AGY_PROJECTS": str(root / "agy-projects"),
             "CLAUDE_CODE_MESSAGING_SOCKET": str(root / "socks" / "1.sock"),
             "BOARD_CLAUDE": "true",  # prints nothing: no session is listed
             "HERDR_ENV": ""}  # not inside Herdr, even when the tests run in a Herdr pane

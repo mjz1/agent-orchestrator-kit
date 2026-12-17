@@ -14,7 +14,9 @@ import time
 import unittest
 
 KIT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(KIT))
+import runtime_state  # noqa: E402,F401
 
 import agy  # noqa: E402
 import board_view  # noqa: E402

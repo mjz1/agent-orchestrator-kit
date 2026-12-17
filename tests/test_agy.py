@@ -16,6 +16,7 @@ from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+import runtime_state  # noqa: E402,F401
 import agy  # noqa: E402
 from test_board import AccountCase, BoardCase, IDN, NO_PROC, git  # noqa: E402
 
@@ -3611,11 +3612,13 @@ class TestFourthSwitchOff(VerbsCase):
         self.assertIn("its agy worker orc-7 is not known to be stopped (run this inside Herdr)", err_done_out)
         self.assertFalse(claude_calls.exists())
 
-        # 2. Inside Herdr with the vendor switch off while orc-7 is live: retire and done refuse.
+        # 2. Inside Herdr with the vendor switch off while orc-7 is live: retire and done refuse
+        # and advise /exit or restoring the switch (rather than `board.py stop` alone).
         err_ret_live = self.refused("retire", "orc-7", "--to", str(keep), env=inside_env)
-        self.assertIn("agy worker orc-7 is live in Herdr: `board.py stop` it first", err_ret_live)
+        self.assertIn("agy worker orc-7 is live in Herdr: /exit it in its pane", err_ret_live)
+        self.assertIn("restore `- agy workers: on` in LOCAL.md", err_ret_live)
         err_done_live = self.refused("done", "orc-7", "none", "finished", env=inside_env)
-        self.assertIn("its agy worker orc-7 is live in Herdr (`board.py stop`)", err_done_live)
+        self.assertIn("its agy worker orc-7 is live in Herdr (/exit in its pane, or restore `- agy workers: on` in LOCAL.md and `board.py stop`)", err_done_live)
         self.assertTrue(self.wt.exists())
         self.assertFalse(claude_calls.exists())
 
@@ -4638,16 +4641,18 @@ class TestMessageLoopAndStamps(VerbsCase):
         git(self.checkout, "worktree", "add", "-q", "-b", "worktree-orc-c", str(c_wt))
         self.run_board("row", "orc-c", "model=claude-opus-5-5",
                        f"worktree=`.claude/worktrees/orc-c`")
-        env = dict(self.env, XDG_STATE_HOME=str(xdg), BOARD_GH="false", BOARD_SQUEUE="true")
+        env = dict(os.environ)
+        env.update(self.env)
+        env.update(XDG_STATE_HOME=str(xdg), BOARD_GH="false", BOARD_SQUEUE="true")
         env.pop("BOARD_AGY_STATE", None)
         r = subprocess.run([sys.executable, str(KIT / "bin" / "agy-report"), "--as", "orc-c",
                             "--address", str(self.state / "ADDRESS"), "--to", "orc-7",
                             "--", "Check this finding."],
-                           cwd=str(c_wt), env={**os.environ, **env},
+                           cwd=str(c_wt), env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("notice not typed (dialog)", r.stdout)
-        sweep = self.run_board("sweep", env=env).stdout
+        sweep = self.run_board("sweep", env=dict(env, BOARD_AGY_STATE="")).stdout
         self.assertIn("FAILED [peer] orc-c -> orc-7", sweep)
         self.assertIn("(permission_dialog)", sweep)
 

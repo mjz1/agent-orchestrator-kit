@@ -625,12 +625,13 @@ def _escape_gitignore_rel(rel):
 
 
 def ensure_worker_excludes(target_dir, include_worktrees_dir=False, worker_names=(),
-                           extra_patterns=(), extra_probes=()):
+                           extra_patterns=(), extra_probes=(), install_always=False):
     """Ensure worker private files (and `.claude/worktrees/` when INCLUDE_WORKTREES_DIR) are
     excluded in TARGET_DIR's git common `info/exclude`, reject tracked private worker paths, and
     verify with `git check-ignore -z --stdin` that actual worker files are effectively ignored
     before launching a worker or writing private files. Uses raw bytes (surrogateescape-safe under
-    LC_ALL=C) and rolls back `info/exclude` if effective-ignore verification still fails."""
+    LC_ALL=C) and appends patterns monotonically under `.exclude.lock` (never rolling back shared
+    exclusions and failing closed if `.exclude.lock` cannot be acquired)."""
     if not target_dir or not os.path.isdir(os.fsencode(target_dir)):
         return
     git_env = dict(os.environ, LC_ALL="C")
@@ -749,28 +750,21 @@ def ensure_worker_excludes(target_dir, include_worktrees_dir=False, worker_names
         return [p for p in probes if os.fsencode(p) not in ignored_b]
 
     missing = _unignored()
-    if not missing:
+    if not missing and not install_always:
         return
-    had_info = os.path.isdir(info_dir_b)
     lock_path_b = os.path.join(info_dir_b, b".exclude.lock")
-    had_lock = os.path.lexists(lock_path_b)
     lock_fh = None
-    had_excl = False
-    prev_bytes = None
-    wrote_excl = False
     try:
         os.makedirs(info_dir_b, exist_ok=True)
         lfd = os.open(lock_path_b, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
         lock_fh = os.fdopen(lfd, "rb")
-        try:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-        except OSError:
-            pass
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
         # Re-check under the lock in case a concurrent process already installed the exclusions.
         missing = _unignored()
-        if not missing:
+        if not missing and not install_always:
             return
         had_excl = os.path.isfile(excl_path_b)
+        prev_bytes = None
         existing_b = set()
         if had_excl:
             with open(excl_path_b, "rb") as fh:
@@ -793,7 +787,6 @@ def ensure_worker_excludes(target_dir, include_worktrees_dir=False, worker_names
                 for pat_b in to_add_b:
                     fh.write(pat_b + b"\n")
                 fh.flush()
-            wrote_excl = True
     except OSError as e:
         if lock_fh is not None:
             try:
@@ -805,15 +798,6 @@ def ensure_worker_excludes(target_dir, include_worktrees_dir=False, worker_names
     try:
         still_missing = _unignored()
         if still_missing:
-            if wrote_excl:
-                try:
-                    if had_excl and prev_bytes is not None:
-                        with open(excl_path_b, "wb") as fh:
-                            fh.write(prev_bytes)
-                    elif not had_excl:
-                        os.unlink(excl_path_b)
-                except OSError:
-                    pass
             sys.exit(f"Private worker files are not ignored by git in {target_dir} "
                      f"({', '.join(still_missing)}; check {excl_path} and .gitignore rules).")
     finally:
@@ -826,18 +810,14 @@ def ensure_worker_excludes(target_dir, include_worktrees_dir=False, worker_names
                 lock_fh.close()
             except OSError:
                 pass
-        if not had_info and not os.path.lexists(excl_path_b):
-            try:
-                if not had_lock:
-                    os.unlink(lock_path_b)
-                os.rmdir(info_dir_b)
-            except OSError:
-                pass
 
 
 def _verify_new_worktree_ref_excludes(checkout, worker_names):
-    """Before `claude -w` creates a new worktree from CHECKOUT, verify that neither `HEAD` nor
-    `origin/HEAD` tracks private worker files or commits a `.gitignore` that negates them."""
+    """Before `claude -w` or `make_worktree` creates a new worktree from CHECKOUT, verify that
+    `<common>/info/exclude` alone (without relying on an untracked or uncommitted `.gitignore` in
+    CHECKOUT) ignores private worker files, and that no candidate base ref (`origin/HEAD`, `HEAD`,
+    `origin/main`, `origin/master`, or `worktree-<name>`) tracks private worker paths or commits a
+    `.gitignore` that negates `<common>/info/exclude`."""
     if not checkout or not os.path.isdir(os.fsencode(checkout)):
         return
     git_env = dict(os.environ, LC_ALL="C")
@@ -856,53 +836,72 @@ def _verify_new_worktree_ref_excludes(checkout, worker_names):
     top_b = os.path.realpath(raw_top_b if os.path.isabs(raw_top_b) else os.path.normpath(os.path.join(co_b, raw_top_b)))
     common_b = raw_common_b if os.path.isabs(raw_common_b) else os.path.normpath(os.path.join(co_b, raw_common_b))
     excl_b = os.path.join(common_b, b"info", b"exclude")
-    names = [w for w in tuple(worker_names) + ("orc-probe",)
-             if isinstance(w, str) and w and "/" not in w and "\0" not in w]
+    names = []
+    for w in tuple(worker_names) + ("orc-probe",):
+        if isinstance(w, str) and w and "/" not in w and "\0" not in w and w not in names:
+            names.append(w)
     probes_b = [os.fsencode(fn) for w in names for fn in (f"INBOX_{w}.md", f"DECISIONS_{w}.md", f"HANDOFF_{w}.md")]
-    tracked_b = [os.fsencode(fn) for w in names if w != "orc-probe"
-                 for fn in (f"INBOX_{w}.md", f"DECISIONS_{w}.md", f"HANDOFF_{w}.md")]
+    tracked_b = ([os.fsencode(fn) for w in names if w != "orc-probe"
+                  for fn in (f"INBOX_{w}.md", f"DECISIONS_{w}.md", f"HANDOFF_{w}.md")]
+                 + [b".kit-messages", b".agy-kit", b".copilot-kit"])
+    payload_b = b"\0".join(probes_b) + b"\0"
+
+    def _check_in_clean_repo(gitignore_bytes, label_str):
+        with tempfile.TemporaryDirectory() as tmp_d:
+            tmp_b = os.fsencode(tmp_d)
+            subprocess.run([b"git", b"-C", tmp_b, b"init", b"-q"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           env=git_env, check=True)
+            if os.path.isfile(excl_b):
+                os.makedirs(os.path.join(tmp_b, b".git", b"info"), exist_ok=True)
+                with open(excl_b, "rb") as src_f, open(os.path.join(tmp_b, b".git", b"info", b"exclude"), "wb") as dst_f:
+                    dst_f.write(src_f.read())
+            if gitignore_bytes is not None:
+                with open(os.path.join(tmp_b, b".gitignore"), "wb") as gf:
+                    gf.write(gitignore_bytes)
+            chk = subprocess.run(
+                [b"git", b"-c", b"core.quotepath=false", b"-C", tmp_b, b"check-ignore", b"-z", b"--stdin"],
+                input=payload_b, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env,
+            )
+            if chk.returncode not in (0, 1):
+                err = (chk.stderr or b"").decode("utf-8", "replace").strip()
+                sys.exit(f"Could not verify git exclusions for new worktree in {checkout}: "
+                         f"{err or f'git check-ignore exited {chk.returncode}'}.")
+            ignored = {p for p in chk.stdout.split(b"\0") if p}
+            unign = [p.decode("utf-8", "replace") for p in probes_b if p not in ignored]
+            if unign:
+                sys.exit(f"Private worker files are not ignored in {label_str} of {checkout} "
+                         f"({', '.join(unign)}); refusing `-w` launch.")
+
+    # 1. `<common>/info/exclude` alone must ignore all worker private files without relying on an
+    # untracked or modified `.gitignore` in CHECKOUT.
+    _check_in_clean_repo(None, "git common info/exclude")
+
+    # 2. Check candidate base refs for tracked private files and `.gitignore` negations.
+    cand_refs = [b"origin/HEAD", b"HEAD", b"refs/remotes/origin/main", b"refs/remotes/origin/master"]
+    for w in names:
+        if w != "orc-probe":
+            cand_refs.append(b"refs/heads/worktree-" + os.fsencode(w))
     seen_oids = set()
-    for ref_b in (b"origin/HEAD", b"HEAD"):
+    for ref_b in cand_refs:
         rev = subprocess.run([b"git", b"-C", top_b, b"rev-parse", b"--verify", b"-q", ref_b],
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env)
         oid = rev.stdout.strip()
         if rev.returncode != 0 or not oid or oid in seen_oids:
             continue
         seen_oids.add(oid)
+        ref_str = ref_b.decode("utf-8", "replace")
         if tracked_b:
             lt = subprocess.run([b"git", b"-c", b"core.quotepath=false", b"-C", top_b, b"ls-tree", b"-z", b"--name-only", oid, b"--"] + tracked_b,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env)
             found = [p.decode("utf-8", "replace") for p in lt.stdout.split(b"\0") if p]
             if found:
-                sys.exit(f"Private worker path(s) are tracked in {ref_b.decode()} of {checkout} "
+                sys.exit(f"Private worker path(s) are tracked in {ref_str} of {checkout} "
                          f"({', '.join(found[:5])}); refusing `-w` launch.")
-        diff_gi = subprocess.run([b"git", b"-C", top_b, b"diff", b"--quiet", oid, b"--", b".gitignore"],
+        show_gi = subprocess.run([b"git", b"-C", top_b, b"show", oid + b":.gitignore"],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env)
-        if diff_gi.returncode != 0:
-            show_gi = subprocess.run([b"git", b"-C", top_b, b"show", oid + b":.gitignore"],
-                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env)
-            if show_gi.returncode == 0:
-                with tempfile.TemporaryDirectory() as tmp_d:
-                    tmp_b = os.fsencode(tmp_d)
-                    subprocess.run([b"git", b"-C", tmp_b, b"init", b"-q"],
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   env=git_env, check=True)
-                    if os.path.isfile(excl_b):
-                        os.makedirs(os.path.join(tmp_b, b".git", b"info"), exist_ok=True)
-                        with open(excl_b, "rb") as src_f, open(os.path.join(tmp_b, b".git", b"info", b"exclude"), "wb") as dst_f:
-                            dst_f.write(src_f.read())
-                    with open(os.path.join(tmp_b, b".gitignore"), "wb") as gf:
-                        gf.write(show_gi.stdout)
-                    chk = subprocess.run(
-                        [b"git", b"-c", b"core.quotepath=false", b"-C", tmp_b, b"check-ignore", b"-z", b"--stdin"],
-                        input=b"\0".join(probes_b) + b"\0",
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env,
-                    )
-                    ignored = {p for p in chk.stdout.split(b"\0") if p}
-                    unign = [p.decode("utf-8", "replace") for p in probes_b if p not in ignored]
-                    if unign:
-                        sys.exit(f"Private worker files are not ignored in {ref_b.decode()}:.gitignore of {checkout} "
-                                 f"({', '.join(unign)}); refusing `-w` launch.")
+        if show_gi.returncode == 0:
+            _check_in_clean_repo(show_gi.stdout, f"{ref_str}:.gitignore")
 
 
 NO_CHECKOUT = ("LOCAL.md names no checkout: give the Repos table's first row a Checkout, or add "
@@ -1124,6 +1123,36 @@ def stale_line(name, sid, stop=True):
                           if stop else ""))
 
 
+def _claude_row_liveness(board, r, live, sockets, owners, listed, taken):
+    """Claude-only (sid, pid, sock, how) for row R from LIVE (`live_sessions()`), SOCKETS
+    (`socket_dir()`), OWNERS (`socket_owners()`), LISTED (`listed_sessions()`), and TAKEN (set of
+    already-assigned PIDs), independent of `LOCAL.md` Herdr vendor switches."""
+    sid = full_id(r)
+    pid = live.get(sid) if sid else None
+    how = "tasks" if pid else None
+    if sid and not pid:
+        try:
+            r_co = row_checkout(board, r) or ""
+        except SystemExit:
+            r_co = ""
+        wt = worktree_path(r_co, r)
+        cand = owners.get(wt) if (wt and wt != r_co) else None
+        if cand and cand not in taken:
+            pid, how = cand, "folder"
+            taken.add(cand)
+        elif sid in listed:
+            LISTED[sid] = listed[sid]
+            when = started(listed[sid])
+            # A process with a socket in the entry's own folder may be this session (one
+            # started in a job folder or the checkout, still without its tasks folder):
+            # then it stays live, as before.
+            held = os.path.realpath(listed[sid].get("cwd") or "/nonexistent") in {
+                os.path.realpath(f) for f in owners}
+            how = "stale" if when and now() - when > STALE_AFTER and not held else "listed"
+    sock = f"{sockets}/{pid}.sock" if pid and sockets else None
+    return sid, pid, (sock if sock and os.path.exists(sock) else None), how
+
+
 def liveness(board, lines):
     """Each Active row as (row, session id or None, pid or None, socket path or None, how).
     how says what showed the session live: "tasks" (its process holds the session's tasks
@@ -1139,28 +1168,11 @@ def liveness(board, lines):
         if is_herdr_worker(r):  # read through Herdr, never as a Claude session
             out.append((r, sid, None, None, agy_how(r)))
             continue
-        pid = live.get(sid) if sid else None
-        how = "tasks" if pid else None
-        if sid and not pid:
-            if owners is None:
-                owners, listed = socket_owners(), listed_sessions()
-            r_co = row_checkout(board, r) or ""
-            wt = worktree_path(r_co, r)
-            cand = owners.get(wt) if (wt and wt != r_co) else None
-            if cand and cand not in taken:
-                pid, how = cand, "folder"
-                taken.add(cand)
-            elif sid in listed:
-                LISTED[sid] = listed[sid]
-                when = started(listed[sid])
-                # A process with a socket in the entry's own folder may be this session (one
-                # started in a job folder or the checkout, still without its tasks folder):
-                # then it stays live, as before.
-                held = os.path.realpath(listed[sid].get("cwd") or "/nonexistent") in {
-                    os.path.realpath(f) for f in owners}
-                how = "stale" if when and now() - when > STALE_AFTER and not held else "listed"
-        sock = f"{sockets}/{pid}.sock" if pid and sockets else None
-        out.append((r, sid, pid, sock if sock and os.path.exists(sock) else None, how))
+        if sid and sid not in live and owners is None:
+            owners, listed = socket_owners(), listed_sessions()
+        _, pid, sock, how = _claude_row_liveness(
+            board, r, live, sockets, owners or {}, listed or {}, taken)
+        out.append((r, sid, pid, sock, how))
     return out
 
 
@@ -1189,72 +1201,139 @@ def is_herdr_worker(row):
     return is_agy(row) or is_copilot(row)
 
 
-def _herdr_row_was_started(row, rowkey, board=None):
-    """True when ROW shows evidence of having been launched as a Herdr worker, so a missing launch
-    record leaves its Herdr agent name (`--row` / replacement name) ambiguous."""
-    if started_id(row.get("id", "")):
-        return True
-    if any(os.path.lexists(str(p)) for p in (
-            agy.status_path(rowkey),
-            copilot.plugin_dir(rowkey) if agy.NAME.match(rowkey) else "/nonexistent")):
-        return True
-    if agy.ready_left(rowkey):
-        return True
+_HERDR_LAUNCH_LOG_RE = re.compile(r"\bLaunched ([A-Za-z0-9][A-Za-z0-9._-]*) \((agy|copilot)\b")
+_CLAUDE_LAUNCH_LOG_RE = re.compile(
+    r"\bLaunched [^\n,]+, session ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}), in "
+)
+
+
+def _herdr_missing_record_evidence(row, rowkey, row_v, rec_path, board=None):
+    """When `<agy_state>/<rowkey>.json` is absent, inspect runtime state, `log/<rowkey>.md`, and
+    staged worktree files to determine whether ROW still represents (or has un-superseded evidence
+    of) a Herdr worker. Returns `(vendor, rec_problem)` or `(None, None)` when ROW is purely a
+    non-Herdr row."""
+    pdir = copilot.plugin_dir(rowkey) if agy.NAME.match(rowkey) else None
+    has_cop_plugin = bool(pdir and (
+        os.path.lexists(str(pdir / "plugin.json")) or os.path.lexists(str(pdir / "hooks" / "hooks.json"))
+    ))
+    state_ev = ("copilot" if has_cop_plugin else
+                "agy" if (os.path.lexists(str(agy.status_path(rowkey))) or agy.ready_left(rowkey)) else None)
+
+    last_kind, last_vendor, last_claude_sid = None, None, None
+    stage_ev, rwt = None, ""
     if board is not None:
         lp = log_path(board, rowkey)
-        if lp.exists() and "Launched " in lp.read_text(errors="replace"):
-            return True
+        if lp.exists():
+            for line in lp.read_text(errors="replace").splitlines():
+                mh = _HERDR_LAUNCH_LOG_RE.search(line)
+                if mh:
+                    last_kind, last_vendor = "herdr", mh.group(2)
+                    continue
+                mc = _CLAUDE_LAUNCH_LOG_RE.search(line)
+                if mc:
+                    last_kind, last_claude_sid = "claude", mc.group(1)
         try:
             rco = row_checkout(board, row) or ""
         except SystemExit:
             rco = ""
         rwt = worktree_path(rco, row)
-        if rwt and rwt != rco and any(
-                os.path.lexists(os.path.join(rwt, sd, "report.json")) for sd in (agy.STAGE, copilot.STAGE)):
-            return True
-    return False
+        if rwt and rwt != rco:
+            if os.path.lexists(os.path.join(rwt, copilot.STAGE, "report.json")):
+                stage_ev = "copilot"
+            elif os.path.lexists(os.path.join(rwt, agy.STAGE, "report.json")):
+                stage_ev = "agy"
+
+    if state_ev:
+        v = row_v if row_v in HERDR_VENDORS else state_ev
+        return v, (f"no launch record at {rec_path} while {state_ev} runtime state exists for {rowkey}: "
+                   "confirm no Herdr agent runs for it in Herdr, then relaunch or remove the leftover state "
+                   "(or pass --force to done)")
+    if last_kind == "herdr":
+        v = row_v if row_v in HERDR_VENDORS else last_vendor
+        return v, (f"no launch record at {rec_path} for a started {last_vendor} row, so its Herdr agent name "
+                   "cannot be verified: confirm no Herdr agent runs for it in Herdr, then relaunch "
+                   "(or pass --force to done)")
+    row_sid = full_id(row)
+    if last_kind == "claude" and row_sid and row_sid == last_claude_sid:
+        if row_v in HERDR_VENDORS:
+            return row_v, (f"no launch record at {rec_path}: {rowkey}'s session {row_sid[:8]} was launched as "
+                           f"Claude while its Model cell names {row_v}; restore its Model cell to Claude or "
+                           f"launch {row_v} first")
+        return None, None
+    if stage_ev:
+        v = row_v if row_v in HERDR_VENDORS else stage_ev
+        return v, (f"no launch record at {rec_path} while staged {stage_ev} files exist in {rwt}: "
+                   "confirm no Herdr agent runs for it in Herdr, then relaunch or remove the staged folder "
+                   "(or pass --force to done)")
+    if row_v in HERDR_VENDORS:
+        if started_id(row.get("id", "")) or last_kind == "claude":
+            return row_v, (f"no launch record at {rec_path} for a started {row_v} row, so its Herdr agent name "
+                           "cannot be verified: confirm no Herdr agent runs for it in Herdr, then relaunch or "
+                           "restore its Model cell (or pass --force to done)")
+        if not agy.NAME.match(rowkey):
+            return row_v, f"{rowkey!r} is not a valid Herdr agent name and has no launch record at {rec_path}"
+        return row_v, None
+    return None, None
+
+
+def _herdr_live_stop_hint(row_vendor, real_vendor, for_done=False):
+    """Accurate stop guidance for a live Herdr worker when its vendor switch is off or its Model
+    cell no longer matches REAL_VENDOR."""
+    vendor_on = AGY["on"] if real_vendor == "agy" else COPILOT["on"]
+    if vendor_on and row_vendor == real_vendor:
+        return "`board.py stop`" if for_done else "`board.py stop` it first"
+    steps = []
+    if not vendor_on:
+        steps.append(f"restore `- {real_vendor} workers: on` in LOCAL.md")
+    if row_vendor != real_vendor:
+        steps.append(f"restore its Model cell to `{real_vendor} ...`")
+    restore = " and ".join(steps)
+    if for_done:
+        return f"/exit in its pane, or {restore} and `board.py stop`"
+    return f"/exit it in its pane (or {restore} and `board.py stop` it) first"
 
 
 def real_herdr_info(row, board=None):
-    """(is_herdr, vendor, wname, rec, rec_problem) for ROW, resolved from BOTH the row's Model
-    cell and any launch record at agy.record_path(rowkey), regardless of LOCAL.md's vendor
-    switches. Used by destructive/lifecycle verbs (`retire`, `done`, `account switch`,
-    `claude_stop`, `claude_send`, and replacement Claude `launch`) so turning a vendor switch off
-    or editing a Model cell never hides a live Herdr worker."""
+    """(is_herdr, vendor, wname, rec, rec_problem) for ROW, resolved from the row's Model cell,
+    any launch record at agy.record_path(rowkey), runtime state, log history, and staged worktree
+    files, regardless of LOCAL.md's vendor switches. Used by destructive/lifecycle verbs (`retire`,
+    `done`, `account switch`, `claude_stop`, `claude_send`, `wake`, and replacement Claude `launch`)
+    so turning a vendor switch off, deleting a record, or editing a Model cell never hides a live
+    Herdr worker."""
     rowkey = key(row["session"])
     row_v = vendors.vendor_of(row)
     rec_path = agy.record_path(rowkey)
     has_rec = os.path.lexists(str(rec_path))
-    if not has_rec and row_v not in HERDR_VENDORS:
-        return False, None, None, {}, None
+    if not has_rec:
+        ev_vendor, rec_problem = _herdr_missing_record_evidence(row, rowkey, row_v, rec_path, board=board)
+        if ev_vendor is None:
+            return False, None, None, {}, None
+        return True, ev_vendor, rowkey, {}, rec_problem
     rec = {}
     rec_problem = None
-    if has_rec:
-        if os.path.islink(str(rec_path)):
-            rec_problem = f"its launch record {rec_path} is a symlink"
+    if os.path.islink(str(rec_path)):
+        rec_problem = f"its launch record {rec_path} is a symlink"
+    else:
+        rec = agy.read_json(rec_path)
+        if not rec:
+            rec_problem = f"its launch record {rec_path} could not be read"
         else:
-            rec = agy.read_json(rec_path)
-            if not rec:
-                rec_problem = f"its launch record {rec_path} could not be read"
-            else:
-                prob = agy.record_problem(rec)
-                if prob:
-                    rec_problem = f"its launch record {rec_path} cannot be used ({prob})"
-                elif rec.get("vendor") is not None and rec.get("vendor") not in HERDR_VENDORS:
-                    rec_problem = f"its launch record {rec_path} names unknown vendor {rec.get('vendor')!r}"
-                elif rec.get("name") is not None and not agy.NAME.match(rec["name"]):
-                    rec_problem = f"its launch record {rec_path} holds invalid agent name {rec.get('name')!r}"
-        rec_v = rec.get("vendor") if isinstance(rec, dict) and rec.get("vendor") in HERDR_VENDORS else (
-            "agy" if rec else None)
-        vendor = rec_v or (row_v if row_v in HERDR_VENDORS else "agy")
-        rec_name = rec.get("name") if isinstance(rec, dict) and isinstance(rec.get("name"), str) and rec.get("name") else None
-        wname = rec_name or rowkey
-        return True, vendor, wname, rec, rec_problem
-    if _herdr_row_was_started(row, rowkey, board=board):
-        rec_problem = f"no launch record at {rec_path} for a started {row_v} row, so its Herdr agent name cannot be verified"
-    elif not agy.NAME.match(rowkey):
-        rec_problem = f"{rowkey!r} is not a valid Herdr agent name and has no launch record at {rec_path}"
-    return True, row_v, rowkey, {}, rec_problem
+            prob = agy.record_problem(rec)
+            if prob:
+                rec_problem = f"its launch record {rec_path} cannot be used ({prob})"
+            elif rec.get("vendor") is not None and rec.get("vendor") not in HERDR_VENDORS:
+                rec_problem = f"its launch record {rec_path} names unknown vendor {rec.get('vendor')!r}"
+            elif rec.get("row") is not None and rec.get("row") != rowkey:
+                rec_problem = f"its launch record {rec_path} names row {rec.get('row')!r}, not {rowkey!r}"
+            elif not isinstance(rec.get("name"), str) or not agy.NAME.match(rec["name"]):
+                rec_problem = f"its launch record {rec_path} holds no valid agent name ({rec.get('name')!r})"
+    rec_v = rec.get("vendor") if isinstance(rec, dict) and rec.get("vendor") in HERDR_VENDORS else (
+        "agy" if rec else None)
+    vendor = rec_v or (row_v if row_v in HERDR_VENDORS else "agy")
+    rec_name = (rec.get("name") if isinstance(rec, dict) and isinstance(rec.get("name"), str)
+                and agy.NAME.match(rec["name"]) else None)
+    wname = rec_name or rowkey
+    return True, vendor, wname, rec, rec_problem
 
 
 def real_herdr_check(row, board=None):
@@ -2893,7 +2972,8 @@ def launch(board, lines, git, args):
     row_wt = worktree_path(checkout, cur_row)
     has_worktrees_dir = ("-w" in opts or bool(wt)
                          or bool(row_wt and os.path.realpath(row_wt) != os.path.realpath(checkout)))
-    ensure_worker_excludes(checkout, include_worktrees_dir=has_worktrees_dir, worker_names=wnames)
+    ensure_worker_excludes(checkout, include_worktrees_dir=has_worktrees_dir, worker_names=wnames,
+                           install_always=("-w" in opts and not os.path.isdir(home)))
     if "-w" in opts and not os.path.isdir(home):
         _verify_new_worktree_ref_excludes(checkout, wnames)
     checked_dirs = {os.path.realpath(checkout)}
@@ -2903,13 +2983,38 @@ def launch(board, lines, git, args):
             if rcand not in checked_dirs:
                 ensure_worker_excludes(cand_dir, worker_names=wnames)
                 checked_dirs.add(rcand)
+    saved_herdr_rec = None
+    herdr_rec_path = agy.record_path(row)
     if had_herdr_rec:
-        agy_forget(cur_row)
+        if os.path.isfile(str(herdr_rec_path)) and not os.path.islink(str(herdr_rec_path)):
+            try:
+                saved_herdr_rec = herdr_rec_path.read_bytes()
+            except OSError:
+                saved_herdr_rec = None
+        kept_herdr = agy_forget(cur_row, quiet=True)
+        if kept_herdr or os.path.lexists(str(herdr_rec_path)):
+            if saved_herdr_rec is not None and not os.path.lexists(str(herdr_rec_path)):
+                try:
+                    herdr_rec_path.write_bytes(saved_herdr_rec)
+                except OSError:
+                    pass
+            left_str = ", ".join(str(p) for p in (kept_herdr or [herdr_rec_path]))
+            sys.exit(f"Could not clear earlier {old_hv} runtime state ({left_str}): "
+                     "fix permissions or remove it by hand before launching Claude.")
+
+    def _restore_herdr_rec():
+        if saved_herdr_rec is not None and not os.path.lexists(str(herdr_rec_path)):
+            try:
+                herdr_rec_path.write_bytes(saved_herdr_rec)
+            except OSError:
+                pass
+
     pids_before = set(socket_pids())
     res = subprocess.run(first, cwd=start_in, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          universal_newlines=True, env=claude_env())
     m = re.search(r"backgrounded\W+([0-9a-f]{8})", res.stdout)
     if res.returncode or not m:
+        _restore_herdr_rec()
         hint = (f"\nThis account has not trusted {start_in}: run `cd {shlex.quote(start_in)} && "
                 f"{claude_line()}` once, accept the trust prompt, then /exit."
                 if "not trusted" in res.stdout else "")
@@ -2921,11 +3026,13 @@ def launch(board, lines, git, args):
     entry = poll(lambda: agent_entry(short), 10)
     sid = (entry or {}).get("sessionId")
     if not sid or not FULL_ID.fullmatch(sid):
+        _restore_herdr_rec()
         sys.exit(f"Launched {short}, but `claude agents --all --json` gives no full id for it." + resend)
     try:
         record_id(board, git, row, sid, f"Launched {name}, session {sid}, in {start_in}"
                   + (" with -w" if "-w" in opts else "") + f", by board.py launch at {{now}}; brief {brief_file}")
     except SystemExit as e:
+        _restore_herdr_rec()
         sys.exit(f"{e}{resend}")
     print(f"launched {name}: {sid}", file=sys.stderr)
     if len(account_folders()) > 1:
@@ -2943,12 +3050,17 @@ def launch(board, lines, git, args):
                  "sending the brief (COMMANDS.md, Keep Warm)." + resend)
     resume_outcome = None
     if agy_keepwarm_resume:
-        resume_cwd = home if os.path.isdir(home) else start_in
-        if os.path.realpath(resume_cwd) not in checked_dirs:
-            try:
-                ensure_worker_excludes(resume_cwd, worker_names=wnames)
-            except SystemExit as e:
-                sys.exit(f"{e.code}{resend}")
+        try:
+            _, fresh_kw_row, fresh_kw_co = _reload_active_row(
+                board, row, action="Keep Warm armed, not stopped",
+                expected_sid=sid, expected_vendor="claude",
+            )
+            resume_cwd = home if os.path.isdir(home) else start_in
+            _claude_wake_preflight(fresh_kw_row, fresh_kw_co, sid,
+                                   action="Keep Warm armed, not stopped", board=board)
+            ensure_worker_excludes(resume_cwd, worker_names=wnames)
+        except SystemExit as e:
+            sys.exit(f"{e.code}{resend}")
         init_pid = live_sessions().get(sid) or new_owner()
         err = stop_and_wait_settled(sid, short, ACCOUNT["folder"], pid=init_pid,
                                     stop_wait=min(wait, float(os.environ.get("BOARD_SWITCH_WAIT", "60"))))
@@ -3466,13 +3578,14 @@ def agy_holder(lines, wt, rowkey):
     return None
 
 
-def agy_forget(row):
+def agy_forget(row, quiet=False):
     """Remove what the kit keeps of an agy or copilot ROW outside the board, once the row is gone
-    (`retire`, `done`): its launch record, status file, plugin dir (copilot), markers and send
-    records, so a later row of the same name does not inherit them."""
+    (`retire`, `done`, or replacement Claude `launch`): its launch record, status file, plugin dir
+    (copilot), markers and send records, so a later row of the same name does not inherit them.
+    Returns paths that could not be removed."""
     rowkey = key(row["session"])
     name, rec = agy_worker(row)  # read before the record goes
-    paths = [agy.status_path(name), agy.status_path(rowkey), agy.record_path(rowkey)]
+    paths = list(dict.fromkeys([agy.status_path(name), agy.status_path(rowkey), agy.record_path(rowkey)]))
     kept = agy.forget_ready(name) + (agy.forget_ready(rowkey) if rowkey != name else [])
     kept += agy.forget_sends(rowkey, name)
     if vendors.vendor_of(row) == "copilot" or rec.get("vendor") == "copilot":
@@ -3481,13 +3594,15 @@ def agy_forget(row):
             kept += copilot.forget_plugin(rowkey)
     for path in paths:
         try:
-            path.unlink()
+            os.unlink(str(path))
         except FileNotFoundError:
             pass
         except OSError:
             kept.append(path)
-    for path in kept:
-        print(f"  {path} could not be removed: remove it by hand")
+    if not quiet:
+        for path in kept:
+            print(f"  {path} could not be removed: remove it by hand")
+    return kept
 
 
 def launch_agy(board, lines, git, name, row, at, cell, agent, opts):
@@ -3602,7 +3717,10 @@ def launch_agy(board, lines, git, name, row, at, cell, agent, opts):
         print(f"  record the conversation id (its status file, {agy.status_path(name)}) in {row}'s Session id cell")
         return
     wnames = tuple(dict.fromkeys(w for w in (row, name) if w))
-    ensure_worker_excludes(checkout, include_worktrees_dir=("-w" in opts), worker_names=wnames)
+    ensure_worker_excludes(checkout, include_worktrees_dir=("-w" in opts), worker_names=wnames,
+                           install_always=not os.path.exists(wt))
+    if not os.path.exists(wt):
+        _verify_new_worktree_ref_excludes(checkout, wnames)
     made = make_worktree(checkout, wt, name)
     wt = os.path.realpath(wt)
     ensure_worker_excludes(wt, worker_names=wnames)
@@ -3743,7 +3861,10 @@ def _launch_copilot(board, lines, git, name, row, wt, checkout, label, model, ef
         return
 
     wnames = tuple(dict.fromkeys(w for w in (row, name) if w))
-    ensure_worker_excludes(checkout, include_worktrees_dir=("-w" in opts), worker_names=wnames)
+    ensure_worker_excludes(checkout, include_worktrees_dir=("-w" in opts), worker_names=wnames,
+                           install_always=not os.path.exists(wt))
+    if not os.path.exists(wt):
+        _verify_new_worktree_ref_excludes(checkout, wnames)
     made = make_worktree(checkout, wt, name)
     wt = os.path.realpath(wt)
     ensure_worker_excludes(wt, worker_names=wnames)
@@ -3974,13 +4095,17 @@ def agy_stage(board, lines, wt, brief_file, name, kit, left="Nothing started.", 
         sys.exit(f"The worker's files could not be staged in {wt}/{stage_dir}: "
                  f"{stage_path} is a symlink: the kit writes only into a folder of the worktree. {left}")
     wnames = tuple(dict.fromkeys(w for w in (rowkey, name) if w))
+    pid_s = os.getpid()
+    stage_files = (".gitignore", "BRIEF.md", "WORKER.md", "RULES.md", "report", "report.json")
+    stage_probes = (tuple(f"{stage_dir}/{fn}" for fn in stage_files)
+                    + tuple(f"{stage_dir}/.{fn}.{pid_s}.tmp" for fn in stage_files)
+                    + (f"{stage_dir}/messages/probe.md", f"{stage_dir}/messages/.message.{pid_s}.tmp"))
     try:
         ensure_worker_excludes(
             wt,
             worker_names=wnames,
             extra_patterns=(f"/{stage_dir}/",),
-            extra_probes=(f"{stage_dir}/BRIEF.md", f"{stage_dir}/WORKER.md", f"{stage_dir}/RULES.md",
-                          f"{stage_dir}/report", f"{stage_dir}/report.json", f"{stage_dir}/messages/probe.md"),
+            extra_probes=stage_probes,
         )
     except SystemExit as e:
         sys.exit(f"{e.code} {left}")
@@ -4219,6 +4344,12 @@ def agy_stop(board, lines, git, args):
     elif kind is not None:  # a plain stop the check refuses: the hint goes by this check, the one that refused
         sys.exit(f"Not stopped: {why}." + (" `stop --interrupt` sends Esc first: it cancels a running turn "
                                            "and approves nothing." if curable and word != agy.WORD_DIALOG else ""))
+    if esc:
+        AGY["on"], COPILOT["on"] = agy_on(board), copilot_on(board)
+        fresh_row, fresh_name, fresh_rec = agy_target(board.read_text().split("\n"), args[0], "stop")
+        if fresh_name != name or fresh_rec.get("started_at") != rec.get("started_at"):
+            sys.exit(f"Not stopped: {rowkey}'s launch record changed while waiting after Esc; read its pane first.")
+        row, rec = fresh_row, fresh_rec
     no = _worker_prompt(vendor, name, "/exit", since, sid)
     if no and esc and agy.STALE in no:  # held against the Esc, not against the start
         no += "; nothing was written since the Esc, so what it was sent for may still be there"
@@ -4343,10 +4474,21 @@ def _read_nonlink_json(path, dir_fd=None):
         os.close(fd)
 
 
-def _put_in_dir_fd(dfd, name, data, mode=0o644):
+def _put_in_dir_fd(dfd, name, data, mode=0o644, msg_dir=None):
     """Atomically write bytes DATA to NAME inside directory fd DFD (flushed & fsynced, never
-    following a symlink)."""
+    following a symlink). When MSG_DIR is given, verifies both the exact temporary file and NAME
+    are git-ignored before creating the temporary file."""
     tmp = f".{name}.{os.getpid()}.{os.urandom(3).hex()}.tmp"
+    if msg_dir is not None:
+        mp = pathlib.Path(msg_dir)
+        try:
+            ensure_worker_excludes(
+                str(mp.parent),
+                extra_patterns=(f"/{mp.name}/",),
+                extra_probes=(f"{mp.name}/{name}", f"{mp.name}/{tmp}"),
+            )
+        except SystemExit as e:
+            raise OSError(str(e.code))
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=dfd)
     try:
         with os.fdopen(fd, "wb") as fh:
@@ -4373,7 +4515,11 @@ def _open_kit_messages_dir(msg_dir, create=False, worker_names=(), extra_probes=
     if create:
         probes = (f"{msg_dir.name}/probe.md",
                   f"{msg_dir.name}/.gitignore",
-                  f"{msg_dir.name}/.lock") + tuple(extra_probes)
+                  f"{msg_dir.name}/.lock",
+                  f"{msg_dir.name}/.wait.lock",
+                  f"{msg_dir.name}/.waiter.json",
+                  f"{msg_dir.name}/.seen.json",
+                  f"{msg_dir.name}/.probe.{os.getpid()}.tmp") + tuple(extra_probes)
         try:
             ensure_worker_excludes(str(msg_dir.parent),
                                    worker_names=worker_names,
@@ -4439,9 +4585,9 @@ def _read_kit_seen(msg_dir, dir_fd=None):
     return {x for x in held if isinstance(x, str)} if isinstance(held, list) else set()
 
 
-def _write_kit_seen(dfd, seen_set):
+def _write_kit_seen(dfd, seen_set, msg_dir=None):
     payload = (json.dumps({"seen": sorted(seen_set)}, indent=1, sort_keys=True) + "\n").encode("utf-8")
-    _put_in_dir_fd(dfd, ".seen.json", payload)
+    _put_in_dir_fd(dfd, ".seen.json", payload, msg_dir=msg_dir)
 
 
 def kit_message_waiter(msg_dir, session_pid=None, dir_fd=None):
@@ -4522,10 +4668,11 @@ def deliver_kit_message(msg_dir, sender, recipient, body, written_at=None):
     digest = hashlib.sha256(raw).hexdigest()[:8]
     ts = time.strftime("%Y%m%d-%H%M%S")
     first_cand = f"{ts}_{safe_sender}_{digest}.md"
+    tmp = f".send.{os.getpid()}.{os.urandom(3).hex()}.tmp"
     mname = pathlib.Path(msg_dir).name
     msg_dir, dfd = _open_kit_messages_dir(
         msg_dir, create=True, worker_names=w_names,
-        extra_probes=(f"{mname}/{first_cand}",),
+        extra_probes=(f"{mname}/{first_cand}", f"{mname}/{tmp}"),
     )
     try:
         lock_fd = os.open(".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644, dir_fd=dfd)
@@ -4534,7 +4681,6 @@ def deliver_kit_message(msg_dir, sender, recipient, body, written_at=None):
                 fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
             except OSError:
                 pass
-            tmp = f".send.{os.getpid()}.{os.urandom(3).hex()}.tmp"
             tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dfd)
             try:
                 with os.fdopen(tfd, "wb") as fh:
@@ -4667,7 +4813,7 @@ def wait_message_cmd(args):
 
         if mark_seen:
             seen = _read_kit_seen(msg_dir, dir_fd=dfd) | set(_list_kit_messages_fd(dfd))
-            _write_kit_seen(dfd, seen)
+            _write_kit_seen(dfd, seen, msg_dir=msg_dir)
             print(f"wait-message: marked {len(seen)} message file(s) seen in {msg_dir}.")
             return
 
@@ -4681,7 +4827,8 @@ def wait_message_cmd(args):
         }
         try:
             _put_in_dir_fd(dfd, ".waiter.json",
-                           (json.dumps(waiter_rec, indent=1, sort_keys=True) + "\n").encode("utf-8"))
+                           (json.dumps(waiter_rec, indent=1, sort_keys=True) + "\n").encode("utf-8"),
+                           msg_dir=msg_dir)
             cwd_real = os.path.realpath(os.getcwd())
             msg_real = os.path.realpath(str(msg_dir))
             deadline = time.time() + wait
@@ -4697,7 +4844,7 @@ def wait_message_cmd(args):
                         print(f"  {disp_dir}/{fn}{suffix}")
                     print(f"Read each file above, act on it, and start `python3 {_KIT}/board.py wait-message` "
                           "again in the background.", flush=True)
-                    _write_kit_seen(dfd, seen | set(unseen))
+                    _write_kit_seen(dfd, seen | set(unseen), msg_dir=msg_dir)
                     return
                 left = deadline - time.time()
                 if left <= 0:
@@ -4839,6 +4986,35 @@ def _find_claude_entry(sid, cur_pid, default_acct):
     return None, "missing"
 
 
+def _reload_active_row(board, session_name, action=None, expected_sid=None, expected_vendor=None):
+    """Re-read `BOARD.md` and `LOCAL.md` state before a delayed destructive step (`claude stop`,
+    `wake`, Keep Warm stop-and-resume) so changes committed during an idle wait are validated
+    against the current row and checkout before stopping the worker."""
+    prefix = f"{action}: " if action else ""
+    ACCOUNT["folder"], ACCOUNT["earlier"] = account_folder(board), earlier_folders(board)
+    AGY["on"] = agy_on(board)
+    COPILOT["on"] = copilot_on(board)
+    np = node_problem(board)
+    if np:
+        sys.exit(prefix + np)
+    fresh_lines = board.read_text().split("\n")
+    fresh_row = row_for(fresh_lines, session_name)
+    if not fresh_row:
+        sys.exit(f"{prefix}No Active row for {session_name}.")
+    if expected_vendor is not None and vendors.vendor_of(fresh_row) != expected_vendor:
+        sys.exit(f"{prefix}{key(fresh_row['session'])}'s Model cell changed to "
+                 f"{fresh_row.get('model') or vendors.vendor_of(fresh_row)!r} while waiting.")
+    if expected_sid is not None and full_id(fresh_row) != expected_sid:
+        sys.exit(f"{prefix}{key(fresh_row['session'])}'s Session id changed while waiting.")
+    try:
+        fresh_co = row_checkout(board, fresh_row, strict=True)
+    except SystemExit as e:
+        sys.exit(f"{prefix}{e.code}" if prefix and not str(e.code).startswith(prefix) else e.code)
+    if not fresh_co:
+        sys.exit(prefix + NO_CHECKOUT)
+    return fresh_lines, fresh_row, fresh_co
+
+
 def _claude_wake_preflight(row, checkout, sid, action=None, board=None):
     """Verify that ROW has a valid Claude model cell, no conflicting Herdr launch record, an
     existing resume directory (`session_cwd`), and effective git exclusions across CHECKOUT, ROW's
@@ -4950,6 +5126,17 @@ def claude_stop(board, lines, git, row, wait):
         if st2 != "live" or not entry2 or not idle(entry2, entry2.get("_account") or acct_dir):
             sys.exit(f"Not stopped: {name} is no longer idle; nothing stopped.")
         entry, acct_raw, cur_pid = entry2, entry2.get("_account"), cur_pid2
+    agy_clean(board, git)
+    _, row, _ = _reload_active_row(board, name, action="Not stopped",
+                                   expected_sid=sid, expected_vendor="claude")
+    v_ref2 = vendors.refusal(row.get("model", ""))
+    if v_ref2:
+        sys.exit("Not stopped: " + v_ref2)
+    is_h2, hv2, _, _, h_prob2 = real_herdr_info(row, board=board)
+    if is_h2:
+        detail2 = f" ({h_prob2})" if h_prob2 else ""
+        sys.exit(f"Not stopped: {name} has a {hv2} launch record ({agy.record_path(name)}){detail2}: "
+                 f"restore its Model cell to `{hv2} ...` (or /exit it in its pane).")
     err = stop_and_wait_settled(sid, entry["id"], acct_raw, pid=live_sessions().get(sid) or cur_pid,
                                 stop_wait=wait, allow_done_noop=unproven_done)
     if err:
@@ -5054,6 +5241,9 @@ def claude_send(board, lines, git, row, body, wait, via_wake=False):
         if try_wait_message(session_pid=init_pid):
             return
         while True:
+            _, row, r_co = _reload_active_row(board, name, action="Not sent",
+                                              expected_sid=sid, expected_vendor="claude")
+            msg_dir = None if via_wake else kit_messages_dir(board, row)
             cur_pid = current_pid()
             if try_wait_message(session_pid=cur_pid):
                 return
@@ -5085,11 +5275,15 @@ def claude_send(board, lines, git, row, body, wait, via_wake=False):
             # idle `done` session or already dead; never wait 3600s on a dead entry.
             unproven_done = state == "done" and not still_live
             if idle(entry, acct_dir) or unproven_done:
+                # Re-read the current board row/checkout, check git cleanliness, re-probe any newly
+                # selected `.kit-messages/` waiter, and run wake exclusion preflight on the FRESH
+                # row right before stopping so a committed worktree change never stops the worker first.
+                agy_clean(board, git)
+                _, row, r_co = _reload_active_row(board, name, action="Not sent",
+                                                  expected_sid=sid, expected_vendor="claude")
+                msg_dir = None if via_wake else kit_messages_dir(board, row)
                 if try_wait_message(session_pid=cur_pid):
                     return
-                # Re-check board git cleanliness, wake exclusion preflight, & worker state right
-                # before stopping so a dirty board or unignored inbox never stops the worker first.
-                agy_clean(board, git)
                 _claude_wake_preflight(row, r_co, sid, action="Not sent", board=board)
                 cur_pid2 = current_pid()
                 entry2, st2 = _find_claude_entry(sid, cur_pid2, default_acct)
@@ -5259,6 +5453,19 @@ def agy_send(board, lines, git, args):
         delivered_at = stamp()
         waited = max(0, int(round(time.time() - written_epoch)))
         dur = agy.format_duration(waited)
+        try:
+            AGY["on"], COPILOT["on"] = agy_on(board), copilot_on(board)
+            _, fresh_name, fresh_rec = agy_target(board.read_text().split("\n"), name_arg, "send")
+            if fresh_name != name or fresh_rec.get("started_at") != since:
+                sys.exit(f"{rowkey}'s launch record changed while waiting ({name} -> {fresh_name})")
+        except SystemExit as e:
+            why_chg = str(e.code)
+            save_outcome("failed", reason=why_chg, reason_kind="target_changed", finished_at=delivered_at, waited=waited)
+            agy_log_commit(board, git, rowkey,
+                           f"Send to {vendor} worker {name} (written {written_at}) refused after {dur} (target_changed): "
+                           f"{cut(why_chg, 160)}; message: {said}",
+                           f"Board: {rowkey} send refused", best_effort=True)
+            sys.exit(f"Not sent: {why_chg}. (send id: {send_rec['id']}; `board.py sends --ack {send_rec['id']}`)")
         payload = agy.stamp_message("orchestrator", name, body, written_at, delivered_at)
         no = _worker_prompt(vendor, name, payload, since, sid)
         if no and not agy.unsure(no):
@@ -6918,37 +7125,48 @@ def switch_account(board, lines, git, new, opts):
                         + ", so live workers cannot be matched")
     stop, already = [], []
     owners = socket_owners()
-    for r, sid, pid, _, how in liveness(board, lines):
+    live_map, sock_root = live_sessions(), socket_dir()
+    listed_active = {e.get("sessionId"): e for e in (entries or [])
+                     if e.get("sessionId") and e.get("state") not in SETTLED}
+    taken_pids = set(live_map.values())
+    for r in active_rows(lines):
         name = key(r["session"])
-        if is_herdr_worker(r):  # no Claude session, with an id in its row or without: nothing to move
+        try:
+            r_co = row_checkout(board, r, strict=True) or ""
+        except SystemExit as e:
+            problems.append(str(e.code))
             continue
+        r_wt = worktree_path(r_co, r)
+        sid, pid, _, how = _claude_row_liveness(
+            board, r, live_map, sock_root, owners, listed_active, taken_pids)
+        wt_sock = bool(not sid and r_wt and r_wt != r_co and r_wt in owners)
         r_v = vendors.vendor_of(r)
-        is_h, hv, _, _, _ = real_herdr_info(r, board=board)
+        is_h, hv, _, _, h_prob = real_herdr_info(r, board=board)
         if r_v in HERDR_VENDORS:
-            # A Herdr-vendor row with its switch off has no Claude session unless a Claude process
-            # runs in its worktree.
-            r_co_h = row_checkout(board, r) or ""
-            wt_h = worktree_path(r_co_h, r)
-            if not (wt_h and wt_h != r_co_h and wt_h in owners):
-                continue
+            if how or wt_sock:
+                problems.append(f"{name} has a live Claude session while its Model cell names {r_v}: "
+                                "restore its Model cell to Claude or stop it first")
+            continue
         if is_h and r_v not in HERDR_VENDORS:
-            problems.append(f"{name} has a {hv} launch record ({agy.record_path(name)}) while its Model cell "
-                            f"is {r.get('model') or 'Claude'}: clear or restore it before switching accounts")
+            rec_p = agy.record_path(name)
+            if os.path.lexists(str(rec_p)):
+                problems.append(f"{name} has a {hv} launch record ({rec_p}) while its Model cell "
+                                f"is {r.get('model') or 'Claude'}: clear or restore it before switching accounts")
+            else:
+                detail = f" ({h_prob})" if h_prob else ""
+                problems.append(f"{name} still has {hv} worker state{detail} while its Model cell "
+                                f"is {r.get('model') or 'Claude'}: clear or restore it before switching accounts")
             continue
         nb = not_built(r)
         if nb:
-            r_co_nb = row_checkout(board, r) or ""
-            wt_nb = worktree_path(r_co_nb, r)
-            if how or (not sid and wt_nb and wt_nb != r_co_nb and wt_nb in owners):
+            if how or wt_sock:
                 problems.append(f"{name} has a live session while its Model cell is refused ({nb}): "
                                 "fix its Model cell or stop it first")
             continue
         if not sid:
-            r_co = row_checkout(board, r) or ""
-            wt = worktree_path(r_co, r)
-            if wt and wt != r_co and wt in owners:
-                problems.append(f"{name} has no session id in its row, but pid {owners[wt]} runs in "
-                                f"{wt}: record its id (`board.py row`) or stop it first")
+            if wt_sock:
+                problems.append(f"{name} has no session id in its row, but pid {owners[r_wt]} runs in "
+                                f"{r_wt}: record its id (`board.py row`) or stop it first")
             elif state_word(r) in ("running", "idle", "blocked"):
                 warnings.append(f"{name} has no session id in its row, so it was not checked")
             continue
@@ -7620,11 +7838,8 @@ def retire(board, lines, git, args):
     if running:
         refuse.append(f"session(s) {', '.join(running)} still running: stop them first")
     if how == "herdr":
-        if row_vendor != real_vendor:
-            refuse.append(f"{real_vendor} worker {herdr_wname} is live in Herdr: /exit it in its pane "
-                          f"(or restore its Model cell to `{real_vendor} ...` and `board.py stop` it) first")
-        else:
-            refuse.append(f"{real_vendor} worker {herdr_wname} is live in Herdr: `board.py stop` it first")
+        refuse.append(f"{real_vendor} worker {herdr_wname} is live in Herdr: "
+                      f"{_herdr_live_stop_hint(row_vendor, real_vendor)}")
     elif how == "unknown":
         refuse.append(f"{real_vendor} worker {herdr_wname} is not known to be stopped: {herdr_why_}")
     close_ws = None
@@ -9140,7 +9355,7 @@ def leftovers(board, row, asked=False):
         left.append(f"its model cell cannot be verified ({v_ref})")
     if is_h and not asked:  # no Claude session to list: Herdr says whether its worker still runs
         if how == "herdr":
-            stop_hint = ("/exit in its pane" if row_v != real_v else "`board.py stop`")
+            stop_hint = _herdr_live_stop_hint(row_v, real_v, for_done=True)
             left.append(f"its {real_v} worker {wname} is live in Herdr ({stop_hint})")
         elif how == "unknown":
             left.append(f"its {real_v} worker {wname} is not known to be stopped ({h_why})")

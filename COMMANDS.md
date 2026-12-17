@@ -370,7 +370,10 @@ prints it. Without the table, refs and `gh` work as before.
   `DONE.md`. `--dry-run` prints the plan; `--also <short id>` takes an extra entry. It refuses a
   worktree whose commits are on no remote; after a squash merge whose branch GitHub deleted, check
   the PR merged, get the owner's word, and pass `--owner-agreed`. With `- Report list:` in
-  `LOCAL.md`, it refuses while an entry names a file inside the worktree.
+  `LOCAL.md`, it refuses while an entry names a file inside the worktree. For an `agy` or `copilot`
+  row (or any row with Herdr launch state), it checks Herdr liveness even when the vendor switch is
+  off, refusing outside Herdr or without a valid launch record; moving a stopped Herdr row to
+  Claude requires a fresh Claude `board.py launch` inside Herdr to clear the old record.
 
 ## Daemon log
 
@@ -441,8 +444,10 @@ Then, at an idle time, from any folder:
 The switch refuses while any check fails: not logged in, the checkout (or orchestrator folder) not
 trusted, another machine than `LOCAL.md`'s node, uncommitted state, a worker that is not idle (a
 turn, a queued message after the last turn, or a background task other than `wait-message` still
-running), or a live session no account lists. Once agreed, it stops each idle Claude worker, sets
-its row to stopped, writes `LOCAL.md` and `account.env`, and prints what is left.
+running), a live session no account lists, a Claude row still holding `agy`/`copilot` launch state,
+or a live Claude session whose Model cell was changed to another or refused vendor. Once agreed, it
+stops each idle Claude worker, sets its row to stopped, writes `LOCAL.md` and `account.env`, and
+prints what is left.
 
 ## Herdr
 

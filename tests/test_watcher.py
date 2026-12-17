@@ -13,6 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+import runtime_state  # noqa: E402,F401
 import agy  # noqa: E402
 import board as kit_board  # noqa: E402
 from test_agy import VerbsCase  # noqa: E402
