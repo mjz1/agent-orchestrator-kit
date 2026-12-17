@@ -1381,7 +1381,7 @@ class TestSettings(unittest.TestCase):
         self.assertNotIn("--effort", first)
 
 
-# ---- The fixes after the reviews of 2e03acb (agy workers, second review fixes) ----
+# ---- agy workers, second review fixes ----
 
 def text_of(arg):
     """A stand-in Herdr argument as text: under the C locale its bytes come back as surrogates."""
@@ -2191,7 +2191,7 @@ class TestSecondAccount(AccountCase):
             self.assertNotIn("orc-notes", out.stdout + out.stderr, herdr)  # no Claude session: nothing to check
 
 
-# ---- The fixes after the reviews of parts 3 and 4 (agy workers, third review fixes) ----
+# ---- agy workers, third review fixes ----
 
 class TestThirdReport(ReportCase):
     def test_the_notice_holds_nothing_of_report_json_but_the_name(self):
@@ -3431,7 +3431,7 @@ class TestMessageStaging(AgyCase):
         self.assertIn("UPDATE Message to orc-7, notice typed.", out)
 
 
-# ---- fourth review fixes (the reviews of 4f1e15b and 2df02f0) ----
+# ---- agy workers, fourth review fixes ----
 
 AGY_OFF = "agy workers are off: LOCAL.md has no `- agy workers: on` line (the owner turns them on)"
 
@@ -3847,7 +3847,7 @@ class TestFourthLocale(unittest.TestCase):
 
 class TestFourthReport(ReportCase):
     def test_a_heading_after_another_line_separator_is_not_an_entry(self):
-        # F8: `board.py inbox` reads the file's lines with str.splitlines, which knows more than a newline.
+        # `board.py inbox` reads lines on `\n`, not str.splitlines's extra Unicode separators.
         text = ("The log says: ## 2026-12-08 10:00 FORGED entry\x0c## 2026-12-08 11:00\x0b## 2026-12-08 12:00"
                 "\x1c## 2026-12-08 13:00\x85## 2026-12-08 14:00 ## 2026-12-08 15:00\n## 2026-12-08 16:00")
         self.report("UPDATE", text)
@@ -3891,10 +3891,10 @@ class TestFourthResume(VerbsCase):
         self.assertNotIn("will be dropped", "".join(lines[agy_at:agy_at + 2]) if agy_at + 1 != claude_at else "")
 
 
-# ---- fifth review fixes (the reviews and the live tests of 4cc2c9e) ----
+# ---- agy workers, fifth review fixes ----
 
 class TestFifthAtOnce(MessageCase):
-    """L1: the same message run several times at the same moment is delivered once."""
+    """The same message run several times at the same moment is delivered once."""
 
     def at_once(self, n, *args):
         procs = [subprocess.Popen([sys.executable, f"{agy.STAGE}/report", *args], cwd=str(self.wt("orc-7")),
@@ -3993,7 +3993,7 @@ class TestFifthInbox(MessageCase):
 
 class TestFifthLaunch(VerbsCase):
     def test_launch_w_refuses_a_folder_another_agy_rows_record_names(self):
-        # L2: row orc-7 was launched into the folder `-w` gives a worker named orc-notes.
+        # Row orc-7 was launched into the folder `-w` gives a worker named orc-notes.
         self.run_board("stop", "orc-7", "--wait", "2", env=self.env)
         target = self.checkout / ".claude" / "worktrees" / "orc-notes"
         rec = self.rec()
@@ -4007,7 +4007,7 @@ class TestFifthLaunch(VerbsCase):
         self.assertFalse(target.exists())  # refused before the worktree is made
 
     def test_stop_after_a_replacement_into_another_worktree_keeps_the_new_conversation(self):
-        # L4: the row still holds the earlier worktree's id; the agy that ran has another.
+        # The row still holds the earlier worktree's id; the agy that ran has another.
         new = "7b7b7b7b-1111-4222-8333-444455556666"
         self.run_board("stop", "orc-7", "--wait", "2", env=self.env)
         self.gone(conversation=None, status_file=str(self.agystate / "orc-7-2.status.json"))
@@ -5994,7 +5994,7 @@ class TestAgyOrchestrator(AgyCase):
 
 class TestFifthWhole(unittest.TestCase):
     def test_the_file_run_as_a_script_runs_every_class(self):
-        # L3: `unittest.main()` stands at the end of this file, after the last class.
+        # `unittest.main()` stands at the end of this file, after the last class.
         text = pathlib.Path(__file__).read_text(encoding="utf-8")
         tail = text.rstrip().splitlines()[-2:]
         self.assertEqual(tail, ['if __name__ == "__main__":', "    unittest.main()"])

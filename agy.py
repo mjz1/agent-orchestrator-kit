@@ -16,7 +16,8 @@ What the settings hold (`settings`), each tested by hand on agy 1.5.26 (TESTED.m
   `bin/agy-here` passes the same for a worktree made by hand.
 - permissions.deny: word-prefix speed bumps, not guards (a full path or `sh -c` passes them):
   the spellings of a push to main, and `herdr` itself. Auto mode has no safety classifier and
-  retries a command outside its sandbox without asking; the owner accepted that.
+  retries a command outside its sandbox without asking, so workers run unattended only in their
+  own worktrees under `AGY_WORKER.md`'s rules.
 - permissions.allow: the staged report script, `python3 .agy-kit/report`. Auto mode asks before
   a command that types into another pane; with the rule it runs with no dialog. Not closed: the
   rule names a file in the worker's own folder, and report.json beside it is the worker's to
@@ -168,6 +169,7 @@ from herdr_workers import (  # noqa: E402, F401
     esc_unsure,
     failure,
     failure_kind,
+    forget_inbox_seen,
     forget_ready,
     forget_sends,
     format_duration,
@@ -185,6 +187,7 @@ from herdr_workers import (  # noqa: E402, F401
     proc_start_time,
     proc_stat,
     put,
+    read_inbox_inodes,
     read_inbox_seen,
     read_json,
     read_sends,

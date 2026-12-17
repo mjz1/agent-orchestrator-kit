@@ -414,9 +414,9 @@ BRIEF_LOCAL = """
 ## Briefs also carry
 
 - Briefs also carry: shell: `rm` is aliased; use `\\rm -f`.
-- Briefs also carry, Owner, 2026-01-05: every post gets a pass
+- Briefs also carry (synthetic example rule A): every post gets a pass
   first (plain sentences); editing it is approved.
-- Briefs also carry (Owner, 2026-01-06, "Yes"): a write into the tree
+- Briefs also carry (synthetic example rule B): a write into the tree
   is approved in your own session.
 
 ## Other
@@ -453,9 +453,9 @@ class TestBrief(BoardCase):
             "- Frontier: gh api -F owner='{owner}' ...\n"
             "- **Owner's rules**:\n"
             "  - shell: `rm` is aliased; use `\\rm -f`.\n"
-            "  - Owner, 2026-01-05: every post gets a pass\n"
+            "  - (synthetic example rule A): every post gets a pass\n"
             "    first (plain sentences); editing it is approved.\n"
-            "  - (Owner, 2026-01-06, \"Yes\"): a write into the tree\n"
+            "  - (synthetic example rule B): a write into the tree\n"
             "    is approved in your own session.\n"
             "- **For this worker only**: none\n"))
 
@@ -508,7 +508,7 @@ class TestBrief(BoardCase):
             "# Brief rules\n\n"
             "Copied into every worker's brief; not read at orchestrator start.\n\n"
             "- shell: `rm` is aliased; use `\\rm -f`.\n"
-            "- Briefs also carry, Owner 2026-11-18: every post gets a pass\n"
+            "- Briefs also carry (synthetic example rule C): every post gets a pass\n"
             "  first (plain sentences).\n"
             "- review cadence:\n"
             "  | Push | Claude | agy |\n"
@@ -529,7 +529,7 @@ class TestBrief(BoardCase):
         self.assertIn(
             "- **Owner's rules**:\n"
             "  - shell: `rm` is aliased; use `\\rm -f`.\n"
-            "  - Owner 2026-11-18: every post gets a pass\n"
+            "  - (synthetic example rule C): every post gets a pass\n"
             "    first (plain sentences).\n"
             "  - review cadence:\n"
             "    | Push | Claude | agy |\n"

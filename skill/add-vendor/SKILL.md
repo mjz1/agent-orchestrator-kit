@@ -17,7 +17,7 @@ Build the smallest workable role first; read the listed files as templates.
 | 3 | Worker in a Herdr pane | `board.py` worker verbs | `herdr_workers.py`, `vendors.py`, `board.py`, `<vendor>.py`, `<VENDOR>_WORKER.md`, `bin/agy-report`, `board_view.py`, optional `bin/<vendor>-guard`/`bin/<vendor>-status`/`bin/<vendor>-here`, `setup.sh`, `tests/test_vendors.py`, `tests/test_board.py`, `tests/test_<vendor>.py`, `tests/test_board_view.py`, `tests/test_watcher.py` |
 | 4 | Orchestrator's seat | `board.py start --agent <vendor>` | `board.py`, `<vendor>.py`, `bin/orc`, `bin/agy-report`, `RULES.md`, `skill/SKILL.<vendor>.template.md`, `setup.sh`, `tests/test_board.py`, `tests/test_<vendor>.py`, `tests/test_setup.py`, `tests/test_folder.py` |
 
-Every role updates `COMMANDS.md`, `TESTED.md`, `README.md`, `SETUP.md` (when adding `LOCAL.md` settings), and `tests/test_docs.py` (plus `CHARTER.md` when adding commands or seats). `tests/test_docs.py` enforces: `TESTED.md` `## ` headings equal the `` `TESTED.md`, <Section> `` pointers in `COMMANDS.md` and are a subset of `COMMANDS.md` `## ` sections; every `COMMANDS.md` `## ` section has a `CHARTER.md` pointer (`CHARTER.md` <= 3,500 words; appending to existing sections avoids new pointers); `AGY_WORKER.md` <= 400 words; `RULES.md` keeps `"one \`claude\`, one \`agy\`"`; and literal anchors in `agy.py` and `bin/agy-report` (such as no `import board` before `def message(argv):`). When adding modules imported by `agy.py` or `bin/agy-report`, also add them to `tests/test_agy.py`'s mini-kit copy tuples.
+Every role updates `COMMANDS.md`, `TESTED.md`, `README.md`, `SETUP.md` (when adding `LOCAL.md` settings), and `tests/test_docs.py` (plus `CHARTER.md` when adding commands or seats). `tests/test_docs.py` enforces: `TESTED.md` `## ` headings equal the `` `TESTED.md`, <Section> `` pointers in `COMMANDS.md` and are a subset of `COMMANDS.md` `## ` sections; every `COMMANDS.md` `## ` section has a `CHARTER.md` pointer (`CHARTER.md` <= 3,500 words; appending to existing sections avoids new pointers); `AGY_WORKER.md` and `COPILOT_WORKER.md` <= 400 words; `RULES.md` and `REVIEW.md` match `bin/review`; and literal anchors in `agy.py` and `bin/agy-report` (such as no `import board` before `def message(argv):`). When adding modules imported by `agy.py` or `bin/agy-report`, also add them to `tests/test_agy.py`'s mini-kit copy tuples.
 
 Add the vendor word and non-Claude model prefixes to `vendors.py` `VENDOR_LIKE` so `<vendor> <model>` is not misread as Claude when wiring `vendors.py` (Role 3, or earlier if the vendor already appears in `Model` cells; keep Role 2 off `vendors.py` when Role 3 runs in parallel). Build Role 4 only when the CLI supports fail-closed command allow/ask/deny rules, passive wakeup from `board.py wait-notice`, and sustainable all-day cost.
 
@@ -75,12 +75,11 @@ Follow `RULES.md` (Pre-push reviews) and the owner's cadence via `<live-kit>/bin
 
 ## 6. Build summary and merge lines
 
-Write `<job>/<VENDOR>_BUILD.md` covering: changes, test counts + commands, live checks + spend + cross-check, review verdicts, open choices (and what later roles take), any post-merge `usage.py install` / `setup.sh` step, and exact merge commands for the orchestrator:
+Write `<job>/<VENDOR>_BUILD.md` covering: changes, test counts + commands, live checks + spend + cross-check, review verdicts, open choices (and what later roles take), any post-merge `usage.py install` / `setup.sh` step, and the exact push and PR commands awaiting the owner's go-ahead:
 
 ```bash
-git -C <live-kit> fetch <job>/kit <branch>
-git -C <live-kit> merge --no-ff <role-commit-sha> -m "Merge <branch>: <summary>"
-git -C <live-kit> push
+git -C <job>/kit push -u origin <branch>
+gh pr create --base main --head <branch> --title "<title>" --body-file <job>/PR_BODY.md
 ```
 
 List optional commits (e.g., a skill fix stacked on `<branch>`, or on a separate branch with its own `fetch` ref) on a separate merge line. Update `<worktree>/HANDOFF_<topic>.md` and report `DONE` with every item above plus paths to `<job>/<VENDOR>_BUILD.md`, `<worktree>/DECISIONS_<worker>.md`, and `<worktree>/HANDOFF_<topic>.md`.
@@ -89,9 +88,9 @@ List optional commits (e.g., a skill fix stacked on `<branch>`, or on a separate
 
 ## Worked example: GitHub Copilot CLI (`copilot` 1.0.127–1.0.128)
 
-See `TESTED.md` (`Cross-review with agy`, `Edit the board`, `Workers in agy`) and `bin/review`, `usage.py`, `board_view.py`, `herdr_workers.py`, `copilot.py`, `COPILOT_WORKER.md`, and `bin/copilot-guard` for Roles 1–3. Unwritten decisions:
+See `TESTED.md` (`Cross-review with agy`, `Edit the board`, `Workers in agy`) and `bin/review`, `usage.py`, `board_view.py`, `herdr_workers.py`, `copilot.py`, `COPILOT_WORKER.md`, and `bin/copilot-guard` for Roles 1–3. Design notes:
 
-- **Role 1**: between-round `models.list` showed a 4x gap between `gpt-6.3-astra` and `gpt-6.2-sol`, setting Role 1 defaults.
+- **Role 1**: defaults `--vendor copilot` to `gpt-6.2-sol` at `high` reasoning effort and `--context long_context` (lower per-run credit cost than larger reasoning tiers, while `--model` overrides per run).
 - **Role 2**: leaves `~/.copilot/settings.json` untouched (because `statusLine` omits account quota), scans `events.jsonl` by event timestamp for older/persisted snapshots, and polls zero-spend `account.getQuota` because 1.0.127/1.0.128 mark `assistant.usage` / `session.quota_observation` `ephemeral: true` and no longer persist `quotaSnapshots` to `events.jsonl`.
-- **Role 3**: extracts `herdr_workers.py`, enforces protected-branch/force-push, branch-delete, `gh pr merge`, and `herdr` guards via a worker-scoped `--plugin-dir` `preToolUse` hook (`bin/copilot-guard`, allowing normal feature-branch pushes and never touching `~/.copilot` or `.github/`), combines Herdr `agent get` with `$COPILOT_HOME/session-state/<uuid>/events.jsonl` for fail-closed idle/busy checks and context size (because `~/.copilot/hooks/herdr-agent-state.sh` fails on Python 3.6.8's missing `time.time_ns()`, `sessionStart` fires lazily on the first prompt, and `esc` abort skips `agentStop`), and keeps `COPILOT_ALLOW_ALL=true` opt-in (`- copilot allow all: on`) for disposable scratch folders (not yet in Copilot's trusted-folders list) only.
-- **Role 4**: deferred because `shell(...)` matches only the first subcommand.
+- **Role 3**: extracts `herdr_workers.py`, enforces protected-branch/force-push, branch-delete, `gh pr merge`, and `herdr` guards via a worker-scoped `--plugin-dir` `preToolUse` hook (`bin/copilot-guard`, allowing normal feature-branch pushes and never touching `~/.copilot` or `.github/`), combines Herdr `agent get` with `$COPILOT_HOME/session-state/<uuid>/events.jsonl` for fail-closed idle/busy checks and context size (because `~/.copilot/hooks/herdr-agent-state.sh` fails on Python 3.6's missing `time.time_ns()`, `sessionStart` fires lazily on the first prompt, and `esc` abort skips `agentStop`), and keeps `COPILOT_ALLOW_ALL=true` opt-in (`- copilot allow all: on`) for disposable scratch folders (not yet in Copilot's trusted-folders list) only.
+- **Role 4**: omitted because Copilot CLI's `shell(...)` permission rules match only the first subcommand, which is too coarse for an orchestrator seat.

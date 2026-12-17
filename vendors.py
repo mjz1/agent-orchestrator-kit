@@ -198,7 +198,7 @@ def adapter_for(vendor):
     if vendor == "copilot":
         return CopilotAdapter()
     if vendor in VENDORS:
-        raise NotBuilt(f"{vendor} workers are not built yet in this kit; see the multi-agent design")
+        raise NotBuilt(f"{vendor} workers are not built yet in this kit")
     raise ValueError(f"unknown vendor {vendor!r}")
 
 

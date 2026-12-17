@@ -497,6 +497,21 @@ class TestMultiRepoLifecycle(ReposCase):
         self.assertTrue((dest / "scratch.txt").is_file())
         self.assertFalse(wt_alpha.exists())
         self.assertIn("alpha-orc-3", (self.state / "DONE.md").read_text())
+        alpha_excl = (alpha / ".git" / "info" / "exclude").read_text()
+        for pat in (".claude/worktrees/", "/INBOX_*.md", "/DECISIONS_*.md", "/HANDOFF*.md"):
+            self.assertIn(pat, alpha_excl)
+
+        # Removing alpha from LOCAL.md while a row still names repo=alpha fails closed on done/retire/resume.
+        self.board_("row", "alpha-orc-4", "repo=alpha", f"id={SID_T}",
+                    "worktree=`.claude/worktrees/alpha-orc-4`", "state=stopped")
+        local_p = self.state / "LOCAL.md"
+        local_p.write_text("\n".join(l for l in local_p.read_text().splitlines() if "| alpha |" not in l) + "\n")
+        git(self.state, "commit", "-qam", "drop alpha")
+        for verb_args in (("done", "alpha-orc-4", "alpha#4", "shipped"),
+                          ("retire", "alpha-orc-4", "--to", str(self.root / "ret4"), "--dry-run"),
+                          ("resume",)):
+            ref = self.run_board(*verb_args, ok=False, env=rm_env)
+            self.assertIn("No repo named 'alpha'", ref.stderr)
 
 
 if __name__ == "__main__":

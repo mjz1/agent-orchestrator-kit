@@ -37,7 +37,7 @@ TESTED.md, Workers in `copilot`):
 
 Shared Herdr, state-folder, `/proc`, staging and send-record helpers live in `herdr_workers.py`.
 
-Python 3.6.8+, standard library only. Every text read and write is UTF-8, whatever the locale.
+Python 3.6+, standard library only. Every text read and write is UTF-8, whatever the locale.
 """
 import calendar
 import json

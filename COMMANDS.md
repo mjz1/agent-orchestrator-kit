@@ -298,8 +298,8 @@ without asking.
   Stages `.copilot-kit/` (`BRIEF.md`, `RULES.md`, `WORKER.md` from `COPILOT_WORKER.md`, `report`,
   `report.json`) and a worker-scoped `--plugin-dir` guard (`bin/copilot-guard`, outside the
   worktree in the runtime worker-state folder `<runtime_state>/copilot-plugins/<name>/` —
-  `$BOARD_COPILOT_STATE` or `~/.gemini/antigravity-cli/kit-workers/`, separate from the `BOARD.md`
-  state folder and never in `~/.copilot` or `.github/`), generates a
+  `$BOARD_AGY_STATE`, else `${XDG_STATE_HOME:-~/.local/state}/orchestrator-kit/agy`, separate from
+  the `BOARD.md` state folder and never in `~/.copilot` or `.github/`), generates a
   session UUID (`--session-id`), starts `copilot --allow-all-tools --add-dir <git common dir>
   --deny-tool shell(herdr) --no-ask-user --no-auto-update --sync-session=off` as Herdr agent
   `<name>`, sends `/rename <name>` then the brief, and records the session id. Optional `LOCAL.md`

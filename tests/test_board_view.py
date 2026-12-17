@@ -231,6 +231,8 @@ class TestRender(unittest.TestCase):
             "## Active\n\n| Session | Model / effort | State |\n|---|---|---|\n"
             "| `orc-80-cop` | copilot gpt-6.2-sol high | running |\n"
             "| `orc-81` | copilot gpt-6.2-sol | running |\n"
+            "| `orc-12` | — | running |\n"
+            "| `orc-9-agy` | Opus / medium | running |\n"
             "| `orc-10-cld` | Opus / high | running |\n\n"
             "## Watching\n\n| Item | Condition |\n|---|---|\n"
         )
@@ -239,9 +241,12 @@ class TestRender(unittest.TestCase):
         self.assertIn("80-cop", cop_txt)
         self.assertIn("81 (cop)", cop_txt)
         self.assertNotIn("10-cld", cop_txt)
+        self.assertNotIn("12", cop_txt)
         cld_txt = "\n".join(board_view.spans_plain(e["spans"])
                             for e in board_view.render_entries(cop_board, 80, flt="claude", now=self.now))
         self.assertIn("10-cld", cld_txt)
+        self.assertIn("12", cld_txt)
+        self.assertIn("9-agy", cld_txt)
         self.assertNotIn("80-cop", cld_txt)
         self.assertNotIn("81", cld_txt)
         folded = board_view.render_entries(
@@ -322,7 +327,7 @@ class TestRender(unittest.TestCase):
             root = pathlib.Path(tmp)
             main_co = root / "atlas"
             (main_co / ".git").mkdir(parents=True)
-            (main_co / ".git" / "config").write_text('[remote "origin"]\n\turl = git@github.com:acme/atlas.git\n')
+            (main_co / ".git" / "config").write_text('[remote "origin"]\n\turl = git@github.com:forkuser/atlas.git\n')
             other_co = root / "toolkit"
             (other_co / ".git").mkdir(parents=True)
             (other_co / ".git" / "config").write_text('[remote "origin"]\n\turl = git@github.com:acme/toolkit.git\n')
@@ -365,6 +370,7 @@ class TestRender(unittest.TestCase):
             # Bare #99 (even on orc-2-agy's row and D1!) always links to default repo atlas/issues/99;
             # toolkit#99 links to acme/toolkit/pull/99.
             self.assertIn("\033]8;;https://github.com/acme/atlas/issues/99\033\\", colored)
+            self.assertNotIn("forkuser/atlas", colored)
             self.assertNotIn("https://github.com/acme/toolkit/issues/99", colored)
             self.assertIn("\033]8;;https://github.com/acme/toolkit/pull/99\033\\", colored)
             self.assertIn("\033]8;;https://github.com/acme/atlas/pull/101\033\\", colored)

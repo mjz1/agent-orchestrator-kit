@@ -598,8 +598,8 @@ def row_checkout(board, row, encoding=None, strict=False):
     unknown repo, a board with no Repos table, or a repo with no Checkout."""
     cell = blank(row.get("repo", "")) if row else ""
     if not cell:
-        return main_checkout(board, encoding)
-    table = repos_table(board, encoding)
+        return main_checkout(board) if encoding is None else main_checkout(board, encoding)
+    table = repos_table(board) if encoding is None else repos_table(board, encoding)
     if not table:
         if strict:
             sys.exit(f"{key(row['session'])}'s Repo cell is {cell!r}, but LOCAL.md has no Repos table.")
@@ -614,6 +614,42 @@ def row_checkout(board, row, encoding=None, strict=False):
             sys.exit(f"LOCAL.md's Repos table gives no Checkout for repo {cell!r}.")
         return None
     return os.path.normpath(found.checkout)
+
+
+def ensure_worker_excludes(checkout):
+    """Ensure `.claude/worktrees/` and worker root report/handoff globs are excluded in CHECKOUT's
+    git common info/exclude (covers secondary `## Repos` checkouts added after initial setup.sh)."""
+    if not checkout or not os.path.isdir(checkout):
+        return
+    try:
+        res = subprocess.run(["git", "-C", checkout, "rev-parse", "--git-common-dir"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             universal_newlines=True)
+        if res.returncode != 0 or not res.stdout.strip():
+            return
+        raw = res.stdout.strip()
+        common = raw if os.path.isabs(raw) else os.path.normpath(os.path.join(checkout, raw))
+        info_dir = os.path.join(common, "info")
+        excl_path = os.path.join(info_dir, "exclude")
+        os.makedirs(info_dir, exist_ok=True)
+        existing = set()
+        if os.path.isfile(excl_path):
+            with open(excl_path, encoding="utf-8", errors="replace") as fh:
+                existing = {l.rstrip("\r\n") for l in fh}
+        to_add = []
+        wt_chk = subprocess.run(["git", "-C", checkout, "check-ignore", "-q", ".claude/worktrees/"],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if wt_chk.returncode != 0 and ".claude/worktrees/" not in existing:
+            to_add.append(".claude/worktrees/")
+        for pat in ("/INBOX_*.md", "/DECISIONS_*.md", "/HANDOFF*.md"):
+            if pat not in existing:
+                to_add.append(pat)
+        if to_add:
+            with open(excl_path, "a", encoding="utf-8") as fh:
+                for pat in to_add:
+                    fh.write(pat + "\n")
+    except OSError:
+        pass
 
 
 NO_CHECKOUT = ("LOCAL.md names no checkout: give the Repos table's first row a Checkout, or add "
@@ -1022,18 +1058,18 @@ def resume(board, lines, args):
             print(f"{stale_line(name, sid, stop=False)}; not woken: {not_built(r)}" if how == "stale"
                   else f"{name}: not woken: {not_built(r)}")
         elif how == "stale":
-            r_co = row_checkout(board, r) or checkout
+            r_co = row_checkout(board, r, strict=True) or checkout
             print(f"{stale_line(name, sid)}; then wake it:")
             print(f"{name}: (cd {shlex.quote(session_cwd(r_co, r, sid))} && {claude_line()} --bg --resume {sid} {message})")
         elif sid and current is not None and sid not in current:
-            r_co = row_checkout(board, r) or checkout
+            r_co = row_checkout(board, r, strict=True) or checkout
             print(f"{name}: (cd {shlex.quote(session_cwd(r_co, r, sid))} && {claude_line()} --bg --resume {sid} {message})"
                   "\n  new to this account: it comes back without Remote Control and at the account's "
                   f"default effort. For Remote Control, type /remote-control {name} in it "
                   f"(`{claude_line()} attach {sid[:8]}`; one dialog, Continue). Never send it /effort: "
                   "that sets the default for every session")
         elif sid:
-            r_co = row_checkout(board, r) or checkout
+            r_co = row_checkout(board, r, strict=True) or checkout
             print(f"{name}: (cd {shlex.quote(session_cwd(r_co, r, sid))} && {claude_line()} --bg --resume {sid} {message})")
         else:
             print(f"{name}: no session id in the row (COMMANDS.md says where to find it)")
@@ -1416,20 +1452,24 @@ def _entry_wakes_notice(first_line):
     return parts[0].upper() != "UPDATE"
 
 
-def unread_inbox_entries(board, seen=None):
-    """Read new bytes past SEEN (`{norm_path: byte_offset}`) across all inbox_files(board).
-    Returns ([(path, heading, first_line, wakes_notice)], new_offsets). Files that shrank below
-    their saved offset are read from 0; new_offsets records exact bytes read per file."""
+def _read_inbox_entries_with_inodes(board, seen=None, seen_inodes=None):
     base = dict(seen) if isinstance(seen, dict) else {}
+    base_ino = dict(seen_inodes) if isinstance(seen_inodes, dict) else {}
     offsets = dict(base)
+    inodes = dict(base_ino)
     entries = []
     for f in inbox_files(board):
         norm = agy._norm_path(f)
         prev = base.get(norm, 0)
+        prev_ino = base_ino.get(norm)
         try:
             with open(str(f), "rb") as fh:
-                size = os.fstat(fh.fileno()).st_size
-                start = 0 if size < prev else prev
+                st = os.fstat(fh.fileno())
+                size = st.st_size
+                ino = st.st_ino
+                inode_changed = (prev_ino is not None and ino != prev_ino)
+                start = 0 if (size < prev or inode_changed) else prev
+                inodes[norm] = ino
                 if size == start:
                     offsets[norm] = start
                     continue
@@ -1452,22 +1492,35 @@ def unread_inbox_entries(board, seen=None):
                     cur = ["(no heading)", line.strip()[:160]]
                 elif len(cur) == 1:
                     cur.append(line.strip()[:160])
+    return entries, offsets, inodes
+
+
+def unread_inbox_entries(board, seen=None):
+    """Read new bytes past SEEN (`{norm_path: byte_offset}`) across all inbox_files(board).
+    Returns ([(path, heading, first_line, wakes_notice)], new_offsets). Files that shrank below
+    their saved offset or changed inode are read from 0; new_offsets records exact bytes read."""
+    base_seen = agy.read_inbox_seen(board) if seen is None else seen
+    seen_inodes = agy.read_inbox_inodes(board)
+    entries, offsets, _ = _read_inbox_entries_with_inodes(board, base_seen, seen_inodes)
     return entries, offsets
 
 
 def init_inbox_seen(board):
-    """Snapshot current byte sizes of inbox_files(board) into inbox-seen.json if not yet
+    """Snapshot current byte sizes and inodes of inbox_files(board) into inbox-seen.json if not yet
     initialized for this board. Leaves existing cursors untouched across restarts."""
     if agy.read_inbox_seen(board) is not None:
         return
-    offsets = {}
+    offsets, inodes = {}, {}
     for f in inbox_files(board):
         try:
-            offsets[agy._norm_path(f)] = f.stat().st_size
+            st = f.stat()
+            norm = agy._norm_path(f)
+            offsets[norm] = st.st_size
+            inodes[norm] = st.st_ino
         except OSError:
             continue
     try:
-        agy.write_inbox_seen(board, offsets)
+        agy.write_inbox_seen(board, offsets, inodes=inodes)
     except OSError:
         pass
 
@@ -1477,10 +1530,11 @@ def inbox(board, git, args):
     or (--ack) print entries unread since inbox-seen.json and advance the cursor."""
     if args == ["--ack"]:
         seen = agy.read_inbox_seen(board)
-        entries, offsets = unread_inbox_entries(board, seen or {})
+        seen_inodes = agy.read_inbox_inodes(board)
+        entries, offsets, inodes = _read_inbox_entries_with_inodes(board, seen or {}, seen_inodes)
         for f, heading, first, _ in entries:
             print(f"{f}\n  {heading}\n  {first}")
-        agy.write_inbox_seen(board, offsets)
+        agy.write_inbox_seen(board, offsets, inodes=inodes)
         if entries:
             print(f"Acknowledged {len(entries)} unread inbox entry(ies).")
         else:
@@ -2385,6 +2439,8 @@ def launch(board, lines, git, args):
         print(f"message: {message}")
         return
 
+    if "-w" in opts:
+        ensure_worker_excludes(checkout)
     pids_before = set(socket_pids())
     res = subprocess.run(first, cwd=start_in, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          universal_newlines=True, env=claude_env())
@@ -3054,6 +3110,8 @@ def launch_agy(board, lines, git, name, row, at, cell, agent, opts):
                  "or give this one a worktree of its own; nothing started.")
 
     if vendor == "copilot":
+        if "--dry-run" not in opts and "-w" in opts:
+            ensure_worker_excludes(checkout)
         return _launch_copilot(board, lines, git, name, row, wt, checkout, label, model, effort,
                                brief_file, wait, kit, prev, allow_all, sync_session, opts)
 
@@ -3076,6 +3134,8 @@ def launch_agy(board, lines, git, name, row, at, cell, agent, opts):
         print(f"  herdr agent prompt {name} {shlex.quote(agy.first_prompt(name))}")
         print(f"  record the conversation id (its status file, {agy.status_path(name)}) in {row}'s Session id cell")
         return
+    if "-w" in opts:
+        ensure_worker_excludes(checkout)
     made = make_worktree(checkout, wt, name)
     wt = os.path.realpath(wt)
     common = agy.git_common_dir(wt)
@@ -3214,6 +3274,8 @@ def _launch_copilot(board, lines, git, name, row, wt, checkout, label, model, ef
         print(f"  record the session id in {row}'s Session id cell")
         return
 
+    if "-w" in opts:
+        ensure_worker_excludes(checkout)
     made = make_worktree(checkout, wt, name)
     wt = os.path.realpath(wt)
     common = copilot.git_common_dir(wt)
@@ -5186,11 +5248,10 @@ def agy_wait_notice(board, args):
                 for f, heading, first, _ in wake_inboxes:
                     print(f"  {f.name} {heading}: {cut(first, 140)}")
             if unacked and wake_inboxes:
-                print("Read `board.py inbox --ack` / `board.py sweep` and acknowledge each handled notice "
-                      "or send by id (`board.py sends --ack <id>` listed above); then start `wait-notice` again.")
+                print("Read and acknowledge unread inbox entries (`board.py inbox --ack`) and each handled "
+                      "notice or send by id (`board.py sends --ack <id>` listed above); then start `wait-notice` again.")
             elif wake_inboxes:
-                print("Read the inbox and acknowledge with `board.py inbox --ack` (or run `board.py sweep`); "
-                      "then start `wait-notice` again.")
+                print("Read the inbox and acknowledge with `board.py inbox --ack`; then start `wait-notice` again.")
             else:
                 print("Read each notice, acknowledge it by id (`board.py sends --ack <id>` listed above), "
                       "then start `wait-notice` again.")
@@ -6392,7 +6453,7 @@ def switch_account(board, lines, git, new, opts):
     if agy.is_agy_session() or address_is_agy(board):
         print("The orchestrator is an agy session, so it does not need to restart for a Claude account switch.")
         print("Left to do by hand:")
-        print("  1. In the Herdr pane `agents`, if you use it: Ctrl-C, then `orc agents`.")
+        print("  1. In any terminal pane running `claude agents`: Ctrl-C, then `orc agents`.")
     else:
         print("Left to do by hand (this command cannot restart the session it may run in):")
         print("  1. Stop the orchestrator: /exit in it.")
@@ -6781,7 +6842,7 @@ def session_entries(row, wt, checkout, others, logged="", also=()):
     name, sid = key(row["session"]), full_id(row)
     named = re.compile(rf"{re.escape(name)}(-\d+)?$")
     # A trailing number can be a session number (merge-queue-2, then merge-queue-3) or the
-    # issue or topic (orc-288, review-276): a base of one part (orc) has no siblings, and a
+    # issue or topic (orc-42, review-15): a base of one part (orc) has no siblings, and a
     # sibling of a longer base counts only by its short id in the row's log.
     base = re.sub(r"-\d+$", "", name)
     sibling = re.compile(rf"{re.escape(base)}(-\d+)?$") if base != name and base.count("-") >= 1 \
@@ -6905,7 +6966,7 @@ def retire(board, lines, git, args):
     if i is None:
         sys.exit(f"No Active row for {session}.")
     row = active_rows(lines)[i - lo]
-    checkout = row_checkout(board, row) or ""
+    checkout = row_checkout(board, row, strict=True) or ""
     wt = worktree_path(checkout, row)
     # Only a linked worktree of the row's repo checkout is moved out of and removed; a job folder,
     # another repo's worktree or the checkout itself keeps its files.
@@ -8138,6 +8199,7 @@ class Board:
         self.done = []  # DONE.md rows to add, oldest first
         self.msgs = []
         self.forget = []  # agy rows moved to DONE.md: what the kit keeps of them goes after the commit
+        self.forget_inboxes = []  # inbox cursor paths to clear once a row moves to DONE.md
 
     def log(self, worker, text):
         self.logs.append((key(worker), fill(text)))
@@ -8433,7 +8495,7 @@ def leftovers(board, row, asked=False):
     agy row: its worker, while Herdr lists it or cannot be asked; ASKED: the caller (`retire`)
     has asked Herdr already, so it is not asked again."""
     left = []
-    checkout = row_checkout(board, row) or ""
+    checkout = row_checkout(board, row, strict=True) or ""
     wt = worktree_path(checkout, row)
     # A folder under .claude/worktrees/ counts while it exists at all (untracked files keep it
     # there); any other path only when it is a git worktree (it holds a .git file).
@@ -8473,6 +8535,15 @@ def op_done(b, session, issues, outcome, force=False, asked=False):
                  "or pass --force.")
     if is_herdr_worker(row) and not asked:  # once the row is committed as done: its launch record, status/plugin, markers
         b.forget.append(row)
+    rkey = key(row["session"])
+    b.forget_inboxes.append(str(b.path.parent.resolve() / "inbox" / f"{rkey}.md"))
+    try:
+        rco = row_checkout(b.path, row) or ""
+    except SystemExit:
+        rco = ""
+    rwt = worktree_path(rco, row)
+    if rwt and rwt != rco:
+        b.forget_inboxes.append(f"{rwt.rstrip('/')}/INBOX_{rkey}.md")
     name = cells(b.lines.pop(i))[0]
     b.done.append(fmt([name, fill(issues), today(), fill(outcome)]))
     b.msgs.append(f"{session} done")
@@ -8616,6 +8687,8 @@ def commit(b, git, msg):
         print(f"Nothing changed: {msg}", file=sys.stderr)  # 'repo=—' on a board with no Repo column
         return
     subprocess.run(git + ["commit", "-q", "-m", msg] + paths, check=True)
+    if getattr(b, "forget_inboxes", None):
+        agy.forget_inbox_seen(b.path, b.forget_inboxes)
     print(msg, file=sys.stderr)
 
 

@@ -61,6 +61,13 @@ differently; check `--version` first.
   orchestrator, three workers' sends by name failed ("No agent named ... is reachable") while
   their sends to `ADDRESS` all arrived.
 
+## Notices
+
+- `herdr notification show "<title>" --body "..." --sound request` returns
+  `{"reason":"shown","shown":true}` on Herdr 0.9.5 and displays a desktop/client banner; audio
+  playback requires `[ui.sound] enabled = true` in Herdr's config and an mp3 player (`paplay`,
+  `pw-play`, `ffplay`, `mpg123` or `mpv`) on the client machine.
+
 ## Merge a PR
 
 - During a GitHub incident, `gh pr merge` and `gh pr update-branch` can fail with 502 errors for
@@ -214,10 +221,3 @@ differently; check `--version` first.
   wake a worker.
 - A session's account shows as `CLAUDE_CONFIG_DIR` in `/proc/<pid>/environ` (unset means
   `~/.claude`).
-
-## Notices
-
-- `herdr notification show "<title>" --body "..." --sound request` returns
-  `{"reason":"shown","shown":true}` on Herdr 0.9.5 and displays a desktop/client banner; audio
-  playback requires `[ui.sound] enabled = true` in Herdr's config and an mp3 player (`paplay`,
-  `pw-play`, `ffplay`, `mpg123` or `mpv`) on the client machine.

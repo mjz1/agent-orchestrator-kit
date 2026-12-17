@@ -36,7 +36,7 @@ Copied into every brief. A rule for the default repo alone goes under "## Defaul
 
 ## Default repo only
 
-- Briefs also carry (Owner 2026-12-01): a report follows the site's style.
+- Briefs also carry (synthetic example rule D): a report follows the site's style.
 
 ## Every repo
 
@@ -51,7 +51,7 @@ ALL_RULES = """  - shell: `rm` is aliased; use `\\rm -f`.
     | Push | Claude | agy |
     |---|---|---|
     | First | yes | yes |
-  - (Owner 2026-12-01): a report follows the site's style.
+  - (synthetic example rule D): a report follows the site's style.
   - a job that writes into the tree sets `umask 002` first."""
 
 EVERY_REPO_RULES = """  - shell: `rm` is aliased; use `\\rm -f`.
@@ -159,9 +159,9 @@ class TestDefaultRepoOnly(RulesCase):
         self.board_("row", "alpha-orc-3-cld", "repo=alpha")
         self.assertEqual(self.owner_rules(self.brief("alpha-orc-3-cld").stdout), (
             "  - shell: `rm` is aliased; use `\\rm -f`.\n"
-            "  - Owner, 2026-01-05: every post gets a pass\n"
+            "  - (synthetic example rule A): every post gets a pass\n"
             "    first (plain sentences); editing it is approved.\n"
-            "  - (Owner, 2026-01-06, \"Yes\"): a write into the tree\n"
+            "  - (synthetic example rule B): a write into the tree\n"
             "    is approved in your own session."))
 
 

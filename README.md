@@ -33,10 +33,11 @@ a go-ahead. To set it up, follow [SETUP.md](SETUP.md).
   your code checkouts (`git clone`, not a copied template: personal settings and board state live in
   `.orchestrator/state/`, never in the kit). Run `setup.sh` inside one repository's checkout to
   manage that repository, or add a `## Repos` table to `LOCAL.md` (and optional `setup.sh
-  --orchestrator-dir <folder>`) to manage several repositories from the same board. To update later,
-  run `git -C <kit> pull` and rerun `<kit>/setup.sh --state <state folder>`, which refreshes the
-  `/orchestrator` start skills and leaves `LOCAL.md`, `BOARD.md` and your handoffs untouched (fork
-  on GitHub if you maintain your own kit changes).
+  --orchestrator-dir <folder>`) to manage several repositories from the same board. To update later
+  (or after adding repositories to `## Repos`), run `git -C <kit> pull` and rerun `<kit>/setup.sh
+  --state <state folder>` from any folder: it reads `LOCAL.md`'s checkout and `## Repos` table,
+  refreshes the `/orchestrator` start skills and `.git/info/exclude` entries, and leaves `LOCAL.md`,
+  `BOARD.md` and your handoffs untouched (fork on GitHub if you maintain your own kit changes).
 
 ## When it is worth it
 
@@ -46,7 +47,7 @@ your agent CLI directly.
 
 ## Optional features
 
-- **Moving brief rules out of `LOCAL.md` (`### Moving brief rules out of LOCAL.md`).** `board.py
+- **Moving brief rules out of `LOCAL.md`.** `board.py
   brief` reads `{owner_rules}` from `BRIEF_RULES.md` in the state folder when that file exists,
   else from `LOCAL.md`'s `- Briefs also carry` bullets. Keeping worker rules in `BRIEF_RULES.md`
   leaves them out of the orchestrator's start context (`board.py check` warns if leftover

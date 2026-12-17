@@ -70,7 +70,9 @@ It adds those folders, and the files workers leave at their worktree's root (`/I
 `/DECISIONS_*.md`, `/HANDOFF*.md`), to `.git/info/exclude`, so they never show in `git status`.
 `--state DIR` and `--handoffs DIR` put the folders elsewhere; `--orchestrator-dir DIR` puts the
 start skills in a separate folder (such as a folder holding several repositories' checkouts). A
-rerun keeps an existing board, `LOCAL.md` and handoff index, and refreshes only the skills.
+rerun keeps an existing board, `LOCAL.md` and handoff index, commits any uncommitted changes in the
+state folder, refreshes the skills, and adds worker-file exclusions to every checkout in `LOCAL.md`'s
+`## Repos` table.
 
 ## 4. Check the board
 
@@ -91,10 +93,10 @@ what, and where each thing is written). Anything you want different for yourself
 ## 6. Fill in LOCAL.md
 
 `setup.sh` filled the required values. Open `<checkout>/.orchestrator/state/LOCAL.md` and check
-them. Most optional settings are a line whose value is `none`, which means off: replace `none`
-with a value to turn it on. A setting with no line is off until you add the line in the form
-`- <Name>: <value>`. `board.py` reads only lines that start with `- ` (plus an optional `## Repos`
-table).
+them. Seven optional settings start with a line whose value is `none` (meaning off: replace `none`
+with a value to turn one on); the remaining optional switches start with no line and are off until
+you add `- <Name>: <value>`. `board.py` reads only lines that start with `- ` (plus an optional
+`## Repos` table).
 
 | Line | Needed | What it takes |
 |---|---|---|

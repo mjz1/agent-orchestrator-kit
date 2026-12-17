@@ -364,6 +364,24 @@ class TestWatcherLive(VerbsCase):
         out = self.run_board("sweep", env=env).stdout.splitlines()
         self.assertTrue(out[1].startswith(f"Watcher: armed (pid {os.getpid()})"), out[:3])
 
+    def test_recreated_inbox_of_equal_size_after_done_or_unlink_is_not_skipped(self):
+        inbox_file = self.wt / "INBOX_orc-7.md"
+        first_msg = "## 2026-12-10 10:00\nDONE task alpha.\n"
+        second_msg = "## 2026-12-10 11:00\nDONE task bravo.\n"
+        self.assertEqual(len(first_msg), len(second_msg))
+        inbox_file.write_text(first_msg)
+        ack1 = self.run_board("inbox", "--ack", env=self.env).stdout
+        self.assertIn("DONE task alpha.", ack1)
+        self.assertIn("No unread inbox entries.", self.run_board("inbox", "--ack", env=self.env).stdout)
+        # Unlink and write a brand-new file at a new inode with identical byte length: must be read!
+        filler = self.wt / "hold_old_inode.tmp"
+        os.link(str(inbox_file), str(filler))
+        inbox_file.unlink()
+        inbox_file.write_text(second_msg)
+        filler.unlink()
+        ack2 = self.run_board("inbox", "--ack", env=self.env).stdout
+        self.assertIn("DONE task bravo.", ack2)
+
 
 if __name__ == "__main__":
     unittest.main()

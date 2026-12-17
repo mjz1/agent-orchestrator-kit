@@ -14,7 +14,7 @@ Holds the vendor-neutral parts of running interactive CLI workers in Herdr panes
   `locale_refusal`, `git_common_dir`, `rename_prompt`, `record_problem`),
 - generic fail-closed prompt & settled-wait loops (`prompt_with`, `prompt_when_settled_with`).
 
-Python 3.6.8+, standard library only. Every text read and write is UTF-8, whatever the locale.
+Python 3.6+, standard library only. Every text read and write is UTF-8, whatever the locale.
 """
 import fcntl
 import json
@@ -219,8 +219,21 @@ def read_inbox_seen(board_path):
     return out
 
 
-def write_inbox_seen(board_path, offsets):
-    """Atomically store `{norm_inbox_path: byte_offset}` for BOARD_PATH under a lock."""
+def read_inbox_inodes(board_path):
+    """Saved `{norm_inbox_path: st_ino}` dict for BOARD_PATH, or `{}` when absent."""
+    data = read_json(inbox_seen_path())
+    held = data.get(_norm_path(board_path) + ":inodes")
+    if not isinstance(held, dict):
+        return {}
+    out = {}
+    for k, v in held.items():
+        if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+            out[k] = v
+    return out
+
+
+def write_inbox_seen(board_path, offsets, inodes=None):
+    """Atomically store `{norm_inbox_path: byte_offset}` (and optional inodes) for BOARD_PATH."""
     path = inbox_seen_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.parent / ".inbox-seen.lock"
@@ -228,14 +241,55 @@ def write_inbox_seen(board_path, offsets):
     for k, v in offsets.items():
         if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 0:
             clean[_norm_path(k)] = v
+    clean_ino = None
+    if isinstance(inodes, dict):
+        clean_ino = {}
+        for k, v in inodes.items():
+            if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+                clean_ino[_norm_path(k)] = v
+    bkey = _norm_path(board_path)
     with open(str(lock_path), "a+") as lf:
         try:
             fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         except OSError:
             pass
         data = read_json(path)
-        data[_norm_path(board_path)] = clean
+        data[bkey] = clean
+        if clean_ino is not None:
+            data[bkey + ":inodes"] = clean_ino
         write_json(path, data)
+
+
+def forget_inbox_seen(board_path, paths):
+    """Remove retired/finished inbox PATHS from inbox-seen.json so a reused row starts fresh."""
+    path = inbox_seen_path()
+    if not path.exists():
+        return
+    targets = {_norm_path(p) for p in paths if p}
+    if not targets:
+        return
+    lock_path = path.parent / ".inbox-seen.lock"
+    bkey = _norm_path(board_path)
+    ikey = bkey + ":inodes"
+    try:
+        with open(str(lock_path), "a+") as lf:
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            except OSError:
+                pass
+            data = read_json(path)
+            changed = False
+            for key in (bkey, ikey):
+                held = data.get(key)
+                if isinstance(held, dict):
+                    for t in targets:
+                        if t in held:
+                            del held[t]
+                            changed = True
+            if changed:
+                write_json(path, data)
+    except OSError:
+        pass
 
 
 def proc_root():

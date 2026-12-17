@@ -2,7 +2,7 @@
 """A read-only view of BOARD.md for a terminal pane: open decisions first, then Active rows
 grouped by state, then Watching, plus an optional persistent account usage footer.
 
-  board_view.py [--board PATH] [--filter all|you|live|agy|claude]
+  board_view.py [--board PATH] [--filter all|you|live|agy|claude|copilot]
                 [--repo-url URL] [--usage PATH] [--no-poll]
                 [--plain] [--color] [--links] [--no-links] [--width N]
 
@@ -13,14 +13,14 @@ In a terminal:
   Tab/] and S-Tab/[    jump to next / previous section
   Click section header fold or unfold that section (or s stopped, w watching, z current)
   o or Enter           enter row-inspect mode (j/k pick row, Enter full detail, Esc scroll)
-  f / u / l            cycle filter (all/you/live/agy/claude) / toggle you / toggle live
+  f / u / l            cycle filter (all/you/live/agy/claude/copilot) / toggle you / toggle live
   r / ? / q            reload / help / quit
 
 Reloads automatically when BOARD.md, DONE.md, usage.json, or usage-accounts.json changes on disk,
 and refreshes ages and reset countdowns as minutes pass.
-Clickable #N / org/repo#N links render in blue (and emit OSC 8 when a repo URL is detected
-from LOCAL.md's checkout .git/config or --repo-url); rows whose worktree belongs to a
-different repo prefix bare #N with org/repo#N automatically.
+Clickable #N, repo#N and org/repo#N links render in blue (and emit OSC 8 when a repo URL is
+detected from LOCAL.md's ## Repos table, checkout .git/config, or --repo-url); bare #N always
+refers to the default repository, while repo#N and org/repo#N resolve to the named repository.
 
 One-shot output: --plain, --color, --links, --width N, or non-terminal output (a pipe,
 `watch`) prints the view once and exits (strictly read-only, never polls). --plain and NO_COLOR
@@ -38,7 +38,7 @@ with no reading yet show as "no data"; readings >= 30m old show their age (and p
 as "reset"). Copilot accounts also read passive quotaSnapshots from session-state/*/events.jsonl.
 In interactive mode with default usage.json + usage-accounts.json, stale Claude and Copilot
 accounts are refreshed in the background via `usage.py poll` (at most once per 30m per account;
-`--no-poll` disables). Never writes BOARD.md. Standard library only; Python 3.6.8+.
+`--no-poll` disables). Never writes BOARD.md. Standard library only; Python 3.6+.
 """
 import calendar
 import datetime
@@ -320,17 +320,21 @@ def parse_vendor(session, model_cell):
     """Return ('agy'|'claude'|'copilot'|'', base_name, suffix_text)."""
     short = short_session(session)
     m = _VENDOR_SUFFIX_RE.search(short)
-    suffix = m.group(0) if m else ""
-    base = short[:m.start()] if m else short
+    suf_v = None
     if m:
-        v = "agy" if m.group(1) == "agy" else ("copilot" if m.group(1) == "cop" else "claude")
-        return v, base, suffix
+        suf_v = "agy" if m.group(1) == "agy" else ("copilot" if m.group(1) == "cop" else "claude")
     raw = plain(model_cell)
     if raw and raw.lower() not in NONE:
         first = unicodedata.normalize("NFKC", raw.split()[0]).lower().strip("`*_")
         v = "agy" if first == "agy" else ("copilot" if first == "copilot" else "claude")
-        return v, base, ""
-    return "", base, ""
+        if m and suf_v == v:
+            return v, short[:m.start()], m.group(0)
+        return v, short, ""
+    if m:
+        return suf_v, short[:m.start()], m.group(0)
+    if short:
+        return "claude", short, ""
+    return "", short, ""
 
 
 def context_warning(row):
@@ -2899,10 +2903,11 @@ def interactive(board, flt="all", no_color=False, repo_url=None,
                     status = " HELP · j/k scroll · Esc/q/? close "
                 elif state["overlay"] == "detail":
                     sel_repo = (selected_item.get("repo_url") if selected_item else None) or repo_url
+                    repo_urls_map = parsed_data.get("repo_urls") if parsed_data else None
                     dlines = build_detail_lines(
                         selected_item, usable_w,
                         repo_url=sel_repo if blue_links else None,
-                        known_prs=known_prs, blue_links=blue_links,
+                        known_prs=known_prs, blue_links=blue_links, repo_urls=repo_urls_map,
                     )
                     state["overlay_top"] = clamp(state["overlay_top"], len(dlines), body_h)
                     for sp in dlines[state["overlay_top"]:state["overlay_top"] + body_h]:
@@ -3239,7 +3244,9 @@ def main(argv):
 
     no_color = bool(os.environ.get("NO_COLOR", "")) or want_plain
     main_co = None if disable_links else detect_checkout(board)
-    repo_url = None if disable_links else (repo_url_arg or (normalize_repo_url(read_git_origin(main_co)) if main_co else None))
+    repo_url = None if disable_links else (
+        repo_url_arg or detect_repo_url(board) or (normalize_repo_url(read_git_origin(main_co)) if main_co else None)
+    )
     usage_path = usage_arg if usage_arg is not None else default_usage_path(board)
     is_tty = sys.stdout.isatty() and sys.stdin.isatty()
 
