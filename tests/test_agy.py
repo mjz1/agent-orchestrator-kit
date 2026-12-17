@@ -3024,6 +3024,8 @@ class TestMessageToClaude(MessageCase):
     def test_peer_delivery_verifies_git_exclusions_before_copying(self):
         wt_c = self.wt("orc-c")
         git(wt_c, "init", "-q")
+        git(wt_c, "config", "user.email", "t@e.st")
+        git(wt_c, "config", "user.name", "T")
         km = wt_c / ".kit-messages"
         km.mkdir()
         (km / ".gitignore").write_text("!*.md\n")
@@ -3031,8 +3033,10 @@ class TestMessageToClaude(MessageCase):
         self.assertEqual(len(self.messages("orc-c")), 1)
         self.assertEqual(git(wt_c, "status", "--porcelain", "-uall").strip(), "")
         # When root .gitignore negates /.kit-messages/ and .kit-messages/.gitignore does not ignore
-        # Markdown, delivery refuses before copying a second file.
+        # Markdown (or selectively unignores timestamped 202* message files while ignoring probe.md),
+        # delivery refuses before copying a second file.
         (wt_c / ".gitignore").write_text("!/.kit-messages/\n")
+        (km / ".gitignore").write_text("*\n!20*.md\n")
         git(wt_c, "add", ".gitignore")
         git(wt_c, "commit", "-qm", "unignore kit-messages")
         out = self.send("--to", "orc-c", "--", "Must not copy.", code=2)
@@ -3542,8 +3546,9 @@ class TestFourthSharing(VerbsCase):
 
 
 class TestFourthSwitchOff(VerbsCase):
-    """With no `- agy workers: on` line nothing is typed, no key is sent, Herdr is not asked
-    about an agy row, and the row's lines match single-vendor Claude mode."""
+    """With no `- agy workers: on` line nothing is typed, no key is sent, read-only verbs ask
+    Herdr nothing and match single-vendor Claude mode, while `retire` and `done` still verify
+    Herdr liveness before removing a worktree or row."""
 
     def off(self):
         local = self.state / "LOCAL.md"
@@ -3615,16 +3620,23 @@ class TestFourthSwitchOff(VerbsCase):
         self.assertFalse(claude_calls.exists())
 
         # 3. Even if the row's Model cell is edited to Claude, an existing launch record still
-        # identifies the Herdr worker (and a corrupt launch record fails closed).
+        # identifies the Herdr worker (and a corrupt or missing-on-started launch record, or a
+        # Herdr response with an unexpected agent field, fails closed).
         self.run_board("row", "orc-7", "model=claude-opus-5-5")
         err_rec_live = self.refused("retire", "orc-7", "--to", str(keep), env=inside_env)
-        self.assertIn("agy worker orc-7 is live in Herdr", err_rec_live)
+        self.assertIn("agy worker orc-7 is live in Herdr: /exit it in its pane", err_rec_live)
         saved_rec = (self.agystate / "orc-7.json").read_text()
         (self.agystate / "orc-7.json").write_text("{corrupt")
         err_corrupt = self.refused("retire", "orc-7", "--to", str(keep), env=inside_env)
         self.assertIn("launch record", err_corrupt)
-        (self.agystate / "orc-7.json").write_text(saved_rec)
+        (self.agystate / "orc-7.json").unlink()
         self.run_board("row", "orc-7", "model=agy gemini-4-neon high")
+        err_missing_rec = self.refused("retire", "orc-7", "--to", str(keep), env=inside_env)
+        self.assertIn("no launch record", err_missing_rec)
+        (self.agystate / "orc-7.json").write_text(saved_rec)
+        self.patch(agents={"orc-7": {"pane_id": "w9:p1", "agent": "unexpected"}})
+        err_unexpected = self.refused("retire", "orc-7", "--to", str(keep), env=inside_env)
+        self.assertIn("unexpected kind", err_unexpected)
 
         # 4. Once Herdr confirms orc-7 is stopped, retire succeeds even with the switch off and
         # cleans up the worktree, launch record, and status file without calling Claude.
@@ -3637,6 +3649,75 @@ class TestFourthSwitchOff(VerbsCase):
         self.assertFalse((self.agystate / "orc-7.json").exists())
         self.assertFalse(self.status.exists())
         self.assertFalse(claude_calls.exists())
+
+    def test_moving_stopped_agy_row_to_claude_clears_record_and_account_switch_flags_conflict(self):
+        # While orc-7 is live in Herdr, switching its Model cell to Claude and running Claude
+        # `launch --row orc-7` refuses; once stopped in Herdr, Claude `launch` clears orc-7.json so
+        # subsequent `wake` and `send --via-wake` work normally.
+        import socket
+        local_p = self.state / "LOCAL.md"
+        local_p.write_text(local_p.read_text().replace("- Node: nodeA", f"- Node: {socket.gethostname().split('.')[0]}"))
+        git(self.state, "commit", "-qam", "node")
+        self.run_board("row", "orc-7", "model=claude-opus-5-5")
+        fake_cl = self.root / "fake_move_cl.py"
+        cl_st = self.root / "move_cl.json"
+        new_cid = "99999999-aaaa-4bbb-8ccc-111111111111"
+        fake_cl.write_text(
+            "import json, os, pathlib, sys\n"
+            "sf = sys.argv[1]; args = sys.argv[2:]\n"
+            "st = json.load(open(sf))\n"
+            "st['calls'].append(args)\n"
+            "if args[:1] == ['agents']:\n"
+            "    items = st['listed'] if '--all' in args else [e for e in st['listed'] if e['state'] not in ('stopped', 'failed', 'done')]\n"
+            "    print(json.dumps(items))\n"
+            "elif args[:2] == ['auth', 'status']:\n"
+            "    print(json.dumps({'loggedIn': True}))\n"
+            "elif args[:1] == ['stop']:\n"
+            "    for e in st['listed']: e['state'] = 'stopped'\n"
+            "    print('stopped')\n"
+            "elif '--resume' in args:\n"
+            "    sid = args[args.index('--resume') + 1]\n"
+            "    pdir = pathlib.Path(os.environ['BOARD_PROJECTS']) / 'proj'\n"
+            "    pdir.mkdir(parents=True, exist_ok=True)\n"
+            "    with open(str(pdir / f'{sid}.jsonl'), 'a') as f:\n"
+            "        f.write(json.dumps({'uuid': 'u-r-' + str(len(st['calls'])), 'type': 'assistant'}) + '\\n')\n"
+            "    print('backgrounded · ' + sid[:8])\n"
+            "elif '--bg' in args:\n"
+            f"    sid = {new_cid!r}\n"
+            "    name = args[args.index('-n') + 1]\n"
+            "    st['listed'].append({'id': sid[:8], 'sessionId': sid, 'name': name, 'state': 'done'})\n"
+            "    print('backgrounded · ' + sid[:8])\n"
+            "json.dump(st, open(sf, 'w'))\n"
+        )
+        pjs = self.root / "move_projs"
+        pjs.mkdir()
+        cl_st.write_text(json.dumps({"calls": [], "listed": []}))
+        cenv = dict(self.env, BOARD_CLAUDE=f"{sys.executable} {fake_cl} {cl_st}",
+                    BOARD_PROJECTS=str(pjs), BOARD_STOP_SETTLE="0", BOARD_POLL="0.01")
+
+        # `account switch` reports the conflicting Herdr launch record + Claude Model cell instead of skipping.
+        acct_new = self.root / "acct_new"
+        acct_new.mkdir()
+        err_sw = self.refused("account", "switch", str(acct_new), "--dry-run", env=cenv)
+        self.assertIn("orc-7 has a agy launch record", err_sw)
+
+        # Live in Herdr -> Claude launch refuses.
+        err_live_l = self.refused("launch", "orc-7-2", "--row", "orc-7", "--in", str(self.wt),
+                                  "--no-keepwarm", "--brief", str(self.brief), "--wait", "2", env=cenv)
+        self.assertIn("earlier agy worker orc-7 still runs in Herdr", err_live_l)
+        self.assertTrue((self.agystate / "orc-7.json").exists())
+
+        # Stopped in Herdr -> Claude launch clears orc-7.json, and wake + send --via-wake succeed.
+        self.gone()
+        self.run_board("launch", "orc-7-2", "--row", "orc-7", "--in", str(self.wt),
+                       "--no-keepwarm", "--brief", str(self.brief), "--wait", "2", env=cenv)
+        self.assertFalse((self.agystate / "orc-7.json").exists())
+        (pjs / "proj").mkdir(exist_ok=True)
+        (pjs / "proj" / f"{new_cid}.jsonl").write_text(
+            json.dumps({"uuid": "u0", "type": "system", "subtype": "turn_duration"}) + "\n"
+        )
+        r_send = self.run_board("send", "orc-7", "Moved to Claude.", "--via-wake", "--wait", "2", env=cenv)
+        self.assertIn("sent to orc-7 via stop-and-wake", r_send.stdout)
 
 
 class TestFourthDone(VerbsCase):
@@ -3877,6 +3958,12 @@ class TestFourthInbox(SecondCase):
         wt = os.path.realpath(str(self.checkout / ".claude" / "worktrees" / "worker-b"))
         self.assertEqual(json.loads(pathlib.Path(wt, agy.STAGE, "report.json").read_text())["inbox"],
                          f"{wt}/INBOX_orc-7.md")
+        sub = pathlib.Path(wt) / "subdir"
+        sub.mkdir()
+        draft = self.root / "draft_sub.md"
+        draft.write_text("# Brief: {name}\n- **Inbox**: `{inbox}`\n")
+        sub_brief = self.run_board("brief", "orc-7", "--in", str(sub), "--from", str(draft), env=self.env).stdout
+        self.assertIn(f"`{wt}/INBOX_orc-7.md`", sub_brief)
 
 
 class TestFourthLocale(unittest.TestCase):

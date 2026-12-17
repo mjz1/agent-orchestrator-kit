@@ -195,9 +195,9 @@ Only for a merge the owner approved. `<repo>` is the PR's repository as `owner/n
 `## Repos` table when used; omit `-R <repo>` in a single-repo checkout). `mergeable` reads the
 default repository; in another repository read the same facts with `gh pr view <n> -R <repo>
 --json state,isDraft,baseRefName,headRefOid,mergeStateStatus,reviewDecision,reviews`, `gh pr checks
-<n> -R <repo> --required`, `gh api repos/<repo>/pulls/<n> --jq .stack` (and `gh pr list -R <repo>
---state open --head <baseRefName> --json number,headRefName,baseRefName`, walking each lower
-`baseRefName`) for any stacked PRs below `baseRefName`, and `gh api graphql` on
+<n> -R <repo> --required`, `gh pr list -R <repo> --state open --head <baseRefName> --json
+number,headRefName,baseRefName` (walking each lower `baseRefName`) for any stacked PRs below
+`baseRefName`, and `gh api graphql` on
 `pullRequest(number:<n>){reviewThreads(first:100,after:$cursor){pageInfo{hasNextPage endCursor} nodes{isResolved}}}`
 (paginating while `hasNextPage` is true).
 
@@ -282,7 +282,8 @@ without asking.
   `- Orchestrator agy mode:`, `- Orchestrator agy project:` apart from `- agy project:`,
   `- Orchestrator agy allow stop: off`, `- Orchestrator memory index: <path>` read in place via
   `read_file` allow + `write_file` ask, not `--add-dir`). Under `accept-edits`, `allow` covers
-  reads, board edits, briefs (`--out` confined to state, handoffs or the row's worktree), launches
+  reads, board edits, briefs (`--out` confined to state, handoffs or the row's worktree, and
+  git-ignored whenever outside state), launches
   (pinned to `--permission-mode auto`), sends, wakes, `board.py stop`, `herdr workspace close`,
   `board.py retire`, `done` and `account --check`; `ask` holds back `account switch` and
   `gh pr merge` (and bare `account` is not allowed); `deny` blocks `herdr workspace close --group`,

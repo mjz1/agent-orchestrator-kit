@@ -556,11 +556,25 @@ def ensure_git_excluded(target_b, patterns_b, probes_b, tracked_b, on_refuse, on
         names_str = ", ".join(p.decode("utf-8", "replace") for p in missing)
         on_refuse(f"private worker files are not ignored by git in {os.fsdecode(target_b)} ({names_str})")
     had_info = os.path.isdir(info_b)
-    had_excl = os.path.isfile(excl_b)
+    lock_b = os.path.join(info_b, b".exclude.lock")
+    had_lock = os.path.lexists(lock_b)
+    lock_fh = None
+    had_excl = False
     prev_bytes = None
     wrote_excl = False
     try:
         os.makedirs(info_b, exist_ok=True)
+        lfd = os.open(lock_b, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+        lock_fh = os.fdopen(lfd, "rb")
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        except OSError:
+            pass
+        # Re-check under the lock in case a concurrent process already installed the exclusions.
+        missing = _unignored()
+        if not missing:
+            return
+        had_excl = os.path.isfile(excl_b)
         existing = set()
         if had_excl:
             with open(excl_b, "rb") as fh:
@@ -573,27 +587,49 @@ def ensure_git_excluded(target_b, patterns_b, probes_b, tracked_b, on_refuse, on
                     fh.write(b"\n")
                 for pat in to_add:
                     fh.write(pat + b"\n")
+                fh.flush()
             wrote_excl = True
     except OSError as e:
+        if lock_fh is not None:
+            try:
+                lock_fh.close()
+            except OSError:
+                pass
         if e.errno in NO_WRITE:
             on_sandbox(f"git exclusions ({os.fsdecode(excl_b)})")
         on_refuse(f"could not write git exclusions to {os.fsdecode(excl_b)} ({e.strerror or type(e).__name__})")
-    still_missing = _unignored()
-    if still_missing:
-        if wrote_excl:
+    try:
+        still_missing = _unignored()
+        if still_missing:
+            if wrote_excl:
+                try:
+                    if had_excl and prev_bytes is not None:
+                        with open(excl_b, "wb") as fh:
+                            fh.write(prev_bytes)
+                    elif not had_excl:
+                        os.unlink(excl_b)
+                except OSError:
+                    pass
+            names_str = ", ".join(p.decode("utf-8", "replace") for p in still_missing)
+            on_refuse(f"private worker files are not ignored by git in {os.fsdecode(target_b)} "
+                      f"({names_str}; check {os.fsdecode(excl_b)} and .gitignore rules)")
+    finally:
+        if lock_fh is not None:
             try:
-                if had_excl and prev_bytes is not None:
-                    with open(excl_b, "wb") as fh:
-                        fh.write(prev_bytes)
-                elif not had_excl:
-                    os.unlink(excl_b)
-                if not had_info:
-                    os.rmdir(info_b)
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
             except OSError:
                 pass
-        names_str = ", ".join(p.decode("utf-8", "replace") for p in still_missing)
-        on_refuse(f"private worker files are not ignored by git in {os.fsdecode(target_b)} "
-                  f"({names_str}; check {os.fsdecode(excl_b)} and .gitignore rules)")
+            try:
+                lock_fh.close()
+            except OSError:
+                pass
+        if not had_info and not os.path.lexists(excl_b):
+            try:
+                if not had_lock:
+                    os.unlink(lock_b)
+                os.rmdir(info_b)
+            except OSError:
+                pass
 
 
 def ensure_inbox_excluded(inbox_path, on_refuse, on_sandbox):
@@ -696,14 +732,15 @@ def delivered(folder, tail):
     return found
 
 
-def deliver(folder, src, sender, short):
-    """Copy the open file SRC into FOLDER (bytes) as `<YYYYMMDD-HHMMSS>_<sender>_<SHORT>.md` and
-    return (the file's name, its size, was it copied now?). The bytes are written in chunks
-    under a temporary name in the same folder (O_EXCL, O_NOFOLLOW), synced, and linked to the
-    name with os.link, which never replaces a file. A name that exists already holds this
-    message (this second, this sender, this hash): nothing is copied, and the answer says so.
-    The temporary name is removed, also on a failure. OSError when it cannot be written."""
-    name = f"{datetime.datetime.now():%Y%m%d-%H%M%S}_{sender}_{short}.md"
+def deliver(folder, src, sender, short, fixed_name=None):
+    """Copy the open file SRC into FOLDER (bytes) as FIXED_NAME (or
+    `<YYYYMMDD-HHMMSS>_<sender>_<SHORT>.md`) and return (the file's name, its size, was it copied
+    now?). The bytes are written in chunks under a temporary name in the same folder (O_EXCL,
+    O_NOFOLLOW), synced, and linked to the name with os.link, which never replaces a file. A name
+    that exists already holds this message (this second, this sender, this hash): nothing is
+    copied, and the answer says so. The temporary name is removed, also on a failure. OSError
+    when it cannot be written."""
+    name = fixed_name or f"{datetime.datetime.now():%Y%m%d-%H%M%S}_{sender}_{short}.md"
     final = os.path.join(folder, utf8(name))
     if os.path.lexists(final):
         return name, None, False
@@ -885,7 +922,8 @@ def message(argv):
     top_level_b = utf8(levels[0])
     rel_b = utf8(rel)
     r_inbox_b = b"INBOX_" + utf8(peer["row"]) + b".md"
-    cand_msg_b = rel_b + utf8(f"/{datetime.datetime.now():%Y%m%d-%H%M%S}_{name}_{short}.md")
+    msg_filename = f"{datetime.datetime.now():%Y%m%d-%H%M%S}_{name}_{short}.md"
+    cand_msg_b = rel_b + b"/" + utf8(msg_filename)
     ensure_git_excluded(
         wt,
         (b"/" + top_level_b + b"/", b"/INBOX_*.md", b"/DECISIONS_*.md", b"/HANDOFF*.md"),
@@ -895,16 +933,6 @@ def message(argv):
         on_sandbox=out_of_reach,
     )
     ensure_inbox_excluded(inbox, on_refuse=refuse, on_sandbox=out_of_reach)
-
-    ensure_inbox_excluded(
-        inbox,
-        on_refuse=lambda msg: fail(f"report: {msg}", 1),
-        on_sandbox=lambda what: fail(
-            f"report: {what} cannot be written from here (a sandbox?): nothing written; "
-            "run this again outside the sandbox",
-            SANDBOX,
-        ),
-    )
     written = now_stamp()
 
     def record(first, file, size, again=False):
@@ -945,7 +973,7 @@ def message(argv):
     # The same message twice (auto mode repeats a command that failed): nothing copied or typed.
     if not earlier:
         try:
-            file, copied, new = deliver(folder, src, name, short)
+            file, copied, new = deliver(folder, src, name, short, fixed_name=msg_filename)
         except OSError as e:
             copy_failed(e)
         if not new:  # the name of this second, this sender and this hash exists: the same message

@@ -709,7 +709,8 @@ class TestMultiRepoLifecycle(ReposCase):
         started_w = [c for c in json.loads(st.read_text())["calls"] if c["args"][0] != "agents"]
         self.assertEqual(started_w, [])
 
-        # 4. `brief --out` into an unignored file inside a git worktree refuses before writing.
+        # 4. `brief --out` into an unignored file inside a git worktree (or a broken git repo)
+        # refuses before writing.
         draft = self.root / "d12.md"
         draft.write_text("# Brief: {name}\n")
         bad_brief_out = wt12 / "BRIEF_orc-12.md"
@@ -717,10 +718,37 @@ class TestMultiRepoLifecycle(ReposCase):
                                    ok=False, env=env12)
         self.assertIn("not ignored by git", ref_brief.stderr)
         self.assertFalse(bad_brief_out.exists())
+        broken_repo = self.root / "broken_git"
+        broken_repo.mkdir()
+        (broken_repo / ".git").write_text("gitdir: /nonexistent/gitdir\n")
+        broken_out = broken_repo / "BRIEF_orc-12.md"
+        ref_broken = self.run_board("brief", "orc-12", "--from", str(draft), "--out", str(broken_out),
+                                    ok=False, env=env12)
+        self.assertIn("could not verify git exclusions", ref_broken.stderr)
+        self.assertFalse(broken_out.exists())
 
-        # 5. Non-ASCII git worktree under LC_ALL=C passes ensure_worker_excludes cleanly.
-        c_env = dict(env12, LC_ALL="C", LANG="C")
-        c_env.pop("PYTHONUTF8", None)
+        # 5. `send --via-wake` refuses before stopping when the selected resume folder is missing.
+        gone_wt = self.checkout / ".claude" / "worktrees" / "orc-gone"
+        self.board_("row", "orc-gone", f"id={SID_T}",
+                    "worktree=`.claude/worktrees/orc-gone`", "state=running")
+        empty_projs = self.root / "empty_projs"
+        empty_projs.mkdir()
+        st.write_text(json.dumps({"mode": "ok", "calls": [], "agents": [
+            {"id": SID_T[:8], "sessionId": SID_T, "name": "orc-gone", "cwd": str(gone_wt), "state": "done"}
+        ]}))
+        (empty_projs / "p").mkdir()
+        (empty_projs / "p" / f"{SID_T}.jsonl").write_text(
+            json.dumps({"type": "system", "subtype": "turn_duration", "uuid": "ug", "durationMs": 10}) + "\n"
+        )
+        gone_env = dict(env12, BOARD_PROJECTS=str(empty_projs))
+        ref_gone = self.run_board("send", "orc-gone", "Hello.", "--via-wake", "--wait", "1",
+                                  ok=False, env=gone_env)
+        self.assertIn("does not exist", ref_gone.stderr)
+        self.assertEqual([c for c in json.loads(st.read_text())["calls"] if c["args"][:1] == ["stop"]], [])
+
+        # 6. Non-ASCII git worktree under strict ASCII locale (PYTHONUTF8=0, PYTHONCOERCECLOCALE=0)
+        # passes ensure_worker_excludes cleanly.
+        c_env = dict(env12, LC_ALL="C", LANG="C", PYTHONUTF8="0", PYTHONCOERCECLOCALE="0")
         c_env.pop("PYTHONIOENCODING", None)
         wt_accent = self.root / "wt-\u00e9"
         self._init_git_repo(wt_accent)

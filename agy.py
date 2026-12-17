@@ -4,11 +4,12 @@ board.py launches one with `launch NAME --agent agy`: in the worker's worktree, 
 Herdr workspace open on it, as `agy --mode auto --model <model>` with session-only settings, and
 named NAME in Herdr, so `alive`, `send`, `stop` and `wake` reach it by that name. The owner
 attaches by opening the pane. Everything here is off until the owner's LOCAL.md says
-`- agy workers: on`. Without that line no verb types, sends a key or asks Herdr about a row
-whose Model cell names agy: `launch`, `wake`, `send` and `stop` refuse, and every other verb
-prints for such a row what the kit printed before agy workers existed. A worker still running
-when the line is removed is stopped in its pane (`/exit`), or with `board.py stop` after the
-line is put back.
+`- agy workers: on`. Without that line no verb types or sends a key, `launch`, `wake`, `send` and
+`stop` refuse, read-only verbs print for such a row what the kit printed before agy workers
+existed, and only destructive row/worktree teardown (`retire`, `done`, or a replacement Claude
+`launch` clearing an old launch record) asks Herdr to verify the worker is stopped first. A worker
+still running when the line is removed is stopped in its pane (`/exit`), or with `board.py stop`
+after the line is put back.
 
 What the settings hold (`settings`), each tested by hand on agy 1.5.26 (TESTED.md, Workers in `agy`):
 - trustedWorkspaces: the worktree's real path. agy trusts an exact launch path only; given
