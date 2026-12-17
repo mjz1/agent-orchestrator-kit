@@ -964,6 +964,21 @@ class TestCopilotBoard(CopilotBoardCase):
         dest.mkdir()
         r_ret = self.run_board("retire", "alpha-1-cop", "--to", str(dest), ok=False)
         self.assertIn("copilot worker alpha-1-cop is live in Herdr", r_ret.stderr)
+        # Even when `- copilot workers: on` is turned off in LOCAL.md, retire still refuses outside
+        # Herdr and while live inside Herdr rather than removing a live worker's worktree.
+        git(wt, "push", "-q", "origin", "HEAD")
+        local_before = (self.state / "LOCAL.md").read_text()
+        (self.state / "LOCAL.md").write_text(local_before.replace("- copilot workers: on\n", ""))
+        git(self.state, "commit", "-qam", "copilot off")
+        r_off_out = self.run_board("retire", "alpha-1-cop", "--to", str(dest), ok=False,
+                                   env=dict(self.env, HERDR_ENV=""))
+        self.assertIn("copilot worker alpha-1-cop is not known to be stopped: run this inside Herdr",
+                      r_off_out.stderr)
+        self.assertTrue(wt.exists())
+        r_off_live = self.run_board("retire", "alpha-1-cop", "--to", str(dest), ok=False)
+        self.assertIn("copilot worker alpha-1-cop is live in Herdr", r_off_live.stderr)
+        (self.state / "LOCAL.md").write_text(local_before)
+        git(self.state, "commit", "-qam", "copilot on")
         self.run_board("stop", "alpha-1-cop", "--wait", "5")
         ret_dry = self.run_board("retire", "alpha-1-cop", "--to", str(dest),
                                  "--close-workspace", "--dry-run").stdout

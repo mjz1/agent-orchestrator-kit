@@ -1219,6 +1219,13 @@ class TestAgyReport(ReportCase):
             self.assertIn(f"DONE Part {n} is done.", self.entries())
         self.assertEqual(len(self.notices()), 2)
 
+    def test_report_refuses_unignored_worktree_inbox_before_writing(self):
+        git(self.wt, "init", "-q")
+        (self.wt / ".gitignore").write_text("!INBOX_orc-7.md\n")
+        out = self.report("UPDATE", "Must not write unignored inbox.", code=1)
+        self.assertIn("not ignored by git", out)
+        self.assertIsNone(self.entries())
+
 
 class TestAgyHere(unittest.TestCase):
     """bin/agy-here against a stand-in agy that keeps the arguments it was started with."""
@@ -3014,6 +3021,24 @@ class TestMessageToClaude(MessageCase):
         self.assertEqual(sorted(f.read_bytes() for f in self.messages("orc-c")), [b"One.\n", b"Two.\n"])
         self.assertEqual(ignore.read_text(), "*\n# the worker's own line\n")
 
+    def test_peer_delivery_verifies_git_exclusions_before_copying(self):
+        wt_c = self.wt("orc-c")
+        git(wt_c, "init", "-q")
+        km = wt_c / ".kit-messages"
+        km.mkdir()
+        (km / ".gitignore").write_text("!*.md\n")
+        self.send("--to", "orc-c", "--", "Private peer note.")
+        self.assertEqual(len(self.messages("orc-c")), 1)
+        self.assertEqual(git(wt_c, "status", "--porcelain", "-uall").strip(), "")
+        # When root .gitignore negates /.kit-messages/ and .kit-messages/.gitignore does not ignore
+        # Markdown, delivery refuses before copying a second file.
+        (wt_c / ".gitignore").write_text("!/.kit-messages/\n")
+        git(wt_c, "add", ".gitignore")
+        git(wt_c, "commit", "-qm", "unignore kit-messages")
+        out = self.send("--to", "orc-c", "--", "Must not copy.", code=2)
+        self.assertIn("not ignored by git", out)
+        self.assertEqual(len(self.messages("orc-c")), 1)
+
 class TestMessageFromClaude(MessageCase):
     def test_the_kits_own_copy_sends_as_a_claude_worker(self):
         note = self.wt("orc-c") / "note.md"
@@ -3560,20 +3585,58 @@ class TestFourthSwitchOff(VerbsCase):
         self.assertEqual(run("here"), f"uds:{self.env['CLAUDE_CODE_MESSAGING_SOCKET']}\n")
         self.assertEqual(self.hs()["calls"], [])
 
-    def test_done_and_retire_take_the_row_for_a_claude_one_as_the_base_did(self):
+    def test_done_and_retire_verify_the_real_vendor_even_when_switched_off(self):
+        git(self.wt, "push", "-q", "origin", "HEAD")
+        self.patch(worktrees=[])  # no open Herdr workspace blocking retire
         self.off()
         claude, claude_calls = self.claude_recorder()
-        env = dict(self.env, BOARD_CLAUDE=claude)
-        err = self.refused("done", "orc-7", "none", "finished", env=env)
-        self.assertIn("its worktree", err)
-        self.assertNotIn("agy worker", err)
-        self.assertTrue(claude_calls.exists())  # the base asks `claude agents` about the row's id
-        self.patch(worktrees=[])  # its Herdr workspace is closed
-        out = self.run_board("retire", "orc-7", "--to", str(self.root / "keep"), "--dry-run", ok=False, env=env)
-        self.assertNotIn("Traceback", out.stderr)
-        self.assertNotIn("agy", (out.stdout + out.stderr).replace("[agy]", "").replace(".agy-kit", ""))
-        self.assertEqual([c for c in self.hs()["calls"] if c[0] == "agent"], [])  # no agent is asked about
+        outside_env = dict(self.env, HERDR_ENV="", BOARD_CLAUDE=claude)
+        inside_env = dict(self.env, BOARD_CLAUDE=claude)
+        keep = self.root / "keep"
+
+        # 1. Outside Herdr with the vendor switch off and a clean, pushed worktree: retire and done
+        # both refuse because the live agy worker's state cannot be verified outside Herdr.
+        err_ret_out = self.refused("retire", "orc-7", "--to", str(keep), env=outside_env)
+        self.assertIn("agy worker orc-7 is not known to be stopped: run this inside Herdr", err_ret_out)
+        self.assertTrue(self.wt.exists())
         self.assertTrue((self.agystate / "orc-7.json").exists())
+        self.assertFalse(claude_calls.exists())
+
+        err_done_out = self.refused("done", "orc-7", "none", "finished", env=outside_env)
+        self.assertIn("its agy worker orc-7 is not known to be stopped (run this inside Herdr)", err_done_out)
+        self.assertFalse(claude_calls.exists())
+
+        # 2. Inside Herdr with the vendor switch off while orc-7 is live: retire and done refuse.
+        err_ret_live = self.refused("retire", "orc-7", "--to", str(keep), env=inside_env)
+        self.assertIn("agy worker orc-7 is live in Herdr: `board.py stop` it first", err_ret_live)
+        err_done_live = self.refused("done", "orc-7", "none", "finished", env=inside_env)
+        self.assertIn("its agy worker orc-7 is live in Herdr (`board.py stop`)", err_done_live)
+        self.assertTrue(self.wt.exists())
+        self.assertFalse(claude_calls.exists())
+
+        # 3. Even if the row's Model cell is edited to Claude, an existing launch record still
+        # identifies the Herdr worker (and a corrupt launch record fails closed).
+        self.run_board("row", "orc-7", "model=claude-opus-5-5")
+        err_rec_live = self.refused("retire", "orc-7", "--to", str(keep), env=inside_env)
+        self.assertIn("agy worker orc-7 is live in Herdr", err_rec_live)
+        saved_rec = (self.agystate / "orc-7.json").read_text()
+        (self.agystate / "orc-7.json").write_text("{corrupt")
+        err_corrupt = self.refused("retire", "orc-7", "--to", str(keep), env=inside_env)
+        self.assertIn("launch record", err_corrupt)
+        (self.agystate / "orc-7.json").write_text(saved_rec)
+        self.run_board("row", "orc-7", "model=agy gemini-4-neon high")
+
+        # 4. Once Herdr confirms orc-7 is stopped, retire succeeds even with the switch off and
+        # cleans up the worktree, launch record, and status file without calling Claude.
+        self.gone(worktrees=[])
+        if claude_calls.exists():
+            claude_calls.unlink()
+        out = self.run_board("retire", "orc-7", "--to", str(keep), env=inside_env).stdout
+        self.assertIn("Retired orc-7", out)
+        self.assertFalse(self.wt.exists())
+        self.assertFalse((self.agystate / "orc-7.json").exists())
+        self.assertFalse(self.status.exists())
+        self.assertFalse(claude_calls.exists())
 
 
 class TestFourthDone(VerbsCase):
@@ -3802,6 +3865,10 @@ class TestFourthInbox(SecondCase):
         self.assertIn("inbox/orc-7.md\n", out)
         self.assertIn("UPDATE Part one is finished.", out)
         self.assertFalse((self.state / "inbox" / "worker-a.md").exists())
+        draft = self.root / "draft_ext.md"
+        draft.write_text("# Brief: {name}\n- **Inbox**: `{inbox}`\n")
+        brief_out = self.run_board("brief", "orc-7", "--in", str(elsewhere), "--from", str(draft), env=self.env).stdout
+        self.assertIn(f"`{inbox}`", brief_out)
 
     def test_in_its_own_worktree_the_inbox_file_is_the_rows_too(self):
         self.patch(status_file=str(self.agystate / "worker-b.status.json"))

@@ -195,8 +195,9 @@ Only for a merge the owner approved. `<repo>` is the PR's repository as `owner/n
 `## Repos` table when used; omit `-R <repo>` in a single-repo checkout). `mergeable` reads the
 default repository; in another repository read the same facts with `gh pr view <n> -R <repo>
 --json state,isDraft,baseRefName,headRefOid,mergeStateStatus,reviewDecision,reviews`, `gh pr checks
-<n> -R <repo> --required`, `gh pr list -R <repo> --state open --json number,headRefName,baseRefName`
-for any stacked PRs below `baseRefName`, and `gh api graphql` on
+<n> -R <repo> --required`, `gh api repos/<repo>/pulls/<n> --jq .stack` (and `gh pr list -R <repo>
+--state open --head <baseRefName> --json number,headRefName,baseRefName`, walking each lower
+`baseRefName`) for any stacked PRs below `baseRefName`, and `gh api graphql` on
 `pullRequest(number:<n>){reviewThreads(first:100,after:$cursor){pageInfo{hasNextPage endCursor} nodes{isResolved}}}`
 (paginating while `hasNextPage` is true).
 

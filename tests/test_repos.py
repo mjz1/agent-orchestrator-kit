@@ -634,6 +634,103 @@ class TestMultiRepoLifecycle(ReposCase):
         stop_calls = [c for c in json.loads(st.read_text())["calls"] if c["args"][:1] == ["stop"]]
         self.assertEqual(stop_calls, [])
 
+    def test_claude_wake_and_send_via_wake_check_worktree_exclusions_before_acting(self):
+        import os
+        import socket
+        self._init_git_repo(self.checkout)
+        local_p = self.state / "LOCAL.md"
+        local_p.write_text(local_p.read_text().replace("- Node: nodeA", f"- Node: {socket.gethostname().split('.')[0]}"))
+        git(self.state, "commit", "-qam", "node")
+
+        wt12 = self.checkout / ".claude" / "worktrees" / "orc-12"
+        git(self.checkout, "worktree", "add", "-q", "-b", "worktree-orc-12", str(wt12))
+        self.board_("row", "orc-12", f"id={SID_T}",
+                    "worktree=`.claude/worktrees/orc-12`", "state=stopped")
+
+        # Put the session transcript under the main checkout's project folder (not wt12's) so
+        # session_cwd() selects self.checkout while the row's worktree is wt12.
+        claude_cfg = self.root / "claude_cfg12"
+        proj_slug = "-" + re.sub(r"[^A-Za-z0-9]", "-", str(self.checkout)).lstrip("-")
+        proj_dir = claude_cfg / "projects" / proj_slug
+        proj_dir.mkdir(parents=True)
+        (proj_dir / f"{SID_T}.jsonl").write_text(
+            json.dumps({"type": "system", "subtype": "turn_duration", "uuid": "u1", "durationMs": 10}) + "\n"
+        )
+
+        # Unignore INBOX_orc-12.md in the linked worktree wt12 only (checkout stays clean).
+        (wt12 / ".gitignore").write_text("!INBOX_orc-12.md\n")
+        git(wt12, "add", ".gitignore")
+        git(wt12, "commit", "-qm", "unignore inbox in linked worktree")
+
+        (self.root / "fake_claude12.py").write_text(FAKE_CLAUDE)
+        st = self.root / "claude12.json"
+        st.write_text(json.dumps({"mode": "ok", "calls": [], "agents": []}))
+        env12 = dict(self.env,
+                     CLAUDE_CONFIG_DIR=str(claude_cfg),
+                     BOARD_PROJECTS=str(claude_cfg / "projects"),
+                     BOARD_CLAUDE=f"{sys.executable} {self.root / 'fake_claude12.py'} {st}",
+                     BOARD_POLL="0.01",
+                     BOARD_STOP_SETTLE="0",
+                     BOARD_SWITCH_WAIT="0.1")
+
+        # 1. Claude `wake` refuses because wt12 unignores INBOX_orc-12.md even though session_cwd() is checkout.
+        ref_wake = self.run_board("wake", "orc-12", "--wait", "1", ok=False, env=env12)
+        self.assertIn("INBOX_orc-12.md", ref_wake.stderr)
+        self.assertIn("not ignored by git", ref_wake.stderr)
+        resume_calls = [c for c in json.loads(st.read_text())["calls"] if "--resume" in c["args"]]
+        self.assertEqual(resume_calls, [])
+
+        # 2. `send --via-wake` (and agy-orchestrator fallback `send`) checks wake exclusions BEFORE stopping.
+        st.write_text(json.dumps({"mode": "ok", "calls": [], "agents": [
+            {"id": SID_T[:8], "sessionId": SID_T, "name": "orc-12", "cwd": str(self.checkout), "state": "done"}
+        ]}))
+        ref_via = self.run_board("send", "orc-12", "Hello.", "--via-wake", "--wait", "1", ok=False, env=env12)
+        self.assertIn("INBOX_orc-12.md", ref_via.stderr)
+        self.assertIn("not ignored by git", ref_via.stderr)
+        stop_calls = [c for c in json.loads(st.read_text())["calls"] if c["args"][:1] == ["stop"]]
+        self.assertEqual(stop_calls, [])
+
+        agy_env = dict(env12, ANTIGRAVITY_AGENT="1")
+        agy_env.pop("CLAUDE_CODE_SESSION_ID", None)
+        agy_env.pop("CLAUDE_CODE_MESSAGING_SOCKET", None)
+        ref_agy_send = self.run_board("send", "orc-12", "Hello.", "--wait", "1", ok=False, env=agy_env)
+        self.assertIn("not ignored by git", ref_agy_send.stderr)
+        stop_calls_agy = [c for c in json.loads(st.read_text())["calls"] if c["args"][:1] == ["stop"]]
+        self.assertEqual(stop_calls_agy, [])
+
+        # 3. Claude `launch` with `-w` into an existing worktree (or without `--in` when the row's
+        # Worktree cell names wt12) also checks wt12's exclusions before starting Claude.
+        brief_file = self.root / "b12.md"
+        brief_file.write_text("# Brief: orc-12\n")
+        st.write_text(json.dumps({"mode": "ok", "calls": [], "agents": []}))
+        ref_launch_w = self.run_board("launch", "orc-12", "-w", "--brief", str(brief_file),
+                                      "--wait", "1", ok=False, env=env12)
+        self.assertIn("INBOX_orc-12.md", ref_launch_w.stderr)
+        started_w = [c for c in json.loads(st.read_text())["calls"] if c["args"][0] != "agents"]
+        self.assertEqual(started_w, [])
+
+        # 4. `brief --out` into an unignored file inside a git worktree refuses before writing.
+        draft = self.root / "d12.md"
+        draft.write_text("# Brief: {name}\n")
+        bad_brief_out = wt12 / "BRIEF_orc-12.md"
+        ref_brief = self.run_board("brief", "orc-12", "--from", str(draft), "--out", str(bad_brief_out),
+                                   ok=False, env=env12)
+        self.assertIn("not ignored by git", ref_brief.stderr)
+        self.assertFalse(bad_brief_out.exists())
+
+        # 5. Non-ASCII git worktree under LC_ALL=C passes ensure_worker_excludes cleanly.
+        c_env = dict(env12, LC_ALL="C", LANG="C")
+        c_env.pop("PYTHONUTF8", None)
+        c_env.pop("PYTHONIOENCODING", None)
+        wt_accent = self.root / "wt-\u00e9"
+        self._init_git_repo(wt_accent)
+        code = ("import os, sys; sys.path.insert(0, sys.argv[1]); import board; "
+                "board.ensure_worker_excludes(os.fsdecode(os.fsencode(sys.argv[2])), worker_names=('orc-12',))")
+        kit_dir = str(pathlib.Path(__file__).resolve().parent.parent)
+        r_c = subprocess.run([sys.executable, "-c", code, kit_dir, os.fsencode(str(wt_accent))],
+                             env=c_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(r_c.returncode, 0, r_c.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

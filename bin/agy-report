@@ -32,15 +32,16 @@ with `--as NAME --address ADDRESS_FILE` in place of report.json (Claude to Claud
 SendMessage). report.json also holds {"kit", "state"}: the kit folder and the folder of the
 launch records. In order:
 - Read-only probes, exit 3 with nothing written: the ADDRESS file, the kit folder (its agy.py
-  and board.py are imported; nothing of the kit is run as a program, and no git) and, after
-  the board is read, `herdr agent list`.
+  and board.py are imported; nothing of the kit is run as a program) and, after the board is
+  read, `herdr agent list`.
 - The board decides who and where the recipient is (board.peer, a function that only reads):
   BOARD.md beside the ADDRESS file, LOCAL.md and the recipient's launch record. A refusal is
   exit 2, with nothing written and no Herdr call: agy workers off, no row, itself, the
   orchestrator, two Claude workers, a row with no worktree of its own, a run outside the
-  sender's worktree, a launch record that names another worktree than the row. One more
-  refusal, also exit 2 with nothing written, comes after `herdr agent list`: an inbox file
-  whose folder does not exist.
+  sender's worktree, a launch record that names another worktree than the row. Two more
+  refusals, also exit 2 with nothing written into the worktree, come after `herdr agent list`:
+  an inbox file whose folder does not exist, and a recipient message folder or inbox path that
+  git tracks or does not ignore.
 - The body's bytes are copied into the recipient's worktree: `.agy-kit/messages/` for an agy
   worker, `.kit-messages/` (with its own .gitignore) for a Claude worker, as
   `<YYYYMMDD-HHMMSS>_<sender>_<first 8 hex of the SHA-256>.md`. --file is opened without
@@ -442,18 +443,175 @@ def real_folder(path):
         return None
 
 
-def message_folder(wt, levels):
-    """The folder LEVELS of worktree WT (bytes), made level by level, each a real folder by
-    os.lstat (a level that is a link is a refusal, before anything is made); the first level
-    gets a .gitignore (`*`) when it has none, so the worktree's git status stays clean."""
+def check_message_levels(wt, levels):
+    """Refuse when any existing level of LEVELS under WT (bytes) is not a real folder (symlink or
+    file). Returns the deepest existing folder (WT when no level exists yet)."""
+    deepest = wt
     folder = wt
-    for level in levels:  # first what is there: a link at any level is refused with nothing made
+    for level in levels:
         folder = os.path.join(folder, utf8(level))
         real = real_folder(folder)
         if real is None:
             break
         if not real:
             refuse(f"{os.fsdecode(folder)} is not a folder of the worktree (a link is not followed)")
+        deepest = folder
+    return deepest
+
+
+def _escape_git_rel_bytes(rel_b):
+    return re.sub(b"([\\\\*?\\[\\]])", b"\\\\\\1", rel_b)
+
+
+def ensure_git_excluded(target_b, patterns_b, probes_b, tracked_b, on_refuse, on_sandbox):
+    """Verify (and, when PATTERNS_B is non-empty, install in `<common>/info/exclude`) effective git
+    exclusions for PROBES_B and untracked status for TRACKED_B inside TARGET_B (bytes). No-op when
+    TARGET_B is outside any git worktree. Rolls back `info/exclude` if `.gitignore` rules still
+    leave any probe unignored."""
+    if not target_b or not os.path.isdir(target_b):
+        return
+    git_env = dict(os.environ, LC_ALL="C")
+    try:
+        res = subprocess.run(
+            [b"git", b"-c", b"core.quotepath=false", b"-C", target_b,
+             b"rev-parse", b"--is-inside-work-tree", b"--show-toplevel", b"--git-common-dir"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env,
+        )
+    except OSError as e:
+        if e.errno in NO_WRITE:
+            on_sandbox("git")
+        on_refuse(f"could not verify git exclusions in {os.fsdecode(target_b)} ({e.strerror or type(e).__name__})")
+    if res.returncode != 0:
+        err = (res.stderr or b"").decode("utf-8", "replace").strip()
+        if "not a git repository" in err.lower() and not os.path.lexists(os.path.join(target_b, b".git")):
+            return
+        on_refuse(f"could not verify git exclusions in {os.fsdecode(target_b)}: "
+                  f"{err or ('git exited %d' % res.returncode)}")
+    parts = [l.strip() for l in res.stdout.splitlines() if l.strip()]
+    if len(parts) < 3 or parts[0] != b"true":
+        return
+    raw_top, raw_common = parts[1], parts[2]
+    top_b = os.path.realpath(raw_top if os.path.isabs(raw_top) else os.path.normpath(os.path.join(target_b, raw_top)))
+    common_b = raw_common if os.path.isabs(raw_common) else os.path.normpath(os.path.join(target_b, raw_common))
+    info_b = os.path.join(common_b, b"info")
+    excl_b = os.path.join(info_b, b"exclude")
+
+    real_target_b = os.path.realpath(target_b)
+    rel_b = b""
+    esc_rel_b = b""
+    if real_target_b != top_b:
+        cand_b = os.path.relpath(real_target_b, top_b).replace(os.fsencode(os.sep), b"/")
+        if cand_b and not cand_b.startswith(b".."):
+            rel_b = cand_b
+            esc_rel_b = _escape_git_rel_bytes(rel_b)
+
+    adj_patterns = []
+    for pat in patterns_b:
+        adj = ((b"/" + esc_rel_b + pat) if (rel_b and pat.startswith(b"/")) else
+               (b"/" + esc_rel_b + b"/" + pat) if rel_b else pat)
+        if adj not in adj_patterns:
+            adj_patterns.append(adj)
+    adj_probes = []
+    for prb in probes_b:
+        adj = (rel_b + b"/" + prb) if rel_b else prb
+        if adj not in adj_probes:
+            adj_probes.append(adj)
+    adj_tracked = []
+    for trk in tracked_b:
+        adj = (rel_b + b"/" + trk) if rel_b else trk
+        if adj not in adj_tracked:
+            adj_tracked.append(adj)
+
+    if adj_tracked:
+        ls_res = subprocess.run(
+            [b"git", b"-c", b"core.quotepath=false", b"-C", top_b, b"ls-files", b"-z", b"--"] + adj_tracked,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env,
+        )
+        if ls_res.returncode != 0:
+            err = (ls_res.stderr or b"").decode("utf-8", "replace").strip()
+            on_refuse(f"could not verify tracked files in {os.fsdecode(target_b)}: "
+                      f"{err or ('git ls-files exited %d' % ls_res.returncode)}")
+        tracked = [p.decode("utf-8", "replace") for p in ls_res.stdout.split(b"\0") if p]
+        if tracked:
+            on_refuse(f"private worker path(s) are tracked by git in {os.fsdecode(target_b)} "
+                      f"({', '.join(tracked[:5])}); refusing to write private files")
+
+    def _unignored():
+        payload = b"\0".join(adj_probes) + b"\0"
+        chk = subprocess.run(
+            [b"git", b"-c", b"core.quotepath=false", b"-C", top_b, b"check-ignore", b"-z", b"--stdin"],
+            input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env,
+        )
+        if chk.returncode not in (0, 1):
+            err = (chk.stderr or b"").decode("utf-8", "replace").strip()
+            on_refuse(f"could not verify git exclusions in {os.fsdecode(target_b)}: "
+                      f"{err or ('git check-ignore exited %d' % chk.returncode)}")
+        ignored = {p for p in chk.stdout.split(b"\0") if p}
+        return [p for p in adj_probes if p not in ignored]
+
+    missing = _unignored()
+    if not missing:
+        return
+    if not adj_patterns:
+        names_str = ", ".join(p.decode("utf-8", "replace") for p in missing)
+        on_refuse(f"private worker files are not ignored by git in {os.fsdecode(target_b)} ({names_str})")
+    had_info = os.path.isdir(info_b)
+    had_excl = os.path.isfile(excl_b)
+    prev_bytes = None
+    wrote_excl = False
+    try:
+        os.makedirs(info_b, exist_ok=True)
+        existing = set()
+        if had_excl:
+            with open(excl_b, "rb") as fh:
+                prev_bytes = fh.read()
+            existing = {l.rstrip(b"\r\n") for l in prev_bytes.splitlines()}
+        to_add = [pat for pat in adj_patterns if pat not in existing]
+        if to_add:
+            with open(excl_b, "ab") as fh:
+                if prev_bytes and not prev_bytes.endswith(b"\n"):
+                    fh.write(b"\n")
+                for pat in to_add:
+                    fh.write(pat + b"\n")
+            wrote_excl = True
+    except OSError as e:
+        if e.errno in NO_WRITE:
+            on_sandbox(f"git exclusions ({os.fsdecode(excl_b)})")
+        on_refuse(f"could not write git exclusions to {os.fsdecode(excl_b)} ({e.strerror or type(e).__name__})")
+    still_missing = _unignored()
+    if still_missing:
+        if wrote_excl:
+            try:
+                if had_excl and prev_bytes is not None:
+                    with open(excl_b, "wb") as fh:
+                        fh.write(prev_bytes)
+                elif not had_excl:
+                    os.unlink(excl_b)
+                if not had_info:
+                    os.rmdir(info_b)
+            except OSError:
+                pass
+        names_str = ", ".join(p.decode("utf-8", "replace") for p in still_missing)
+        on_refuse(f"private worker files are not ignored by git in {os.fsdecode(target_b)} "
+                  f"({names_str}; check {os.fsdecode(excl_b)} and .gitignore rules)")
+
+
+def ensure_inbox_excluded(inbox_path, on_refuse, on_sandbox):
+    """Verify that INBOX_PATH (str) is ignored (and untracked) when its folder sits inside a git
+    worktree. Installs `/INBOX_*.md` into `<common>/info/exclude` for worktree `INBOX_*.md` files."""
+    inbox_b = utf8(inbox_path)
+    dir_b = os.path.dirname(inbox_b)
+    base_b = os.path.basename(inbox_b)
+    if not dir_b or not base_b or not base_b.startswith(b"INBOX_") or not os.path.isdir(dir_b):
+        return
+    ensure_git_excluded(dir_b, (b"/INBOX_*.md",), (base_b,), (base_b,), on_refuse, on_sandbox)
+
+
+def message_folder(wt, levels):
+    """The folder LEVELS of worktree WT (bytes), made level by level, each a real folder by
+    os.lstat (a level that is a link is a refusal, before anything is made); the first level
+    gets a .gitignore (`*`) when it has none, so the worktree's git status stays clean."""
+    check_message_levels(wt, levels)
     folder = wt
     for depth, level in enumerate(levels):
         folder = os.path.join(folder, utf8(level))
@@ -719,11 +877,34 @@ def message(argv):
     if not os.path.isdir(utf8(os.path.dirname(inbox))):  # not a sandbox: the folder is not there
         refuse(f"the folder of the inbox file ({os.path.dirname(inbox)}) does not exist: ask the orchestrator "
                "(a wake stages it again)")
-    if not os.access(wt, os.W_OK | os.X_OK):
+    deepest = check_message_levels(wt, levels)
+    if not os.access(wt, os.W_OK | os.X_OK) or not os.access(deepest, os.W_OK | os.X_OK):
         out_of_reach(f"{to}'s worktree, for writing,")
     if not os.access(utf8(held), os.W_OK | (0 if held == inbox else os.X_OK)):
         out_of_reach("the inbox file, for writing,")
+    top_level_b = utf8(levels[0])
+    rel_b = utf8(rel)
+    r_inbox_b = b"INBOX_" + utf8(peer["row"]) + b".md"
+    cand_msg_b = rel_b + utf8(f"/{datetime.datetime.now():%Y%m%d-%H%M%S}_{name}_{short}.md")
+    ensure_git_excluded(
+        wt,
+        (b"/" + top_level_b + b"/", b"/INBOX_*.md", b"/DECISIONS_*.md", b"/HANDOFF*.md"),
+        (rel_b + b"/probe.md", cand_msg_b, top_level_b + b"/.gitignore", rel_b + b"/.lock", r_inbox_b),
+        (top_level_b, r_inbox_b),
+        on_refuse=refuse,
+        on_sandbox=out_of_reach,
+    )
+    ensure_inbox_excluded(inbox, on_refuse=refuse, on_sandbox=out_of_reach)
 
+    ensure_inbox_excluded(
+        inbox,
+        on_refuse=lambda msg: fail(f"report: {msg}", 1),
+        on_sandbox=lambda what: fail(
+            f"report: {what} cannot be written from here (a sandbox?): nothing written; "
+            "run this again outside the sandbox",
+            SANDBOX,
+        ),
+    )
     written = now_stamp()
 
     def record(first, file, size, again=False):
@@ -883,6 +1064,15 @@ def main(argv):
         if not agy_orch and not sends_writable(state_dir):
             fail(f"report: the notice queue {state_dir}/sends cannot be written from here (a sandbox?): "
                  "nothing written; run this again outside the sandbox", SANDBOX)
+    ensure_inbox_excluded(
+        inbox,
+        on_refuse=lambda msg: fail(f"report: {msg}", 1),
+        on_sandbox=lambda what: fail(
+            f"report: {what} cannot be written from here (a sandbox?): nothing written; "
+            "run this again outside the sandbox",
+            SANDBOX,
+        ),
+    )
     written = now_stamp()
     entry = f"{tag} {text}"
     try:
