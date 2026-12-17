@@ -1069,7 +1069,11 @@ def socket_pids():
     proc = pathlib.Path(os.environ.get("BOARD_PROC", "/proc"))
     found = {}
     if sockets and os.path.isdir(sockets):
-        for name in os.listdir(sockets):
+        try:
+            names = os.listdir(sockets)
+        except OSError:
+            names = []
+        for name in names:
             if name.endswith(".sock") and name[:-5].isdigit():
                 try:
                     found[int(name[:-5])] = os.readlink(str(proc / name[:-5] / "cwd"))
@@ -3018,6 +3022,7 @@ def launch(board, lines, git, args):
             if rcand not in checked_dirs:
                 ensure_worker_excludes(cand_dir, worker_names=wnames)
                 checked_dirs.add(rcand)
+    pids_before = set(socket_pids())
     saved_herdr_rec = None
     saved_stage_reports = []
     herdr_rec_path = agy.record_path(row)
@@ -3041,7 +3046,8 @@ def launch(board, lines, git, args):
                 if mh:
                     logged_names.add(mh.group(1))
             own_names |= logged_names
-        other_wts, other_names = set(), set()
+        other_wts = set()
+        other_names = {key(r["session"]) for r in active_rows(lines)} - {row}
         try:
             rec_files = sorted(agy.state_dir().glob("*.json"))
         except OSError:
@@ -3064,23 +3070,30 @@ def launch(board, lines, git, args):
             if isinstance(d, str) and d and os.path.realpath(d) != rco_real
         } - other_wts
         state_real = os.path.realpath(str(agy.state_dir()))
+        addr_real = os.path.realpath(str(board.parent.resolve() / "ADDRESS"))
 
-        def _report_belongs_to_row(rconf):
+        def _report_belongs_to_row(rconf, cand_path):
             rstate = rconf.get("state")
             if rstate is not None and (not isinstance(rstate, str) or not rstate
                                        or os.path.realpath(rstate) != state_real):
+                return False
+            raddr = rconf.get("address")
+            if raddr is not None and (not isinstance(raddr, str) or not raddr
+                                      or os.path.realpath(raddr) != addr_real):
                 return False
             rname = rconf.get("name")
             if not isinstance(rname, str) or not rname or rname in other_names:
                 return False
             rinbox = rconf.get("inbox")
             if rinbox is not None:
-                if not isinstance(rinbox, str):
+                if not isinstance(rinbox, str) or not rinbox:
                     return False
-                rinbox_dir = os.path.basename(os.path.dirname(rinbox))
-                rinbox_base = os.path.basename(rinbox)
-                return (rinbox_base == f"{row}.md") if rinbox_dir == "inbox" else (rinbox_base == f"INBOX_{row}.md")
-            return rname in own_names
+                exp_inbox, _ = agy_inbox_file(board, lines, rname, cand_path, checkout=checkout, rowkey=row)
+                if os.path.realpath(rinbox) != os.path.realpath(exp_inbox):
+                    return False
+            if raddr is None or rinbox is None:
+                return rname in own_names
+            return True
 
         kept_herdr = list(agy_forget(cur_row, quiet=True))
         seen_stage_p = set()
@@ -3106,7 +3119,7 @@ def launch(board, lines, git, args):
                     if rcand in own_wts:
                         kept_herdr.append(rp)
                     continue
-                if not _report_belongs_to_row(rconf):
+                if not _report_belongs_to_row(rconf, cand_dir):
                     continue
                 try:
                     saved_stage_reports.append((rp, rp.read_bytes()))
@@ -3161,20 +3174,23 @@ def launch(board, lines, git, args):
         except OSError:
             pass
 
-    pids_before = set(socket_pids())
+    started_claude = False
     try:
-        res = subprocess.run(first, cwd=start_in, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             universal_newlines=True, env=claude_env())
-    except OSError as e:
-        _restore_herdr_before_start()
-        sys.exit(f"The launch failed: {e}")
-    m = re.search(r"backgrounded\W+([0-9a-f]{8})", res.stdout)
-    if res.returncode or not m:
-        _restore_herdr_before_start()
-        hint = (f"\nThis account has not trusted {start_in}: run `cd {shlex.quote(start_in)} && "
-                f"{claude_line()}` once, accept the trust prompt, then /exit."
-                if "not trusted" in res.stdout else "")
-        sys.exit(f"The launch failed (exit {res.returncode}):\n{res.stdout.strip()}{hint}")
+        try:
+            res = subprocess.run(first, cwd=start_in, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 universal_newlines=True, env=claude_env())
+        except OSError as e:
+            sys.exit(f"The launch failed: {e}")
+        m = re.search(r"backgrounded\W+([0-9a-f]{8})", res.stdout)
+        if res.returncode or not m:
+            hint = (f"\nThis account has not trusted {start_in}: run `cd {shlex.quote(start_in)} && "
+                    f"{claude_line()}` once, accept the trust prompt, then /exit."
+                    if "not trusted" in res.stdout else "")
+            sys.exit(f"The launch failed (exit {res.returncode}):\n{res.stdout.strip()}{hint}")
+        started_claude = True
+    finally:
+        if not started_claude:
+            _restore_herdr_before_start()
     short = m.group(1)
     # From here the session runs: never restore the old Herdr record, and every stop below still
     # prints the message to send it.
@@ -6294,11 +6310,14 @@ def agy_wake(board, lines, git, args):
     if not checkout:
         sys.exit(NO_CHECKOUT)
     vendor = vendors.vendor_of(row)
-    no = agy_refusal(board, agy_worker(row)[0], row.get("model", ""), None)
+    no = agy_refusal(board, "a", row.get("model", ""), None)
     if no:
         sys.exit(no)
     name, rec = agy_worker(row)
     agy_record_refusal(rowkey, rec, "Not woken", row=row)  # one check of the record's types, before anything reads it
+    no = agy_refusal(board, name, row.get("model", ""), None)
+    if no:
+        sys.exit(no)
     rec_vendor = rec.get("vendor") or "agy"
     if rec and rec_vendor != vendor:
         sys.exit(f"Not woken: the launch record of {rowkey} ({agy.record_path(rowkey)}) is for {rec_vendor}, "

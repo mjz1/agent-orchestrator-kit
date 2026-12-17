@@ -1736,6 +1736,14 @@ class TestIdentityExclusionsAndFreshPreflight(ReposCase):
         self.assertEqual(rec_p.read_text(encoding="utf-8"), nameless_txt)
         self.assertEqual([c for c in json.loads(hst.read_text())["calls"] if c[:2] == ["agent", "start"]], [])
 
+        # 1b) Invalid `"name"` in record (`"BAD NAME"`) hits record-identity refusal in `wake`
+        # (with clear recovery guidance, not "cannot be a Herdr agent name ... launch under a shorter name").
+        rec_p.write_text('{"name": "BAD NAME", "vendor": "agy", "started_at": 100.0}\n', encoding="utf-8")
+        rw_badname = self.run_board("wake", "orc-7", ok=False, env=henv)
+        self.assertIn("holds no valid agent name", rw_badname.stderr)
+        self.assertIn("Confirm in Herdr that no agent runs", rw_badname.stderr)
+        self.assertNotIn("launch under a shorter name", rw_badname.stderr)
+
         # 2) Unreadable record refuses in `stop`, `send`, `wake`, and `launch`.
         rec_p.write_text("{corrupt", encoding="utf-8")
         for verb_args in (("stop", "orc-7"), ("send", "orc-7", "hi"), ("wake", "orc-7")):
@@ -1889,7 +1897,19 @@ class TestIdentityExclusionsAndFreshPreflight(ReposCase):
         self.assertEqual((wt_live / ".agy-kit" / "report.json").read_text(encoding="utf-8"), live_agy_cfg)
         self.assertEqual((wt_live / ".copilot-kit" / "report.json").read_text(encoding="utf-8"), live_cop_cfg)
 
-        # 2) Same when `--in wt_other` has no record in agystate but `report.json` belongs to `orc-other`.
+        # 2) Same when `--in wt_other` has no record in agystate but `report.json` belongs to `orc-other`,
+        # OR belongs to another board sharing `agystate` with the same row key (`orc-rep2`).
+        other_board = self.root / "other_board_state"
+        other_board.mkdir()
+        same_key_other_board_cfg = json.dumps({
+            "name": "orc-rep2",
+            "inbox": str(other_board / "inbox" / "orc-rep2.md"),
+            "address": str(other_board / "ADDRESS"),
+            "state": str(agystate),
+        }) + "\n"
+        (wt_other / ".copilot-kit").mkdir()
+        (wt_other / ".copilot-kit" / ".gitignore").write_text("*\n", encoding="utf-8")
+        (wt_other / ".copilot-kit" / "report.json").write_text(same_key_other_board_cfg, encoding="utf-8")
         self.board_("row", "orc-rep2", "model=claude-opus-5-5",
                     "worktree=`.claude/worktrees/orc-rep`", "state=stopped")
         (agystate / "orc-rep2.json").write_text(json.dumps({
@@ -1901,6 +1921,31 @@ class TestIdentityExclusionsAndFreshPreflight(ReposCase):
                        "--no-keepwarm", "--brief", str(brief_p), "--wait", "1", env=env)
         self.assertFalse((agystate / "orc-rep2.json").exists())
         self.assertEqual((wt_other / ".agy-kit" / "report.json").read_text(encoding="utf-8"), other_cfg)
+        self.assertEqual((wt_other / ".copilot-kit" / "report.json").read_text(encoding="utf-8"), same_key_other_board_cfg)
+
+        # 3) A worktree literally named `.claude/worktrees/inbox` has `<wt>/INBOX_<row>.md`, which IS
+        # recognized as belonging to this board's row and cleaned up on replacement Claude launch.
+        wt_inbox = self.checkout / ".claude" / "worktrees" / "inbox"
+        git(self.checkout, "worktree", "add", "-q", "-b", "worktree-inbox", str(wt_inbox))
+        self.board_("row", "orc-inb", "model=claude-opus-5-5",
+                    "worktree=`.claude/worktrees/inbox`", "state=stopped")
+        (agystate / "orc-inb.json").write_text(json.dumps({
+            "name": "orc-inb", "row": "orc-inb", "vendor": "agy",
+            "worktree": str(wt_inbox), "started": True, "started_at": 100.0,
+        }), encoding="utf-8")
+        (wt_inbox / ".agy-kit").mkdir()
+        (wt_inbox / ".agy-kit" / ".gitignore").write_text("*\n", encoding="utf-8")
+        (wt_inbox / ".agy-kit" / "report.json").write_text(json.dumps({
+            "name": "orc-inb",
+            "inbox": str(wt_inbox / "INBOX_orc-inb.md"),
+            "address": str(self.state / "ADDRESS"),
+            "state": str(agystate),
+        }) + "\n", encoding="utf-8")
+        cl_st.write_text(json.dumps({"mode": "ok", "calls": [], "agents": []}), encoding="utf-8")
+        self.run_board("launch", "orc-inb-2", "--row", "orc-inb", "--in", str(wt_inbox),
+                       "--no-keepwarm", "--brief", str(brief_p), "--wait", "1", env=env)
+        self.assertFalse((agystate / "orc-inb.json").exists())
+        self.assertFalse((wt_inbox / ".agy-kit" / "report.json").exists())
 
     def test_claude_replacement_launch_checks_folder_and_restores_on_startup_oserror(self):
         import socket
@@ -1988,6 +2033,14 @@ class TestIdentityExclusionsAndFreshPreflight(ReposCase):
         self.assertIn("The launch failed", r_oserr.stderr)
         self.assertEqual(rec_p.read_bytes(), rec_bytes)
         self.assertEqual(rep_cfg_p.read_bytes(), cfg_bytes)
+
+        # 3) Unreadable socket directory (`socket_pids`) neither raises `PermissionError` nor loses restored state.
+        kit_dir = pathlib.Path(__file__).resolve().parent.parent
+        sys.path.insert(0, str(kit_dir))
+        import board as board_mod
+        from unittest import mock
+        with mock.patch("os.listdir", side_effect=PermissionError(13, "Permission denied")):
+            self.assertEqual(board_mod.socket_pids(), {})
 
 
 if __name__ == "__main__":
