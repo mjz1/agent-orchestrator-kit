@@ -1468,6 +1468,7 @@ class TestAgyVendorNames(SecondCase):
         self.names_on()
         self.assertIn("launch it as orc-7-agy-2,", self.refused_name("orc-7-2", "--row", "orc-7"))
         self.run_board("row", "orc-7", "id=1d16762b-8d2a-4f00-9000-000000000000")
+        (self.agystate / "orc-7.json").write_text(json.dumps({"name": "orc-7", "row": "orc-7", "vendor": "agy"}))
         self.assertIn("row orc-7;", self.dry("orc-7-2", "--row", "`orc-7`"))
         # The other vendor's suffix stays refused on an older row.
         self.herdr_state()  # the dry run above asked Herdr; start the record of calls again
@@ -1563,10 +1564,21 @@ class TestSecondLaunch(SecondCase):
             self.assertIn("orc-7: stopped", self.run_board("stop", "orc-7", "--wait", "1", env=self.env).stdout)
 
     def test_a_launch_record_that_cannot_be_written_starts_nothing(self):
-        (self.agystate / "orc-7.json").mkdir()  # the record's path cannot be written
-        err = self.refused("launch", "orc-7", "--agent", "agy", "-w", "--brief", str(self.brief))
-        self.assertIn("could not be written", err)
-        self.assertIn("nothing started", err)
+        code = (
+            "import sys; sys.path.insert(0, sys.argv[1]); import agy, board; "
+            "agy.write_json = lambda *a, **k: (_ for _ in ()).throw(OSError(13, 'Permission denied')); "
+            "board.main(sys.argv[2:])"
+        )
+        r = subprocess.run(
+            [sys.executable, "-c", code, str(KIT),
+             "launch", "orc-7", "--agent", "agy", "-w", "--brief", str(self.brief)],
+            cwd=str(self.state), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+            env={**os.environ, **self.env},
+        )
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("could not be written", r.stderr)
+        self.assertIn("nothing started", r.stderr)
         self.assertEqual(self.calls("agent", "start"), [])
 
     def test_a_first_prompt_herdr_refuses_gives_the_hand_steps_under_either_exit_code(self):
@@ -2480,7 +2492,11 @@ class TestThirdStage(VerbsCase):
             record.write_text(json.dumps(held_rec))
             err = self.refused("wake", "orc-7")
             self.assertIn("Not woken: the launch record of orc-7", err, held_rec.get("brief"))
-            self.assertIn("Launch it again.", err)
+            if agy.record_problem(held_rec):
+                self.assertIn("Confirm in Herdr that no agent runs for orc-7", err)
+                self.assertIn(f"remove {record}", err)
+            else:
+                self.assertIn("Launch it again.", err)
             self.assertEqual(self.calls("agent", "start") + self.calls("pane", "run"), [])
 
     def test_with_allow(self):
@@ -3888,7 +3904,8 @@ class TestFourthRecord(VerbsCase):
             self.assertIn("Not woken: the launch record of orc-7", err, field)
             self.assertIn(f"cannot be used: its `{field}` is no ", err)
             self.assertIn(said, err)
-            self.assertIn("Launch it again.", err)
+            self.assertIn("Confirm in Herdr that no agent runs for orc-7", err)
+            self.assertIn(f"remove {record}", err)
             self.assertEqual(self.calls("agent", "start") + self.calls("pane", "run"), [], field)
         # A live worker: send and stop refuse the record too; the read verbs go on.
         self.launched = None

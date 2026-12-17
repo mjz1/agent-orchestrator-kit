@@ -3001,6 +3001,8 @@ def launch(board, lines, git, args):
         return
 
     row = row_key
+    if not os.path.isdir(start_in):
+        sys.exit(f"Not launched: {start_in} does not exist.")
     wnames = tuple(dict.fromkeys(w for w in (row, name) if w))
     row_wt = worktree_path(checkout, cur_row)
     has_worktrees_dir = ("-w" in opts or bool(wt)
@@ -3020,15 +3022,73 @@ def launch(board, lines, git, args):
     saved_stage_reports = []
     herdr_rec_path = agy.record_path(row)
     if had_herdr_rec:
+        old_rec = {}
         if os.path.isfile(str(herdr_rec_path)) and not os.path.islink(str(herdr_rec_path)):
             try:
                 saved_herdr_rec = herdr_rec_path.read_bytes()
             except OSError:
                 saved_herdr_rec = None
+            old_rec = agy.read_json(herdr_rec_path)
+        own_names = {w for w in (row, old_hw, old_rec.get("name")) if isinstance(w, str) and w}
+        lp = log_path(board, row)
+        if lp.exists():
+            logged_names = set()
+            for line in lp.read_text(errors="replace").splitlines():
+                if _ROW_CLOSED_LOG_RE.search(line):
+                    logged_names.clear()
+                    continue
+                mh = _HERDR_LAUNCH_LOG_RE.search(line)
+                if mh:
+                    logged_names.add(mh.group(1))
+            own_names |= logged_names
+        other_wts, other_names = set(), set()
+        try:
+            rec_files = sorted(agy.state_dir().glob("*.json"))
+        except OSError:
+            rec_files = []
+        for p in rec_files:
+            if p.name.endswith(".status.json") or p.name == f"{row}.json":
+                continue
+            orec = agy.read_json(p)
+            owt = orec.get("worktree")
+            if isinstance(owt, str) and owt:
+                other_wts.add(os.path.realpath(owt))
+            oname = orec.get("name")
+            if isinstance(oname, str) and oname:
+                other_names.add(oname)
+        rco_real = os.path.realpath(checkout)
+        old_rec_wt = old_rec.get("worktree") if isinstance(old_rec.get("worktree"), str) else None
+        own_wts = {
+            os.path.realpath(d)
+            for d in (row_wt, old_rec_wt)
+            if isinstance(d, str) and d and os.path.realpath(d) != rco_real
+        } - other_wts
+        state_real = os.path.realpath(str(agy.state_dir()))
+
+        def _report_belongs_to_row(rconf):
+            rstate = rconf.get("state")
+            if rstate is not None and (not isinstance(rstate, str) or not rstate
+                                       or os.path.realpath(rstate) != state_real):
+                return False
+            rname = rconf.get("name")
+            if not isinstance(rname, str) or not rname or rname in other_names:
+                return False
+            rinbox = rconf.get("inbox")
+            if rinbox is not None:
+                if not isinstance(rinbox, str):
+                    return False
+                rinbox_dir = os.path.basename(os.path.dirname(rinbox))
+                rinbox_base = os.path.basename(rinbox)
+                return (rinbox_base == f"{row}.md") if rinbox_dir == "inbox" else (rinbox_base == f"INBOX_{row}.md")
+            return rname in own_names
+
         kept_herdr = list(agy_forget(cur_row, quiet=True))
         seen_stage_p = set()
-        for cand_dir in (start_in, home, row_wt):
+        for cand_dir in (start_in, home, row_wt, old_rec_wt):
             if not cand_dir or not os.path.isdir(cand_dir):
+                continue
+            rcand = os.path.realpath(cand_dir)
+            if rcand in other_wts:
                 continue
             for sd in (agy.STAGE, copilot.STAGE):
                 sdir = os.path.join(cand_dir, sd)
@@ -3037,14 +3097,22 @@ def launch(board, lines, git, args):
                 if rp_s in seen_stage_p or not os.path.lexists(rp_s):
                     continue
                 seen_stage_p.add(rp_s)
-                if os.path.islink(sdir):
+                if os.path.islink(sdir) or os.path.islink(rp_s) or not os.path.isfile(rp_s):
+                    if rcand in own_wts:
+                        kept_herdr.append(rp)
+                    continue
+                rconf = agy.read_json(rp)
+                if not rconf:
+                    if rcand in own_wts:
+                        kept_herdr.append(rp)
+                    continue
+                if not _report_belongs_to_row(rconf):
+                    continue
+                try:
+                    saved_stage_reports.append((rp, rp.read_bytes()))
+                except OSError:
                     kept_herdr.append(rp)
                     continue
-                if os.path.isfile(rp_s) and not os.path.islink(rp_s):
-                    try:
-                        saved_stage_reports.append((rp, rp.read_bytes()))
-                    except OSError:
-                        pass
                 try:
                     os.unlink(rp_s)
                 except FileNotFoundError:
@@ -3094,8 +3162,12 @@ def launch(board, lines, git, args):
             pass
 
     pids_before = set(socket_pids())
-    res = subprocess.run(first, cwd=start_in, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                         universal_newlines=True, env=claude_env())
+    try:
+        res = subprocess.run(first, cwd=start_in, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             universal_newlines=True, env=claude_env())
+    except OSError as e:
+        _restore_herdr_before_start()
+        sys.exit(f"The launch failed: {e}")
     m = re.search(r"backgrounded\W+([0-9a-f]{8})", res.stdout)
     if res.returncode or not m:
         _restore_herdr_before_start()
@@ -3747,7 +3819,21 @@ def launch_agy(board, lines, git, name, row, at, cell, agent, opts):
     if no:  # before Herdr is asked anything and before any path is resolved
         sys.exit(f"Not launched: {no}.")
     agy_clean(board, git)
-    prev = agy.read_json(agy.record_path(row))
+    cur_row = active_rows(lines)[at - section(lines, "Active")[0]]
+    rec_path = agy.record_path(row)
+    row_started = started_id(cur_row.get("id", ""))
+    if os.path.islink(str(rec_path)):
+        hint = _herdr_clear_record_hint(row, rec_path, has_record=True, row_started=row_started)
+        sys.exit(f"Not launched: the launch record of {row} ({rec_path}) cannot be used (is a symlink): {hint}.")
+    prev = agy.read_json(rec_path)
+    if os.path.lexists(str(rec_path)):
+        id_prob = "could not be read" if not prev else _herdr_record_identity_problem(prev, row)
+        if id_prob:
+            hint = _herdr_clear_record_hint(row, rec_path, has_record=True, row_started=row_started)
+            sys.exit(f"Not launched: the launch record of {row} ({rec_path}) cannot be used ({id_prob}): {hint}.")
+    elif row_started:
+        hint = _herdr_clear_record_hint(row, rec_path, has_record=False, row_started=True)
+        sys.exit(f"Not launched: no launch record at {rec_path} while {row} says a worker was started: {hint}.")
     earlier = prev.get("name") if isinstance(prev.get("name"), str) else None
     for who in [name] + sorted({earlier, row} - {name, None, ""}):
         a, why = agy.find(who)
@@ -4211,20 +4297,34 @@ def agy_worker(row):
     return (name if isinstance(name, str) and name else key(row["session"])), rec
 
 
-def agy_record_refusal(rowkey, rec, what):
+def _herdr_clear_record_hint(rowkey, rec_path, has_record=True, row_started=False):
+    """Recovery guidance when a Herdr launch record is unusable or missing on a started row."""
+    steps = [f"confirm in Herdr that no agent runs for {rowkey} (/exit in its pane if one does)"]
+    if has_record:
+        steps.append(f"remove {rec_path}")
+    if row_started:
+        steps.append(f"clear its Session id (`board.py row {rowkey} id=pending`)")
+    if len(steps) == 1:
+        return steps[0]
+    if len(steps) == 2:
+        return f"{steps[0]}, then {steps[1]}"
+    return f"{steps[0]}, then {steps[1]} and {steps[2]}"
+
+
+def agy_record_refusal(rowkey, rec, what, row=None):
     """Exit with one line when the launch record REC of ROWKEY is a symlink, unreadable on disk,
     missing a valid agent identity, or holds a value of the wrong type: WHAT was not done."""
     rec_path = agy.record_path(rowkey)
+    row_started = started_id((row or {}).get("id", ""))
+    hint = _herdr_clear_record_hint(rowkey, rec_path, has_record=True, row_started=row_started)
+    sentence = f"{hint[:1].upper()}{hint[1:]}."
     if os.path.islink(str(rec_path)):
-        sys.exit(f"{what}: the launch record of {rowkey} ({rec_path}) cannot be used: is a symlink. "
-                 "Launch it again.")
+        sys.exit(f"{what}: the launch record of {rowkey} ({rec_path}) cannot be used: is a symlink. {sentence}")
     if os.path.lexists(str(rec_path)) and not rec:
-        sys.exit(f"{what}: the launch record of {rowkey} ({rec_path}) cannot be used: could not be read. "
-                 "Launch it again.")
+        sys.exit(f"{what}: the launch record of {rowkey} ({rec_path}) cannot be used: could not be read. {sentence}")
     no = _herdr_record_identity_problem(rec, rowkey)
     if no:
-        sys.exit(f"{what}: the launch record of {rowkey} ({rec_path}) cannot be used: {no}. "
-                 "Launch it again.")
+        sys.exit(f"{what}: the launch record of {rowkey} ({rec_path}) cannot be used: {no}. {sentence}")
 
 
 AGY_UNREAD = {}  # row key -> why Herdr could not be read for it (agy_how), for the lines that say so
@@ -4300,23 +4400,27 @@ def agy_target(lines, name, verb):
         sys.exit(f"{vendor} workers are reached through Herdr: run this inside Herdr (HERDR_ENV=1).")
     rowkey = key(row["session"])
     rec_path = agy.record_path(rowkey)
+    row_started = started_id(row.get("id", ""))
     if os.path.islink(str(rec_path)):
+        hint = _herdr_clear_record_hint(rowkey, rec_path, has_record=True, row_started=row_started)
         sys.exit(f"Nothing typed: the launch record of {rowkey} ({rec_path}) is a symlink. "
-                 f"If a {vendor} runs for it, stop it by hand (/exit in its pane); then launch it again.")
+                 f"{hint[:1].upper()}{hint[1:]}.")
     if not rec:
+        hint = _herdr_clear_record_hint(rowkey, rec_path, has_record=os.path.lexists(str(rec_path)),
+                                        row_started=row_started)
         sys.exit(f"No launch record for {rowkey} that can be read ({rec_path}): the start time "
                  f"of its {vendor} is not known, so a dialog in its pane cannot be ruled out and nothing is "
-                 f"typed. If a {vendor} runs for it, stop it by hand (/exit in its pane); then launch it again.")
+                 f"typed. {hint[:1].upper()}{hint[1:]}.")
     if agy.number(rec.get("started_at")) is None:
         sys.exit(f"The launch record of {rowkey} ({agy.record_path(rowkey)}) holds no start time that can be "
                  f"read, so a dialog in its pane cannot be ruled out and nothing is typed. Stop the {vendor} by "
                  f"hand (/exit in its pane), then `board.py wake {rowkey}`.")
-    agy_record_refusal(rowkey, rec, "Nothing typed")
+    agy_record_refusal(rowkey, rec, "Nothing typed", row=row)
     rec_vendor = rec.get("vendor") or "agy"
     if rec_vendor != vendor:
         sys.exit(f"Nothing typed: the launch record of {rowkey} ({agy.record_path(rowkey)}) is for {rec_vendor}, "
                  f"but the row's Model cell names {vendor}: restore the Model cell to `{rec_vendor} ...` "
-                 "(or /exit it in its pane if running, then launch again).")
+                 f"(or confirm in Herdr that no agent runs for {rowkey}, /exit in its pane if one does, first).")
     return row, agent_name, rec
 
 
@@ -6194,11 +6298,12 @@ def agy_wake(board, lines, git, args):
     if no:
         sys.exit(no)
     name, rec = agy_worker(row)
-    agy_record_refusal(rowkey, rec, "Not woken")  # one check of the record's types, before anything reads it
+    agy_record_refusal(rowkey, rec, "Not woken", row=row)  # one check of the record's types, before anything reads it
     rec_vendor = rec.get("vendor") or "agy"
     if rec and rec_vendor != vendor:
         sys.exit(f"Not woken: the launch record of {rowkey} ({agy.record_path(rowkey)}) is for {rec_vendor}, "
-                 f"but the row's Model cell names {vendor}: launch it again.")
+                 f"but the row's Model cell names {vendor}: restore the Model cell to `{rec_vendor} ...` "
+                 f"(or confirm in Herdr that no agent runs for {rowkey}, /exit in its pane if one does, first).")
     kit = os.path.dirname(os.path.realpath(__file__))
     if vendor == "agy":
         usage_state = str(board.parent.resolve())
@@ -6235,6 +6340,11 @@ def agy_wake(board, lines, git, args):
                  f"id (it did not start, or the id did not come); the row's id {full_id(row)} is of its earlier "
                  "worktree, and is not passed to this one. Launch it again.")
     if not conv or not rec.get("args") or not rec.get("worktree"):
+        if not rec:
+            hint = _herdr_clear_record_hint(rowkey, agy.record_path(rowkey),
+                                            has_record=False, row_started=started_id(row.get("id", "")))
+            sys.exit(f"No {id_kind} id or launch record for {rowkey} ({agy.record_path(rowkey)}): it "
+                     f"cannot be woken with its launch's flags; {hint}.")
         sys.exit(f"No {id_kind} id or launch record for {rowkey} ({agy.record_path(rowkey)}): it "
                  "cannot be woken with its launch's flags; launch it again.")
     wt = rec["worktree"]

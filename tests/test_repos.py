@@ -1675,6 +1675,320 @@ class TestIdentityExclusionsAndFreshPreflight(ReposCase):
         resume_calls = [a for a in json.loads(swap_st.read_text(encoding="utf-8"))["calls"] if "--resume" in a]
         self.assertEqual(resume_calls, [])
 
+    def test_launch_agy_refuses_bad_or_missing_started_record_and_verbs_avoid_duplicate_hint(self):
+        import os
+        from test_agy import CONV, FAKE_HERDR as AGY_FAKE_HERDR
+
+        self._init_repo(self.checkout)
+        local_p = self.state / "LOCAL.md"
+        local_p.write_text(
+            local_p.read_text(encoding="utf-8") + "\n- agy workers: on\n- copilot workers: on\n",
+            encoding="utf-8",
+        )
+        git(self.state, "commit", "-qam", "herdr workers on")
+
+        agystate = pathlib.Path(self.env["BOARD_AGY_STATE"])
+        hst = self.root / "herdr_r9.json"
+        (self.root / "fake_herdr_r9.py").write_text(AGY_FAKE_HERDR, encoding="utf-8")
+        owner_cfg = self.root / "owner_agy.json"
+        owner_cfg.write_text(json.dumps({"statusLine": {"type": "command", "command": "echo ok"}}),
+                             encoding="utf-8")
+        brief_p = self.root / "b_r9.md"
+        brief_p.write_text("# Brief\n", encoding="utf-8")
+        cophome = self.root / "cophome_r9"
+        cophome.mkdir()
+
+        def reset_herdr(agents=None, status_name="orc-7-3"):
+            hst.write_text(json.dumps({
+                "worktrees": [], "panes": {}, "calls": [],
+                "agents": dict(agents or {}),
+                "conversation": CONV,
+                "status_file": str(agystate / f"{status_name}.status.json"),
+                "status_on_start": True,
+            }), encoding="utf-8")
+
+        # Live `orc-7-2` runs in Herdr for row `orc-7` (started `id=SID_T`).
+        live_7_2 = {"orc-7-2": {"agent": "agy", "agent_status": "working", "pane_id": "w2:p1", "name": "orc-7-2"}}
+        reset_herdr(live_7_2)
+        henv = dict(self.env, HERDR_ENV="1",
+                    BOARD_HERDR=f"{sys.executable} {self.root / 'fake_herdr_r9.py'} {hst}",
+                    BOARD_AGY_SETTINGS=str(owner_cfg),
+                    BOARD_COPILOT_HOME=str(cophome),
+                    BOARD_POLL="0.01")
+        self.board_("row", "orc-7", "model=agy gemini-4-neon high", f"id={SID_T}", "state=running")
+        rec_p = agystate / "orc-7.json"
+
+        # 1) Nameless record while `orc-7-2` is live: `stop`, `send`, `wake`, AND `launch` refuse
+        # without starting a duplicate or telling the user simply "Launch it again."
+        nameless_txt = '{"vendor": "agy", "started_at": 100.0}\n'
+        rec_p.write_text(nameless_txt, encoding="utf-8")
+        for verb_args in (("stop", "orc-7"), ("send", "orc-7", "hi"), ("wake", "orc-7")):
+            rv = self.run_board(*verb_args, ok=False, env=henv)
+            self.assertNotIn("Launch it again.", rv.stderr, verb_args)
+            self.assertNotIn("then launch it again.", rv.stderr, verb_args)
+            self.assertIn("confirm in herdr that no agent runs", rv.stderr.lower(), verb_args)
+            self.assertIn("remove", rv.stderr.lower(), verb_args)
+        rl_nameless = self.run_board("launch", "orc-7-3", "--row", "orc-7", "--agent", "agy", "-w",
+                                     "--brief", str(brief_p), "--wait", "1", ok=False, env=henv)
+        self.assertIn("holds no valid agent name", rl_nameless.stderr)
+        self.assertIn("confirm in Herdr that no agent runs", rl_nameless.stderr)
+        self.assertIn(str(rec_p), rl_nameless.stderr)
+        self.assertEqual(rec_p.read_text(encoding="utf-8"), nameless_txt)
+        self.assertEqual([c for c in json.loads(hst.read_text())["calls"] if c[:2] == ["agent", "start"]], [])
+
+        # 2) Unreadable record refuses in `stop`, `send`, `wake`, and `launch`.
+        rec_p.write_text("{corrupt", encoding="utf-8")
+        for verb_args in (("stop", "orc-7"), ("send", "orc-7", "hi"), ("wake", "orc-7")):
+            rv = self.run_board(*verb_args, ok=False, env=henv)
+            self.assertNotIn("Launch it again.", rv.stderr, verb_args)
+            self.assertNotIn("then launch it again.", rv.stderr, verb_args)
+            self.assertIn("confirm in herdr", rv.stderr.lower(), verb_args)
+        rl_corrupt = self.run_board("launch", "orc-7-3", "--row", "orc-7", "--agent", "agy", "-w",
+                                    "--brief", str(brief_p), "--wait", "1", ok=False, env=henv)
+        self.assertIn("could not be read", rl_corrupt.stderr)
+        self.assertIn("confirm in Herdr that no agent runs", rl_corrupt.stderr)
+        self.assertEqual([c for c in json.loads(hst.read_text())["calls"] if c[:2] == ["agent", "start"]], [])
+
+        # 3) Symlinked record (even pointing at a valid JSON file) refuses in `stop`, `send`, `wake`, and `launch`.
+        rec_p.unlink()
+        valid_target = self.root / "target_rec.json"
+        valid_target.write_text(json.dumps({"name": "orc-7-2", "row": "orc-7", "vendor": "agy", "started_at": 100.0}),
+                                encoding="utf-8")
+        os.symlink(str(valid_target), str(rec_p))
+        for verb_args in (("stop", "orc-7"), ("send", "orc-7", "hi"), ("wake", "orc-7")):
+            rv = self.run_board(*verb_args, ok=False, env=henv)
+            self.assertNotIn("Launch it again.", rv.stderr, verb_args)
+            self.assertNotIn("then launch it again.", rv.stderr, verb_args)
+            self.assertIn("is a symlink", rv.stderr, verb_args)
+            self.assertIn("confirm in herdr", rv.stderr.lower(), verb_args)
+        rl_sym = self.run_board("launch", "orc-7-3", "--row", "orc-7", "--agent", "agy", "-w",
+                                "--brief", str(brief_p), "--wait", "1", ok=False, env=henv)
+        self.assertIn("is a symlink", rl_sym.stderr)
+        self.assertIn("confirm in Herdr that no agent runs", rl_sym.stderr)
+        self.assertEqual([c for c in json.loads(hst.read_text())["calls"] if c[:2] == ["agent", "start"]], [])
+
+        # 4) Missing record while the row says a worker was started (`id=SID_T`) refuses in `launch`
+        # (both `agy` and `copilot`) and `wake` does not send the user straight to `launch`.
+        rec_p.unlink()
+        rw_miss = self.run_board("wake", "orc-7", ok=False, env=henv)
+        self.assertNotIn("launch it again.", rw_miss.stderr)
+        self.assertIn("confirm in Herdr that no agent runs", rw_miss.stderr)
+        rl_miss = self.run_board("launch", "orc-7-3", "--row", "orc-7", "--agent", "agy", "-w",
+                                 "--brief", str(brief_p), "--wait", "1", ok=False, env=henv)
+        self.assertIn("says a worker was started", rl_miss.stderr)
+        self.assertIn("confirm in Herdr that no agent runs", rl_miss.stderr)
+        self.assertIn("board.py row orc-7 id=pending", rl_miss.stderr)
+        self.assertEqual([c for c in json.loads(hst.read_text())["calls"] if c[:2] == ["agent", "start"]], [])
+
+        self.board_("row", "orc-cop", "model=copilot gpt-6.2-sol high", f"id={SID_T}", "state=running")
+        rl_cop = self.run_board("launch", "orc-cop-2", "--row", "orc-cop", "--agent", "copilot", "-w",
+                                "--brief", str(brief_p), "--wait", "1", ok=False, env=henv)
+        self.assertIn("says a worker was started", rl_cop.stderr)
+
+        # 5) Following the instructions (confirming Herdr has no running agent and clearing `id=pending`)
+        # allows the replacement launch to proceed cleanly.
+        reset_herdr({})
+        self.board_("row", "orc-7", "id=pending")
+        rl_ok = self.run_board("launch", "orc-7-3", "--row", "orc-7", "--agent", "agy", "-w",
+                               "--brief", str(brief_p), "--wait", "2", env=henv)
+        self.assertIn(f"launched orc-7-3: agy conversation {CONV}", rl_ok.stdout)
+
+    def test_claude_replacement_launch_preserves_other_workers_report_json(self):
+        import socket
+
+        self._init_repo(self.checkout)
+        local_p = self.state / "LOCAL.md"
+        local_p.write_text(
+            local_p.read_text(encoding="utf-8").replace(
+                "- Node: nodeA", f"- Node: {socket.gethostname().split('.')[0]}"
+            ),
+            encoding="utf-8",
+        )
+        git(self.state, "commit", "-qam", "node")
+
+        agystate = pathlib.Path(self.env["BOARD_AGY_STATE"])
+        wt_rep = self.checkout / ".claude" / "worktrees" / "orc-rep"
+        wt_live = self.checkout / ".claude" / "worktrees" / "orc-live"
+        wt_other = self.checkout / ".claude" / "worktrees" / "orc-other"
+        for wt, br in ((wt_rep, "worktree-orc-rep"), (wt_live, "worktree-orc-live"), (wt_other, "worktree-orc-other")):
+            git(self.checkout, "worktree", "add", "-q", "-b", br, str(wt))
+
+        # Stopped row `orc-rep` switched to Claude, with its own staged `.agy-kit/report.json` in `wt_rep`.
+        self.board_("row", "orc-rep", "model=claude-opus-5-5",
+                    "worktree=`.claude/worktrees/orc-rep`", "state=stopped")
+        (agystate / "orc-rep.json").write_text(json.dumps({
+            "name": "orc-rep", "row": "orc-rep", "vendor": "agy",
+            "worktree": str(wt_rep), "started": True, "started_at": 100.0,
+        }), encoding="utf-8")
+        (wt_rep / ".agy-kit").mkdir()
+        (wt_rep / ".agy-kit" / ".gitignore").write_text("*\n", encoding="utf-8")
+        (wt_rep / ".agy-kit" / "report.json").write_text(json.dumps({
+            "name": "orc-rep", "inbox": str(wt_rep / "INBOX_orc-rep.md"), "state": str(agystate),
+        }) + "\n", encoding="utf-8")
+
+        # Another live worker `orc-live` in `wt_live` with both `.agy-kit/report.json` and `.copilot-kit/report.json`.
+        self.board_("row", "orc-live", "model=agy gemini-4-neon high",
+                    "worktree=`.claude/worktrees/orc-live`", f"id={SID_T}", "state=running")
+        (agystate / "orc-live.json").write_text(json.dumps({
+            "name": "orc-live", "row": "orc-live", "vendor": "agy",
+            "worktree": str(wt_live), "started": True, "started_at": 200.0,
+        }), encoding="utf-8")
+        live_agy_cfg = json.dumps({
+            "name": "orc-live", "inbox": str(wt_live / "INBOX_orc-live.md"), "state": str(agystate),
+        }) + "\n"
+        live_cop_cfg = json.dumps({
+            "name": "orc-live", "inbox": str(wt_live / "INBOX_orc-live.md"), "state": str(agystate), "vendor": "copilot",
+        }) + "\n"
+        (wt_live / ".agy-kit").mkdir()
+        (wt_live / ".agy-kit" / ".gitignore").write_text("*\n", encoding="utf-8")
+        (wt_live / ".agy-kit" / "report.json").write_text(live_agy_cfg, encoding="utf-8")
+        (wt_live / ".copilot-kit").mkdir()
+        (wt_live / ".copilot-kit" / ".gitignore").write_text("*\n", encoding="utf-8")
+        (wt_live / ".copilot-kit" / "report.json").write_text(live_cop_cfg, encoding="utf-8")
+
+        # Also a folder `wt_other` holding another worker's `report.json` even without `orc-other.json` in agystate.
+        other_cfg = json.dumps({
+            "name": "orc-other", "inbox": str(wt_other / "INBOX_orc-other.md"), "state": str(agystate),
+        }) + "\n"
+        (wt_other / ".agy-kit").mkdir()
+        (wt_other / ".agy-kit" / ".gitignore").write_text("*\n", encoding="utf-8")
+        (wt_other / ".agy-kit" / "report.json").write_text(other_cfg, encoding="utf-8")
+
+        fake_herdr = self.root / "fake_herdr_share.py"
+        fake_herdr.write_text(
+            "import json, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args[:2] == ['agent', 'get'] and args[2] == 'orc-live':\n"
+            "    print(json.dumps({'result': {'agent': {'name': 'orc-live', 'agent': 'agy', 'agent_status': 'working', 'pane_id': 'w3:p1'}}}))\n"
+            "elif args[:2] == ['agent', 'get']:\n"
+            "    print(json.dumps({'error': {'code': 'agent_not_found', 'message': 'not found'}, 'id': 'cli:agent:get'}))\n"
+            "elif args[:2] == ['worktree', 'open']:\n"
+            "    print(json.dumps({'result': {'workspace': {'workspace_id': 'w9', 'worktree': {'is_linked_worktree': True}}, 'root_pane': {'pane_id': 'w9:p1'}}}))\n"
+            "elif args[:2] == ['pane', 'run']:\n"
+            "    print(json.dumps({'result': {'type': 'ok'}}))\n"
+            "else:\n"
+            "    print(json.dumps({'result': {'worktrees': []}}))\n",
+            encoding="utf-8",
+        )
+        (self.root / "fake_cl_share.py").write_text(FAKE_CLAUDE, encoding="utf-8")
+        cl_st = self.root / "cl_share.json"
+        cl_st.write_text(json.dumps({"mode": "ok", "calls": [], "agents": []}), encoding="utf-8")
+        brief_p = self.root / "b_share.md"
+        brief_p.write_text("# Brief\n", encoding="utf-8")
+        env = dict(self.env, HERDR_ENV="1",
+                   BOARD_HERDR=f"{sys.executable} {fake_herdr}",
+                   BOARD_CLAUDE=f"{sys.executable} {self.root / 'fake_cl_share.py'} {cl_st}",
+                   BOARD_POLL="0.01")
+
+        # 1) Launching Claude replacement for `orc-rep` with `--in wt_live` clears `orc-rep`'s own
+        # record and `wt_rep/.agy-kit/report.json`, leaving `orc-live`'s files in `wt_live` untouched.
+        self.run_board("launch", "orc-rep-2", "--row", "orc-rep", "--in", str(wt_live),
+                       "--no-keepwarm", "--brief", str(brief_p), "--wait", "1", env=env)
+        self.assertFalse((agystate / "orc-rep.json").exists())
+        self.assertFalse((wt_rep / ".agy-kit" / "report.json").exists())
+        self.assertEqual((wt_live / ".agy-kit" / "report.json").read_text(encoding="utf-8"), live_agy_cfg)
+        self.assertEqual((wt_live / ".copilot-kit" / "report.json").read_text(encoding="utf-8"), live_cop_cfg)
+
+        # 2) Same when `--in wt_other` has no record in agystate but `report.json` belongs to `orc-other`.
+        self.board_("row", "orc-rep2", "model=claude-opus-5-5",
+                    "worktree=`.claude/worktrees/orc-rep`", "state=stopped")
+        (agystate / "orc-rep2.json").write_text(json.dumps({
+            "name": "orc-rep2", "row": "orc-rep2", "vendor": "agy",
+            "worktree": str(wt_rep), "started": True, "started_at": 100.0,
+        }), encoding="utf-8")
+        cl_st.write_text(json.dumps({"mode": "ok", "calls": [], "agents": []}), encoding="utf-8")
+        self.run_board("launch", "orc-rep2-2", "--row", "orc-rep2", "--in", str(wt_other),
+                       "--no-keepwarm", "--brief", str(brief_p), "--wait", "1", env=env)
+        self.assertFalse((agystate / "orc-rep2.json").exists())
+        self.assertEqual((wt_other / ".agy-kit" / "report.json").read_text(encoding="utf-8"), other_cfg)
+
+    def test_claude_replacement_launch_checks_folder_and_restores_on_startup_oserror(self):
+        import socket
+
+        self._init_repo(self.checkout)
+        local_p = self.state / "LOCAL.md"
+        local_p.write_text(
+            local_p.read_text(encoding="utf-8").replace(
+                "- Node: nodeA", f"- Node: {socket.gethostname().split('.')[0]}"
+            ),
+            encoding="utf-8",
+        )
+        git(self.state, "commit", "-qam", "node")
+
+        agystate = pathlib.Path(self.env["BOARD_AGY_STATE"])
+        wt_rep = self.checkout / ".claude" / "worktrees" / "orc-rep"
+        git(self.checkout, "worktree", "add", "-q", "-b", "worktree-orc-rep", str(wt_rep))
+        self.board_("row", "orc-rep", "model=claude-opus-5-5",
+                    "worktree=`.claude/worktrees/orc-rep`", "state=stopped")
+
+        rec_p = agystate / "orc-rep.json"
+        status_p = agystate / "orc-rep.status.json"
+        rep_cfg_p = wt_rep / ".agy-kit" / "report.json"
+        rec_bytes = (json.dumps({
+            "name": "orc-rep", "row": "orc-rep", "vendor": "agy",
+            "worktree": str(wt_rep), "started": True, "started_at": 100.0,
+        }) + "\n").encode("utf-8")
+        cfg_bytes = (json.dumps({
+            "name": "orc-rep", "inbox": str(wt_rep / "INBOX_orc-rep.md"), "state": str(agystate),
+        }) + "\n").encode("utf-8")
+        rec_p.write_bytes(rec_bytes)
+        status_p.write_text('{"agent_state": "idle"}\n', encoding="utf-8")
+        (wt_rep / ".agy-kit").mkdir()
+        (wt_rep / ".agy-kit" / ".gitignore").write_text("*\n", encoding="utf-8")
+        rep_cfg_p.write_bytes(cfg_bytes)
+
+        fake_herdr = self.root / "fake_herdr_oserr.py"
+        fake_herdr.write_text(
+            "import json, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args[:2] == ['agent', 'get']:\n"
+            "    print(json.dumps({'error': {'code': 'agent_not_found', 'message': 'not found'}, 'id': 'cli:agent:get'}))\n"
+            "else:\n"
+            "    print(json.dumps({'result': {'worktrees': []}}))\n",
+            encoding="utf-8",
+        )
+        (self.root / "fake_cl_oserr.py").write_text(FAKE_CLAUDE, encoding="utf-8")
+        cl_st = self.root / "cl_oserr.json"
+        cl_st.write_text(json.dumps({"mode": "ok", "calls": [], "agents": []}), encoding="utf-8")
+        brief_p = self.root / "b_oserr.md"
+        brief_p.write_text("# Brief\n", encoding="utf-8")
+        env = dict(self.env, HERDR_ENV="1",
+                   BOARD_HERDR=f"{sys.executable} {fake_herdr}",
+                   BOARD_CLAUDE=f"{sys.executable} {self.root / 'fake_cl_oserr.py'} {cl_st}",
+                   BOARD_POLL="0.01")
+
+        # 1) Nonexistent `--in` folder is caught before anything is removed (record, status, and report.json stay).
+        missing_dir = self.root / "does_not_exist"
+        r_miss = self.run_board("launch", "orc-rep-2", "--row", "orc-rep", "--in", str(missing_dir),
+                                "--no-keepwarm", "--brief", str(brief_p), "--wait", "1", ok=False, env=env)
+        self.assertNotIn("Traceback", r_miss.stderr)
+        self.assertEqual(rec_p.read_bytes(), rec_bytes)
+        self.assertTrue(status_p.is_file())
+        self.assertEqual(rep_cfg_p.read_bytes(), cfg_bytes)
+
+        # 2) Even if `start_in` exists at precheck and `subprocess.run` raises `OSError` when starting
+        # Claude (`BOARD_CLAUDE` binary disappears after `agents --all --json`), the record and staged
+        # `report.json` are restored cleanly with no traceback.
+        vanish_bin = self.root / "vanish_claude.sh"
+        vanish_bin.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = \"agents\" ]; then\n"
+            "  rm -f \"$0\"\n"
+            "  echo '[]'\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        vanish_bin.chmod(0o755)
+        vanish_env = dict(env, BOARD_CLAUDE=str(vanish_bin))
+        r_oserr = self.run_board("launch", "orc-rep-2", "--row", "orc-rep", "--in", str(wt_rep),
+                                 "--no-keepwarm", "--brief", str(brief_p), "--wait", "1", ok=False, env=vanish_env)
+        self.assertNotIn("Traceback", r_oserr.stderr)
+        self.assertIn("The launch failed", r_oserr.stderr)
+        self.assertEqual(rec_p.read_bytes(), rec_bytes)
+        self.assertEqual(rep_cfg_p.read_bytes(), cfg_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()
