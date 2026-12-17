@@ -227,11 +227,13 @@ class TestRender(unittest.TestCase):
             self.assertIn(must_have, text, flt)
             self.assertNotIn(must_not, text, flt)
         cop_board = (
-            "# Board\n\n## Waiting on owner\n\n| # | Session | Question | Asked |\n|---|---|---|---|\n\n"
+            "# Board\n\n## Waiting on owner\n\n| # | Session | Question | Asked |\n|---|---|---|---|\n"
+            "| D1 | `orc-99-agy` | Unlinked decision? | 2026-12-10 09:00 |\n\n"
             "## Active\n\n| Session | Model / effort | State |\n|---|---|---|\n"
             "| `orc-80-cop` | copilot gpt-6.2-sol high | running |\n"
             "| `orc-81` | copilot gpt-6.2-sol | running |\n"
             "| `orc-12` | — | running |\n"
+            "| `orc-13-agy` | — | running |\n"
             "| `orc-9-agy` | Opus / medium | running |\n"
             "| `orc-10-cld` | Opus / high | running |\n\n"
             "## Watching\n\n| Item | Condition |\n|---|---|\n"
@@ -242,10 +244,15 @@ class TestRender(unittest.TestCase):
         self.assertIn("81 (cop)", cop_txt)
         self.assertNotIn("10-cld", cop_txt)
         self.assertNotIn("12", cop_txt)
+        agy_txt = "\n".join(board_view.spans_plain(e["spans"])
+                            for e in board_view.render_entries(cop_board, 80, flt="agy", now=self.now))
+        self.assertIn("99-agy", agy_txt)
+        self.assertNotIn("13-agy", agy_txt)
         cld_txt = "\n".join(board_view.spans_plain(e["spans"])
                             for e in board_view.render_entries(cop_board, 80, flt="claude", now=self.now))
         self.assertIn("10-cld", cld_txt)
         self.assertIn("12", cld_txt)
+        self.assertIn("13-agy", cld_txt)
         self.assertIn("9-agy", cld_txt)
         self.assertNotIn("80-cop", cld_txt)
         self.assertNotIn("81", cld_txt)

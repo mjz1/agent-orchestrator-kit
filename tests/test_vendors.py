@@ -73,7 +73,7 @@ class TestLooksLikeVendor(unittest.TestCase):
     def test_vendor_like_words(self):
         for w in ("codex", "gemini", "Gemini", "agyy", "agy2", "Agyy", "AGY2", "openai"):
             self.assertTrue(vendors.looks_like_vendor(w), w)
-        # A vendor word reads in any case (second review, 4): `Agy` and `AGY` are the agy vendor.
+        # A vendor word reads in any case: `Agy` and `AGY` are the agy vendor.
         for w in ("Agy", "AGY", "Claude"):
             self.assertFalse(vendors.looks_like_vendor(w), w)
 
@@ -255,8 +255,8 @@ class TestVendorInLines(BoardCase):
         self.assertNotIn(f"claude stop {IDN[:8]}", out)
 
 
-class TestReviewFixes(unittest.TestCase):
-    """The fixes after the reviews of a67396b (numbers as in the follow-up commit)."""
+class TestVendorEdgeCases(unittest.TestCase):
+    """Separator forms, backticks, vendor_word, effort case, and missing-model refusals."""
 
     def test_1_vendor_looking_names_with_a_separator_are_refused(self):
         for name in ("gemini-4-neon", "gpt-6", "gpt-5", "codex-mini", "openai/gpt-5", "google/gemini-2.5-pro",
@@ -466,8 +466,8 @@ class TestSweepStaleHint(BoardCase):
 
 
 
-class TestSecondReview(unittest.TestCase):
-    """The fixes after the second reviews of d61d66a (numbers as in the commit that follows it)."""
+class TestVendorPrefixesAndCase(unittest.TestCase):
+    """Vendor-like models after claude, extra vendor forms, case-insensitive vendor words, and separators."""
 
     def test_1_a_vendor_looking_model_after_claude_is_refused(self):
         for text in ("claude gemini-2.5-pro", "claude openai/gpt-5 high", "Claude gpt5", "claude agy gemini",
@@ -524,7 +524,7 @@ class TestSecondReview(unittest.TestCase):
         self.assertEqual(vendors.clean("`—`"), "")
 
 
-class TestSecondReviewLaunch(StandInCase):
+class TestVendorLaunchEdgeCases(StandInCase):
     """Launch: a vendor-like model after `claude`, a backticked --row, `Claude` in any case,
     a vendor word with only separators."""
     launch = TestLaunchModelFlag.launch  # its helpers only: subclassing would run its tests twice
@@ -554,7 +554,7 @@ class TestSecondReviewLaunch(StandInCase):
 
 
 @NEEDS_UTF8
-class TestSecondReviewHints(BoardCase):
+class TestNonClaudeHints(BoardCase):
     """alive, resume and account: an agy row gets a not-built line, no Claude command."""
 
     SWITCH = True
@@ -668,7 +668,7 @@ class TestSweepTagsOff(TestSweepTags):
 
 
 @NEEDS_UTF8
-class TestSecondReviewHintsOff(TestSecondReviewHints):
+class TestNonClaudeHintsOff(TestNonClaudeHints):
     """alive, resume and account with the switch off: the not-built line of the base."""
     SWITCH = False
 
@@ -690,7 +690,7 @@ class TestSecondReviewHintsOff(TestSecondReviewHints):
         self.check(self.run_board("resume", env=self.env).stdout, f"--bg --resume {ID7}")
 
 
-class TestThirdReview(unittest.TestCase):
+class TestVendorFormattingAndNfkc(unittest.TestCase):
     """Emphasis around a cell or a word, NFKC, more vendor-like prefixes."""
 
     def test_1_emphasis_around_the_cell_or_a_word_is_read_through(self):
@@ -716,7 +716,7 @@ class TestThirdReview(unittest.TestCase):
 
 
 @NEEDS_UTF8
-class TestThirdReviewHints(TestSecondReviewHints):
+class TestRefusedVendorHints(TestNonClaudeHints):
     """alive, resume and account: a row launch would refuse gets no Claude command either."""
 
     def setUp(self):

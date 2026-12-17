@@ -8,7 +8,7 @@ account changed), and pipes the exact stdin bytes unchanged to COMMAND, printing
 Never breaks a status line: on any error (bad JSON, missing config, unwritable state dir,
 closed stdout, hanging COMMAND) it still runs COMMAND when given and exits 0 with empty stderr.
 
-Python 3.6.8+, standard library only.
+Python 3.6+, standard library only.
 """
 import json
 import os

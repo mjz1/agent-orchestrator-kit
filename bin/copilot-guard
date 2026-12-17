@@ -22,12 +22,12 @@ Allows normal feature-branch pushes (`git push -u origin <feature>`, `git push o
 bare `git push` on a feature branch), `gh pr create`/`view`/`checks`/`comment`/`edit`/`review`,
 and `python3 .copilot-kit/report`. Uses a quote-aware tokenizer (not Python 3.6's `shlex`) so
 newlines, `;`, `&&`, `||`, `|`, `&`, `(...)`, shell keywords (`if`/`then`/`do`/`!`/`{`), and
-shell heredocs are split identically on Python 3.6.8+. Fails closed when a shell tool call
+shell heredocs are split identically on Python 3.6+. Fails closed when a shell tool call
 cannot be parsed safely. Honest limit (matching `agy`'s deny rules): command-line inspection
 stops direct, chained, wrapped (`env`, `timeout`, `sh -c`, `$(...)`, backticks, shell heredocs)
 invocations, not arbitrary scripts (`python3 -c 'subprocess.run(...)'`).
 
-Python 3.6.8+, standard library only. Locale-safe UTF-8 bytes I/O.
+Python 3.6+, standard library only. Locale-safe UTF-8 bytes I/O.
 """
 import json
 import os

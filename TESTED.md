@@ -155,7 +155,7 @@ differently; check `--version` first.
     files the worker wrote, so a notice can then be typed into an agy pane that shows a dialog; the
     body is untrusted text; the check-then-type race; a message to a Claude worker waits for the
     orchestrator (unless `wait-message` runs).
-- **Orchestrator in `agy` (`agy` 1.5.29, Herdr 0.9.5, Python 3.6.8)**:
+- **Orchestrator in `agy` (`agy` 1.5.29, Herdr 0.9.5, Python 3.6)**:
   - `agy` loads `.agents/skills/` (ignoring `.claude/skills/`); `setup.sh` writes
     `.agents/skills/orchestrator/SKILL.md` and excludes only that subfolder.
   - Inside `agy`'s PID-namespaced sandbox, `/proc` hides the host `agy` ancestor; `board.py here`
@@ -171,13 +171,13 @@ differently; check `--version` first.
   - **Pane-started Claude sessions**: `herdr agent start --kind claude` dies on pane close and is
     invisible to `claude agents`, `stop`, `rm` and `retire`; `retire --close-workspace` safely
     closes shell-only linked-worktree workspaces on Herdr 0.9.5.
-- **Workers in `copilot` (`copilot` 1.0.128, Herdr 0.9.5, Python 3.6.8)**:
+- **Workers in `copilot` (`copilot` 1.0.128, Herdr 0.9.5, Python 3.6)**:
   - Worker-scoped `--plugin-dir <state>/copilot-plugins/<name>` loads `bin/copilot-guard` on
     `preToolUse` without touching `~/.copilot` or `.github/`, blocking `herdr`, force pushes,
     pushes to protected branches (`main`, `master`, `origin/HEAD`), branch deletes and
     `gh pr merge` while allowing feature-branch pushes.
   - Herdr's `~/.copilot/hooks/herdr-agent-state.sh` uses Python 3.7+ `time.time_ns()` and fails on
-    Python 3.6.8, `sessionStart` fires lazily on the first prompt, and `esc` abort skips
+    Python 3.6, `sessionStart` fires lazily on the first prompt, and `esc` abort skips
     `agentStop`; Herdr's PTY tracking still reports `agent: "copilot"` and `idle`/`working`/
     `blocked`/`done`, and the kit combines Herdr `agent get` with
     `$COPILOT_HOME/session-state/<uuid>/events.jsonl` for fail-closed typing checks and context

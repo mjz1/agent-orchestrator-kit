@@ -368,12 +368,14 @@ class TestWatcherLive(VerbsCase):
         inbox_file = self.wt / "INBOX_orc-7.md"
         first_msg = "## 2026-12-10 10:00\nDONE task alpha.\n"
         second_msg = "## 2026-12-10 11:00\nDONE task bravo.\n"
+        third_msg = "## 2026-12-10 12:00\nDONE task delta.\n"
         self.assertEqual(len(first_msg), len(second_msg))
+        self.assertEqual(len(first_msg), len(third_msg))
         inbox_file.write_text(first_msg)
         ack1 = self.run_board("inbox", "--ack", env=self.env).stdout
         self.assertIn("DONE task alpha.", ack1)
         self.assertIn("No unread inbox entries.", self.run_board("inbox", "--ack", env=self.env).stdout)
-        # Unlink and write a brand-new file at a new inode with identical byte length: must be read!
+        # 1. Unlink and write a brand-new file at a new inode with identical byte length: must be read!
         filler = self.wt / "hold_old_inode.tmp"
         os.link(str(inbox_file), str(filler))
         inbox_file.unlink()
@@ -381,6 +383,53 @@ class TestWatcherLive(VerbsCase):
         filler.unlink()
         ack2 = self.run_board("inbox", "--ack", env=self.env).stdout
         self.assertIn("DONE task bravo.", ack2)
+        # 2. Stop orc-7, remove its worktree, and run `board.py done`: cursor for the gone worktree
+        # inbox is dropped, so a recreated worktree inbox of identical byte length is read from byte 0.
+        self.gone()
+        subprocess.run(["git", "-C", str(self.checkout), "worktree", "remove", "--force", str(self.wt)], check=True)
+        self.run_board("done", "orc-7", "#7", "finished", env=self.env)
+        self.wt.mkdir(parents=True)
+        inbox_file.write_text(third_msg)
+        ack3 = self.run_board("inbox", "--ack", env=self.env).stdout
+        self.assertIn("DONE task delta.", ack3)
+
+    def test_done_and_retire_preserve_cursors_for_surviving_inboxes(self):
+        # Free-form worker `orc-notes` has no worktree; its inbox is `<state>/inbox/orc-notes.md`,
+        # which stays on disk after `done` and `retire`.
+        state_inbox = self.state / "inbox" / "orc-notes.md"
+        state_inbox.parent.mkdir(parents=True, exist_ok=True)
+        state_inbox.write_text(
+            "## 2026-12-10 09:00\nDECISION Need go-ahead for step 1.\n\n"
+            "## 2026-12-10 09:30\nDONE All steps complete.\n"
+        )
+        ack = self.run_board("inbox", "--ack", env=self.env).stdout
+        self.assertIn("DECISION Need go-ahead", ack)
+        self.assertIn("DONE All steps complete.", ack)
+        self.run_board("done", "orc-notes", "none", "completed", env=self.env)
+        self.assertIn("No unread inbox entries.", self.run_board("inbox", "--ack", env=self.env).stdout)
+        w = self.run_board("wait-notice", "--inboxes", "--timeout", "0.5", env=self.env).stdout
+        self.assertIn("no unacknowledged notices", w)
+        # A subsequent report appended to the surviving file is still detected cleanly.
+        with open(str(state_inbox), "a", encoding="utf-8") as fh:
+            fh.write("\n## 2026-12-10 10:00\nDONE Follow-up note.\n")
+        self.assertIn("DONE Follow-up note.", self.run_board("inbox", "--ack", env=self.env).stdout)
+
+        # `done --force` on a row whose worktree inbox still exists also preserves its cursor,
+        # and `retire` on a no-worktree row preserves `<state>/inbox/<row>.md`'s cursor too.
+        self.gone()
+        wt_inbox = self.wt / "INBOX_orc-7.md"
+        wt_inbox.write_text("## 2026-12-10 10:15\nDECISION Keep worktree?\n")
+        self.assertIn("DECISION Keep worktree?", self.run_board("inbox", "--ack", env=self.env).stdout)
+        self.run_board("done", "orc-7", "#7", "kept", "--force", env=self.env)
+        self.assertIn("No unread inbox entries.", self.run_board("inbox", "--ack", env=self.env).stdout)
+
+        self.run_board("row", "orc-free", "kind=free-form", "worktree=none", "state=stopped", env=self.env)
+        free_inbox = self.state / "inbox" / "orc-free.md"
+        free_inbox.write_text("## 2026-12-10 10:20\nDONE Free-form report.\n")
+        self.assertIn("DONE Free-form report.", self.run_board("inbox", "--ack", env=self.env).stdout)
+        ret_env = dict(self.env, BOARD_CLAUDE=f"{sys.executable} {self.root / 'fake_claude.py'} {self.listed}")
+        self.run_board("retire", "orc-free", "--to", str(self.root / "retired_free"), env=ret_env)
+        self.assertIn("No unread inbox entries.", self.run_board("inbox", "--ack", env=self.env).stdout)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ TESTED.md, Workers in `copilot`):
   <name>` on launch, saved in the launch record and the row's Session id cell, and confirmed in
   `$COPILOT_HOME/session-state/<uuid>/events.jsonl` (`session.start` is written at startup before
   any prompt). The kit does not depend on Herdr's `~/.copilot/hooks/herdr-agent-state.sh` (which
-  uses Python 3.7+ `time.time_ns()` and fails on Python 3.6.8; Herdr's PTY detection tracks
+  uses Python 3.7+ `time.time_ns()` and fails on Python 3.6; Herdr's PTY detection tracks
   `agent: "copilot"` and `idle`/`working`/`blocked`/`done`/`launch_pending` without it).
 - Typing check (`typing_read`): fails closed by requiring BOTH:
   1. Herdr (`herdr agent get <name>`) reports `agent == "copilot"`, `agent_status in ("idle",
@@ -346,7 +346,7 @@ _ISO_TS_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(
 
 
 def _parse_event_epoch(ts):
-    """Parse Copilot's ISO-8601 event timestamp into UTC epoch seconds (Python 3.6.8 safe), or None."""
+    """Parse Copilot's ISO-8601 event timestamp into UTC epoch seconds (Python 3.6 safe), or None."""
     if not isinstance(ts, str):
         return None
     m = _ISO_TS_RE.match(ts.strip())

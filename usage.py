@@ -22,7 +22,7 @@ Usage:
   usage.py poll    --state DIR [--account NAME] [--timeout SECS] [--force] [--dry-run]
   usage.py status  --state DIR
 
-Standard library only; Python 3.6.8+.
+Standard library only; Python 3.6+.
 """
 import calendar
 import datetime

@@ -316,9 +316,11 @@ def short_session(session):
     return name[len("orc-"):] if name.startswith("orc-") else name
 
 
-def parse_vendor(session, model_cell):
+def parse_vendor(session, model_cell, allow_suffix_fallback=False):
     """Return ('agy'|'claude'|'copilot'|'', base_name, suffix_text)."""
     short = short_session(session)
+    if not short:
+        return "", short, ""
     m = _VENDOR_SUFFIX_RE.search(short)
     suf_v = None
     if m:
@@ -330,11 +332,9 @@ def parse_vendor(session, model_cell):
         if m and suf_v == v:
             return v, short[:m.start()], m.group(0)
         return v, short, ""
-    if m:
+    if allow_suffix_fallback and m:
         return suf_v, short[:m.start()], m.group(0)
-    if short:
-        return "claude", short, ""
-    return "", short, ""
+    return "claude", short, ""
 
 
 def context_warning(row):
@@ -490,7 +490,8 @@ def parse_board(text, now=None, error=None):
         sess = plain(r.get("Session", ""))
         linked = active_by_sess.get(sess)
         vendor, base, suffix = parse_vendor(
-            sess, linked["raw"].get("Model / effort", "") if linked else ""
+            sess, linked["raw"].get("Model / effort", "") if linked else "",
+            allow_suffix_fallback=(linked is None),
         )
         ditem = {
             "kind": "decision",

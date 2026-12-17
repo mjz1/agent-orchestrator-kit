@@ -193,7 +193,9 @@ is the login `gh` runs as.
 
 Only for a merge the owner approved. `<repo>` is the PR's repository as `owner/name` (from the
 `## Repos` table when used; omit `-R <repo>` in a single-repo checkout). `mergeable` reads the
-default repository; in another repository read the same facts with `gh pr view <n> -R <repo>`.
+default repository; in another repository read the same facts with `gh pr view <n> -R <repo>
+--json state,isDraft,baseRefName,headRefOid,mergeStateStatus,reviewDecision,reviews`, `gh pr checks
+<n> -R <repo> --required`, and `gh api graphql` on `pullRequest(number:<n>){reviewThreads(first:100){nodes{isResolved}}}`.
 
 1. `board.py mergeable <n>` prints what to read: state, behind or clean, the review bot's latest
    review (when `LOCAL.md` names one) and whether it approves the head or says a person must

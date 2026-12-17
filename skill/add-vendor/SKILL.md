@@ -1,10 +1,10 @@
 ---
 name: add-vendor
 disable-model-invocation: true
-description: Add a new agent CLI vendor to the orchestrator kit, from zero-spend capability audit through pre-push reviews and merge commands.
+description: Add a new agent CLI vendor to the orchestrator kit, from zero-spend capability audit through pre-push reviews and pull-request commands.
 ---
 
-Read from `<live-kit>/skill/add-vendor/SKILL.md` via a worker brief (not installed by `setup.sh`). Placeholders: `<live-kit>` (`LOCAL.md` `- Kit:`), `<worktree>` (worktree root), `<job>` (job folder in `<worktree>`), `<worker>` (session name), `<topic>`, `<branch>` (`<vendor>-vendor` or a role branch like `<vendor>-usage`). Edit only `<job>/kit` on `<branch>`; target Python 3.6.8+ stdlib and made-up repos (`alpha`, `alpha-tools`). Follow `RULES.md` for owner reports (`DECISION`/`BLOCKED` unattended; direct attached) and `HANDOFFS.md` for handoffs.
+Read from `<live-kit>/skill/add-vendor/SKILL.md` via a worker brief (not installed by `setup.sh`). Placeholders: `<live-kit>` (`LOCAL.md` `- Kit:`), `<worktree>` (worktree root), `<job>` (job folder in `<worktree>`), `<worker>` (session name), `<topic>`, `<branch>` (`<vendor>-vendor` or a role branch like `<vendor>-usage`). Edit only `<job>/kit` on `<branch>`; target Python 3.6+ stdlib and made-up repos (`alpha`, `alpha-tools`). Follow `RULES.md` for owner reports (`DECISION`/`BLOCKED` unattended; direct attached) and `HANDOFFS.md` for handoffs.
 
 ## Roles and build order
 
@@ -30,7 +30,7 @@ Audit `--help`, offline catalogs, schemas, and the CLI's config folder (e.g., `~
 - **Output & skills**: check print flags, JSON/JSONL + stream-suppression flags, error/abort/denial events, usage files, session-sync flags, process-group exit, and which skill dir the CLI loads.
 - **Models & billing**: inspect offline catalogs, billing unit, overage behavior, and context-tier pricing; list candidate authenticated zero-spend RPCs unexecuted.
 - **Lockdown**: check schema tool names, allow/exclude/deny flags, shell-rule granularity (prefix vs first-subcommand), project-config paths for `bin/review` (direct children of shared dirs like `.github/`), inline-settings/hook-disable gaps, worktree trust, and ambient behavior-override env vars.
-- **Observability & Herdr**: check schema and isolated runtime for quota, idle/dialog state, and context size. Inspect user hooks read-only (never modify them even if broken on Python 3.6.8); leave live `herdr` checks outside worker sessions (`AGY_WORKER.md`, staged as `.agy-kit/WORKER.md`, holds against any brief). Keep Step 1 zero-spend (wait for Q1 approval before any spend-bearing or authenticated probe); for live Herdr probes, write a safe self-contained script (`exec < /dev/null`, timeout on every step, fail if the scratch folder already exists rather than `rm -rf "$VAR"`, `EXIT` trap closing only its own scratch workspace, auto-update disabled e.g. `--no-auto-update`, stub side-effecting helper CLIs like `gh`) and report `BLOCKED` so the orchestrator runs it from its own shell and returns the log.
+- **Observability & Herdr**: check schema and isolated runtime for quota, idle/dialog state, and context size. Inspect user hooks read-only (never modify them even if broken on Python 3.6); leave live `herdr` checks outside worker sessions (`AGY_WORKER.md`, staged as `.agy-kit/WORKER.md`, holds against any brief). Keep Step 1 zero-spend (wait for Q1 approval before any spend-bearing or authenticated probe); for live Herdr probes, write a safe self-contained script (`exec < /dev/null`, timeout on every step, fail if the scratch folder already exists rather than `rm -rf "$VAR"`, `EXIT` trap closing only its own scratch workspace, auto-update disabled e.g. `--no-auto-update`, stub side-effecting helper CLIs like `gh`) and report `BLOCKED` so the orchestrator runs it from its own shell and returns the log.
 
 **Done when**: `<job>/<VENDOR>.md` records every item with its offline command/file, lists unexecuted candidate RPCs, rates each role's feasibility, and gives options + picks for Step 2—at zero spend.
 
@@ -46,7 +46,7 @@ Ask in **frontier** rounds per `RULES.md`, recording exact quotes and `date` tim
 
 ## 3. Build the approved role
 
-Clone `<live-kit>` into `<job>/kit` and branch `<branch>` from `main`. Wire every two-vendor seam for the chosen role:
+Clone `<live-kit>` into `<job>/kit`, point its `origin` remote at the GitHub repository URL (`git -C <job>/kit remote set-url origin "$(git -C <live-kit> remote get-url origin)"`), and branch `<branch>` from `main`. Wire every two-vendor seam for the chosen role:
 
 - **Role 1**: if Q1 approved probes, run one cheap-model raw lockdown probe against real user hooks/settings first and record its result in `<job>/<VENDOR>.md`. Mirror `bin/review`'s docstring and `copilot` path (`copilot_response_of`): strip `GIT_*` + ambient behavior overrides (keep auth/home vars), refuse vendor-only flags for other vendors, refuse direct project-config children under shared dirs, require one final `result` with integer `exitCode == 0` (`outcome == "success"` when present), zero denials, signal-blocked temp cleanup, and safe bounded usage reads.
 - **Role 2**: prefer passive local reads plus a toggleable zero-spend poll (`usage.py`, `README.md`). Update `usage.py` (`VALID_VENDORS`, `STATUS_LINE_VENDORS`, `POLLABLE_VENDORS`, basename-only `infer_vendor`, and `poll_accounts` lock/cooldown/log/halt reuse; when `statusLine` omits quota, leave `settings.json` untouched on `install`/`undo`/`status` and skip strict JSON parsing on non-wrapped JSONC files). Update `bin/usage-status` only if `statusLine` emits quota. Update `board_view.py` (`_USAGE_VENDORS`, `_POLLABLE_VENDORS`, `85%` `LOW`, aligned optional window columns like `mo` beside `5h`/`wk`; because it runs under `python3 -I` stdlib-only, keep any passive reader self-contained, symlink-safe via `dir_fd` + `O_NOFOLLOW`, per-file cached on `(ino, mtime_ns, size)`, cooldown-gated in `needs_usage_poll`, and parity-tested against `usage.py`). Passive log readers must require each event's own timestamp (never file mtime) and reject future timestamps (`> now + 300s`).
@@ -73,16 +73,16 @@ Follow `RULES.md` (Pre-push reviews) and the owner's cadence via `<live-kit>/bin
 
 **Done when**: reviews return `approve` with zero blocking findings and tests pass on the final commit (or `BLOCKED` is reported after two rounds).
 
-## 6. Build summary and merge lines
+## 6. Build summary and pull-request commands
 
 Write `<job>/<VENDOR>_BUILD.md` covering: changes, test counts + commands, live checks + spend + cross-check, review verdicts, open choices (and what later roles take), any post-merge `usage.py install` / `setup.sh` step, and the exact push and PR commands awaiting the owner's go-ahead:
 
 ```bash
 git -C <job>/kit push -u origin <branch>
-gh pr create --base main --head <branch> --title "<title>" --body-file <job>/PR_BODY.md
+(cd <job>/kit && gh pr create --base main --head <branch> --title "<title>" --body-file <job>/PR_BODY.md)
 ```
 
-List optional commits (e.g., a skill fix stacked on `<branch>`, or on a separate branch with its own `fetch` ref) on a separate merge line. Update `<worktree>/HANDOFF_<topic>.md` and report `DONE` with every item above plus paths to `<job>/<VENDOR>_BUILD.md`, `<worktree>/DECISIONS_<worker>.md`, and `<worktree>/HANDOFF_<topic>.md`.
+List optional follow-up commits (e.g., a skill fix stacked on `<branch>`, or on a separate branch) under a separate PR command. Update `<worktree>/HANDOFF_<topic>.md` and report `DONE` with every item above plus paths to `<job>/<VENDOR>_BUILD.md`, `<worktree>/DECISIONS_<worker>.md`, and `<worktree>/HANDOFF_<topic>.md`.
 
 **Done when**: build summary and handoff hold every item above, `DONE` is reported, `git -C <live-kit> status` is clean with unchanged `HEAD`, `git -C <job>/kit status` is clean, and this worker wrote nothing to the live state folder or host repos.
 

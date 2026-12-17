@@ -7,6 +7,7 @@ Run: python3 tests/test_repos.py   (or python3 -m unittest discover tests)
 import json
 import pathlib
 import re
+import subprocess
 import sys
 import unittest
 
@@ -501,17 +502,100 @@ class TestMultiRepoLifecycle(ReposCase):
         for pat in (".claude/worktrees/", "/INBOX_*.md", "/DECISIONS_*.md", "/HANDOFF*.md"):
             self.assertIn(pat, alpha_excl)
 
-        # Removing alpha from LOCAL.md while a row still names repo=alpha fails closed on done/retire/resume.
+        # Removing alpha from LOCAL.md while a row still names repo=alpha fails closed on done/retire/resume/wake,
+        # and in `resume` does not hide wake lines for valid rows after the unmapped rows.
+        self.board_("row", "orc-notes", "state=done")  # clear fixture row before reorder check
+        self.run_board("done", "orc-notes", "none", "done", env=rm_env)
+        self.run_board("done", "orc-7", "#7", "done", "--force", env=rm_env)
         self.board_("row", "alpha-orc-4", "repo=alpha", f"id={SID_T}",
                     "worktree=`.claude/worktrees/alpha-orc-4`", "state=stopped")
+        wt_herdr = alpha / ".claude" / "worktrees" / "alpha-orc-5-agy"
+        git(alpha, "worktree", "add", "-q", "-b", "worktree-alpha-orc-5-agy", str(wt_herdr))
+        self.board_("row", "alpha-orc-5-agy", "repo=alpha", "model=agy gemini-4-neon high",
+                    f"id={SID_T}", "worktree=`.claude/worktrees/alpha-orc-5-agy`", "state=stopped")
+        self.board_("row", "orc-8", f"id={SID_T}",
+                    "worktree=`.claude/worktrees/orc-8`", "state=stopped")
+        agystate = self.root / "agystate"
+        agystate.mkdir(exist_ok=True)
+        (agystate / "alpha-orc-5-agy.json").write_text(json.dumps({
+            "name": "alpha-orc-5-agy", "row": "alpha-orc-5-agy", "vendor": "agy",
+            "worktree": str(wt_herdr), "pane": "w9:p1", "model": "gemini-4-neon", "effort": "high",
+            "add_dirs": [str(alpha / ".git")], "args": ["--mode", "auto", "--model", "gemini-4-neon"],
+            "conversation": SID_T, "started": True, "started_at": 1000.0,
+        }))
+        import socket
         local_p = self.state / "LOCAL.md"
-        local_p.write_text("\n".join(l for l in local_p.read_text().splitlines() if "| alpha |" not in l) + "\n")
+        local_txt = local_p.read_text().replace("- Node: nodeA", f"- Node: {socket.gethostname().split('.')[0]}")
+        local_p.write_text(
+            "\n".join(l for l in local_txt.splitlines() if "| alpha |" not in l)
+            + "\n- agy workers: on\n"
+        )
         git(self.state, "commit", "-qam", "drop alpha")
+        herdr_env = dict(rm_env, HERDR_ENV="1", BOARD_AGY_STATE=str(agystate),
+                         BOARD_HERDR=f"{sys.executable} {self.root / 'fake_herdr.py'} {hst}")
+        hst.write_text(json.dumps({"calls": [], "worktrees": [], "linked": True}))
         for verb_args in (("done", "alpha-orc-4", "alpha#4", "shipped"),
                           ("retire", "alpha-orc-4", "--to", str(self.root / "ret4"), "--dry-run"),
-                          ("resume",)):
-            ref = self.run_board(*verb_args, ok=False, env=rm_env)
-            self.assertIn("No repo named 'alpha'", ref.stderr)
+                          ("wake", "alpha-orc-4", "--dry-run"),
+                          ("wake", "alpha-orc-5-agy", "--dry-run"),
+                          ("wake", "alpha-orc-5-agy")):
+            ref = self.run_board(*verb_args, ok=False, env=herdr_env)
+            self.assertIn("No repo named 'alpha'", ref.stderr, verb_args)
+        self.assertEqual(json.loads(hst.read_text())["calls"], [])
+        self.assertFalse((wt_herdr / ".agy-kit").exists())
+
+        res = self.run_board("resume", ok=False, env=herdr_env)
+        self.assertIn("No repo named 'alpha'", res.stderr)
+        self.assertIn("alpha-orc-4: not woken:", res.stdout)
+        self.assertIn("alpha-orc-5-agy [agy]: not woken:", res.stdout)
+        self.assertNotIn("board.py wake alpha-orc-5-agy", res.stdout)
+        self.assertIn(f"orc-8: (cd {self.checkout}", res.stdout)
+
+    def test_launch_in_secondary_worktree_installs_and_verifies_excludes(self):
+        alpha = self.root / "project" / "alpha"
+        self._init_git_repo(self.checkout)
+        self._init_git_repo(alpha)
+        wt_in = alpha / ".claude" / "worktrees" / "alpha-in"
+        git(alpha, "worktree", "add", "-q", "-b", "worktree-alpha-in", str(wt_in))
+        excl_file = alpha / ".git" / "info" / "exclude"
+        if excl_file.exists():
+            excl_file.unlink()
+        self.board_("row", "alpha-in", "repo=alpha",
+                    "worktree=`.claude/worktrees/alpha-in`", "state=running")
+        (self.root / "fake_launch.py").write_text(FAKE_CLAUDE)
+        st = self.root / "claude_in.json"
+        st.write_text(json.dumps({"mode": "ok", "calls": [], "agents": []}))
+        brief_file = self.root / "in_brief.md"
+        brief_file.write_text("# Brief: alpha-in\n\nWork.\n")
+        launch_env = dict(self.env,
+                          BOARD_CLAUDE=f"{sys.executable} {self.root / 'fake_launch.py'} {st}",
+                          BOARD_POLL="0.01")
+        self.run_board("launch", "alpha-in", "--in", str(wt_in), "--brief", str(brief_file),
+                       "--wait", "1", env=launch_env)
+        alpha_excl = excl_file.read_text()
+        for pat in (".claude/worktrees/", "/INBOX_*.md", "/DECISIONS_*.md", "/HANDOFF*.md"):
+            self.assertIn(pat, alpha_excl)
+        for probe in ("INBOX_alpha-in.md", "DECISIONS_alpha-in.md", "HANDOFF_alpha.md"):
+            chk = subprocess.run(["git", "-C", str(wt_in), "check-ignore", "-q", probe])
+            self.assertEqual(chk.returncode, 0, probe)
+
+        # If effective exclusion fails (for example, `.gitignore` negates `INBOX_*.md`), launch fails
+        # closed before starting Claude.
+        tools = self.root / "project" / "alpha-tools"
+        self._init_git_repo(tools)
+        (tools / ".gitignore").write_text("!INBOX_*.md\n")
+        git(tools, "add", ".gitignore")
+        git(tools, "commit", "-qm", "negate inbox")
+        wt_tools = tools / ".claude" / "worktrees" / "tools-in"
+        git(tools, "worktree", "add", "-q", "-b", "worktree-tools-in", str(wt_tools))
+        self.board_("row", "tools-in", "repo=alpha-tools",
+                    "worktree=`.claude/worktrees/tools-in`", "state=running")
+        st.write_text(json.dumps({"mode": "ok", "calls": [], "agents": []}))
+        ref = self.run_board("launch", "tools-in", "--in", str(wt_tools), "--brief", str(brief_file),
+                             "--wait", "1", ok=False, env=launch_env)
+        self.assertIn("not ignored by git", ref.stderr)
+        started = [c for c in json.loads(st.read_text())["calls"] if c["args"][0] != "agents"]
+        self.assertEqual(started, [])
 
 
 if __name__ == "__main__":

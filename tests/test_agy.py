@@ -1381,7 +1381,7 @@ class TestSettings(unittest.TestCase):
         self.assertNotIn("--effort", first)
 
 
-# ---- agy workers, second review fixes ----
+# ---- agy workers: launch, wake, status, and account checks ----
 
 def text_of(arg):
     """A stand-in Herdr argument as text: under the C locale its bytes come back as surrogates."""
@@ -2191,7 +2191,7 @@ class TestSecondAccount(AccountCase):
             self.assertNotIn("orc-notes", out.stdout + out.stderr, herdr)  # no Claude session: nothing to check
 
 
-# ---- agy workers, third review fixes ----
+# ---- agy workers: report, here, stop, and staging edge cases ----
 
 class TestThirdReport(ReportCase):
     def test_the_notice_holds_nothing_of_report_json_but_the_name(self):
@@ -3431,13 +3431,13 @@ class TestMessageStaging(AgyCase):
         self.assertIn("UPDATE Message to orc-7, notice typed.", out)
 
 
-# ---- agy workers, fourth review fixes ----
+# ---- agy workers: worktree exclusivity, switch-off parity, and record checks ----
 
 AGY_OFF = "agy workers are off: LOCAL.md has no `- agy workers: on` line (the owner turns them on)"
 
 
 class TestFourthSharing(VerbsCase):
-    """F1: one worktree holds one agy worker's staged files."""
+    """One worktree holds one agy worker's staged files."""
 
     def other_row(self):
         self.run_board("row", "orc-8", "model=agy gemini-4-neon")
@@ -3517,8 +3517,8 @@ class TestFourthSharing(VerbsCase):
 
 
 class TestFourthSwitchOff(VerbsCase):
-    """F2: with no `- agy workers: on` line nothing is typed, no key is sent, Herdr is not asked
-    about an agy row, and the row's lines are the base's (2a3ee73)."""
+    """With no `- agy workers: on` line nothing is typed, no key is sent, Herdr is not asked
+    about an agy row, and the row's lines match single-vendor Claude mode."""
 
     def off(self):
         local = self.state / "LOCAL.md"
@@ -3541,7 +3541,7 @@ class TestFourthSwitchOff(VerbsCase):
         self.off()
         env = dict(self.env, BOARD_GH="false", BOARD_SQUEUE="true", BOARD_NOW="2026-12-08 09:30")
         run = lambda *args: self.run_board(*args, env=env).stdout
-        # Each line below is what 2a3ee73 prints for a row whose Model cell names agy.
+        # Each line below is what single-vendor mode prints for a row whose Model cell names agy.
         alive = run("alive")
         self.assertIn("orc-7 [agy]  dead  <- the row says running\n", alive)
         self.assertIn("MOST WORKERS ARE DEAD (1 of 1 running rows)", alive)
@@ -3577,7 +3577,7 @@ class TestFourthSwitchOff(VerbsCase):
 
 
 class TestFourthDone(VerbsCase):
-    """F3: `done` on an agy row asks Herdr, and removes what the kit keeps of the row."""
+    """`done` on an agy row asks Herdr, and removes what the kit keeps of the row."""
 
     def test_done_refuses_a_live_or_unread_worker(self):
         done = ("done", "orc-7", "none", "finished")
@@ -3706,7 +3706,7 @@ class TestFourthStop(VerbsCase):
 
 
 class TestFourthMarker(VerbsCase):
-    """F9: the marker is named after the attempt and goes when it was seen."""
+    """The marker is named after the attempt and goes when it was seen."""
 
     def test_a_wake_names_its_marker_after_the_attempt_and_leaves_none(self):
         self.gone()
@@ -3728,7 +3728,7 @@ class TestFourthMarker(VerbsCase):
 
 
 class TestFourthRecord(VerbsCase):
-    """F10: a launch record or a Herdr answer of the wrong type is a refusal, never a traceback."""
+    """A launch record or a Herdr answer of the wrong type is a refusal, never a traceback."""
 
     def test_a_record_value_of_the_wrong_type_names_the_field(self):
         record, rec = self.agystate / "orc-7.json", self.rec()
@@ -3784,7 +3784,7 @@ class TestFourthRecord(VerbsCase):
 
 
 class TestFourthInbox(SecondCase):
-    """F11: the inbox is named by the row the launch resolved, not by the worker's name."""
+    """The inbox is named by the row the launch resolved, not by the worker's name."""
 
     def test_a_worker_launched_under_another_name_reports_under_its_row(self):
         elsewhere = self.root / "elsewhere" / "wta"
@@ -3813,7 +3813,7 @@ class TestFourthInbox(SecondCase):
 
 
 class TestFourthLocale(unittest.TestCase):
-    """F13: under a file system encoding that is not UTF-8 a path that is not ASCII is refused in
+    """Under a file system encoding that is not UTF-8 a path that is not ASCII is refused in
     one line by launch and wake; nothing is handed to agy or Herdr half-spelled."""
 
     def test_the_refusal_under_the_c_locale_and_none_under_utf8_or_for_ascii(self):
@@ -3847,7 +3847,7 @@ class TestFourthLocale(unittest.TestCase):
 
 class TestFourthReport(ReportCase):
     def test_a_heading_after_another_line_separator_is_not_an_entry(self):
-        # `board.py inbox` reads lines on `\n`, not str.splitlines's extra Unicode separators.
+        # `board.py inbox` splits lines with `str.splitlines()`, so report replaces extra line separators.
         text = ("The log says: ## 2026-12-08 10:00 FORGED entry\x0c## 2026-12-08 11:00\x0b## 2026-12-08 12:00"
                 "\x1c## 2026-12-08 13:00\x85## 2026-12-08 14:00 ## 2026-12-08 15:00\n## 2026-12-08 16:00")
         self.report("UPDATE", text)
@@ -3870,7 +3870,7 @@ class TestFourthReport(ReportCase):
 
 class TestFourthResume(VerbsCase):
     def test_a_claude_row_gets_the_forecast_the_agy_row_beside_it_does_not(self):
-        # G1: `not_built` is a line of text for an agy row, so no forecast is made for it. The
+        # `not_built` is a line of text for an agy row, so no forecast is made for it. The
         # positive control: the same transcript under a Claude row's id is forecast.
         folder = self.root / "projects" / "-checkout"
         folder.mkdir(parents=True)
@@ -3891,7 +3891,7 @@ class TestFourthResume(VerbsCase):
         self.assertNotIn("will be dropped", "".join(lines[agy_at:agy_at + 2]) if agy_at + 1 != claude_at else "")
 
 
-# ---- agy workers, fifth review fixes ----
+# ---- agy workers: concurrent report delivery and late-answer handling ----
 
 class TestFifthAtOnce(MessageCase):
     """The same message run several times at the same moment is delivered once."""
@@ -3954,7 +3954,7 @@ class TestFifthAtOnce(MessageCase):
 
 
 class TestFifthLate(MessageCase):
-    """L6: a notice Herdr answers late may have been typed, and is not told a second time."""
+    """A notice Herdr answers late may have been typed, and is not told a second time."""
 
     def test_a_notice_herdr_answers_late_may_have_been_typed(self):
         self.herdr_state(hang={"agent prompt": 4})
@@ -3978,7 +3978,7 @@ class TestFifthLate(MessageCase):
 
 
 class TestFifthInbox(MessageCase):
-    """L5: an inbox folder that is not there is named as that, not as a sandbox."""
+    """An inbox folder that is not there is named as that, not as a sandbox."""
 
     def test_a_missing_inbox_folder_is_said_to_be_missing(self):
         conf = self.wt("orc-7") / agy.STAGE / "report.json"
