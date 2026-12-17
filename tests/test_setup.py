@@ -13,9 +13,9 @@ IDENTITY = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
 
 
-def setup(*args):
+def setup(*args, cwd=None):
     return subprocess.run(["bash", str(KIT / "setup.sh"), *args], stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, universal_newlines=True,
+                          stderr=subprocess.PIPE, universal_newlines=True, cwd=cwd,
                           env=dict(os.environ, **IDENTITY))
 
 
@@ -147,8 +147,39 @@ class TestSkill(SetupCase):
         steps = [l for l in skill.splitlines() if l[:2] in ("1.", "2.", "3.", "4.", "5.", "6.")]
         self.assertTrue(steps[0].startswith("1. Before anything else, from the state folder run "
                                             f"`python3 {KIT}/board.py account --check`."), steps[0])
-        self.assertTrue(steps[1].startswith("2. Read `LOCAL.md` and `BOARD.md`"), steps[1])
+        self.assertTrue(steps[1].startswith("2. Read `LOCAL.md` in the state folder, then `CHARTER.md`"), steps[1])
+        self.assertIn("show --start", skill)
+        self.assertIn("do not read `COMMANDS.md` or `BRIEF_RULES.md` at a start", " ".join(skill.split()))
         self.assertEqual([l[:2] for l in steps], ["1.", "2.", "3.", "4.", "5.", "6."])
+
+    def test_agy_skill_written_and_only_its_folder_excluded(self):
+        tracked_dir = self.checkout / ".agents" / "skills" / "pr-review"
+        tracked_dir.mkdir(parents=True)
+        tracked_file = tracked_dir / "SKILL.md"
+        tracked_file.write_text("---\nname: pr-review\n---\n")
+        subprocess.run(["git", "-C", str(self.checkout), "add", ".agents/skills/pr-review/SKILL.md"],
+                       check=True, env=dict(os.environ, **IDENTITY))
+        subprocess.run(["git", "-C", str(self.checkout), "commit", "-q", "-m", "track pr-review"],
+                       check=True, env=dict(os.environ, **IDENTITY))
+        out, _ = self.run_setup(self.root / "st_agy")
+        agy_skill = (self.checkout / ".agents" / "skills" / "orchestrator" / "SKILL.md").read_text()
+        self.assertNotIn("{{", agy_skill)
+        self.assertIn("BypassSandbox: true", agy_skill)
+        self.assertIn("account --check", agy_skill)
+        self.assertIn("here --notify", agy_skill)
+        self.assertIn("wait-notice", agy_skill)
+        steps = [l for l in agy_skill.splitlines() if l[:2] in ("1.", "2.", "3.", "4.", "5.", "6.")]
+        self.assertEqual([l[:2] for l in steps], ["1.", "2.", "3.", "4.", "5.", "6."])
+        excl = (self.checkout / ".git" / "info" / "exclude").read_text().splitlines()
+        self.assertIn(".agents/skills/orchestrator/", excl)
+        self.assertNotIn(".agents/", excl)
+        ign_orch = subprocess.run(["git", "-C", str(self.checkout), "check-ignore", "-q",
+                                   ".agents/skills/orchestrator/SKILL.md"])
+        ign_pr = subprocess.run(["git", "-C", str(self.checkout), "check-ignore", "-q",
+                                 ".agents/skills/pr-review/SKILL.md"])
+        self.assertEqual(ign_orch.returncode, 0)
+        self.assertNotEqual(ign_pr.returncode, 0)
+        self.assertIn("start --agent agy", out)
 
 
 class TestAccountFile(SetupCase):
@@ -181,9 +212,11 @@ class TestAccountFile(SetupCase):
                                  universal_newlines=True).stdout.split()
         self.assertIn("account.env", tracked)
         # board.py reads the file setup.sh wrote, and so does a POSIX sh.
+        clean_env = {k: v for k, v in os.environ.items()
+                     if k not in ("ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_ROOT_CONVERSATION_ID")}
         r = subprocess.run([sys.executable, str(KIT / "board.py"), "--board", str(self.root / "st5" / "BOARD.md"),
                             "account", "--check"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           universal_newlines=True, env=dict(os.environ, CLAUDE_CONFIG_DIR=str(acct)))
+                           universal_newlines=True, env=dict(clean_env, CLAUDE_CONFIG_DIR=str(acct)))
         self.assertIn(f"this session runs under {acct}, the account account.env names", r.stdout, r.stderr)
         sh = subprocess.run(["sh", "-c", f'unset CLAUDE_CONFIG_DIR; . "{self.root}/st5/account.env"; '
                                          'printf %s "$CLAUDE_CONFIG_DIR"'], stdout=subprocess.PIPE,
@@ -207,6 +240,119 @@ class TestAccountFile(SetupCase):
         (state / "LOCAL.md").write_text("# Local settings\n\n- Claude config folder: /old/acct\n")
         out, _ = self.run_setup(state)
         self.assertIn("CLAUDE_CONFIG_DIR=/old/acct claude -n orchestrator", out)
+
+
+class TestOrchestratorDir(SetupCase):
+    """--orchestrator-dir: the start skills go to a folder apart from the checkout, outside any git
+    checkout, and LOCAL.md names it."""
+
+    def setUp(self):
+        super().setUp()
+        self.seat = self.root / "seat"
+        self.seat.mkdir()
+        outside = subprocess.run(["git", "-C", str(self.seat), "rev-parse", "--git-dir"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertNotEqual(outside.returncode, 0, "the scratch folder must be outside any git repo")
+
+    def skills(self, root):
+        return [root / ".claude" / "skills" / "orchestrator" / "SKILL.md",
+                root / ".agents" / "skills" / "orchestrator" / "SKILL.md"]
+
+    def test_first_setup_writes_the_skills_and_the_line_there(self):
+        state = self.root / "st_seat"
+        r = setup("--owner", "Tester", "--repo", str(self.checkout), "--state", str(state),
+                  "--orchestrator-dir", str(self.seat), cwd=str(self.seat))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for f in self.skills(self.seat):
+            self.assertIn("board.py", f.read_text())
+        for f in self.skills(self.checkout):
+            self.assertFalse(f.exists(), f)
+        local = (state / "LOCAL.md").read_text()
+        self.assertIn(f"- Main checkout: `{self.checkout}`\n- Orchestrator folder: `{self.seat}`\n", local)
+        self.assertIn(f"from {self.seat}", r.stdout)
+        exclude = self.checkout / ".git" / "info" / "exclude"
+        self.assertNotIn("seat", exclude.read_text() if exclude.exists() else "")
+
+    def test_a_rerun_outside_any_checkout_reads_the_checkout_from_local_md(self):
+        state = self.root / "st_rerun"
+        self.run_setup(state)
+        other = self.root / "project" / "alpha"
+        other.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(other)], check=True)
+        local = (state / "LOCAL.md").read_text() + (
+            "\n## Repos\n\n| Name | Checkout | GitHub | Notes |\n|---|---|---|---|\n"
+            f"| alpha | `{other}` | acme/alpha | |\n")
+        (state / "LOCAL.md").write_text(local)
+        r = setup("--state", str(state), "--orchestrator-dir", str(self.seat), cwd=str(self.seat))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((state / "LOCAL.md").read_text(), local)
+        self.assertIn(f"    - Orchestrator folder: `{self.seat}`", r.stdout)
+        for f in self.skills(self.seat):
+            self.assertTrue(f.exists(), f)
+        for f in self.skills(other):
+            self.assertFalse(f.exists(), f)
+        self.assertIn(f"from {self.seat}", r.stdout)
+        (state / "LOCAL.md").write_text(local + f"- Orchestrator folder: `{self.seat}`\n")
+        r = setup("--state", str(state), "--orchestrator-dir", str(self.seat), cwd=str(self.seat))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("Orchestrator folder", r.stdout)
+
+    def test_a_rerun_without_the_flag_keeps_the_skills_in_the_named_folder(self):
+        state = self.root / "st keep"
+        seat = self.root / "my seat"
+        seat.mkdir()
+        r = setup("--owner", "Tester", "--repo", str(self.checkout), "--state", str(state),
+                  "--orchestrator-dir", str(seat), cwd=str(self.seat))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for f in self.skills(seat):
+            f.unlink()
+        r = setup("--state", str(state), cwd=str(self.seat))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for f in self.skills(seat):
+            self.assertTrue(f.exists(), f)
+        for f in self.skills(self.checkout):
+            self.assertFalse(f.exists(), f)
+        self.assertIn(f"from {seat}", r.stdout)
+        r = setup("--state", str(state), "--orchestrator-dir", str(self.seat), cwd=str(self.seat))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"LOCAL.md's '- Orchestrator folder:' is {seat}, not {self.seat}", r.stdout)
+        for f in self.skills(self.seat):
+            self.assertTrue(f.exists(), f)
+
+    def test_a_rerun_from_the_checkout_with_no_flags_reads_the_default_state(self):
+        r = setup("--owner", "Tester", "--orchestrator-dir", str(self.seat), cwd=str(self.checkout))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        state = self.checkout / ".orchestrator" / "state"
+        self.assertIn(f"- Orchestrator folder: `{self.seat}`", (state / "LOCAL.md").read_text())
+        for f in self.skills(self.seat):
+            f.unlink()
+        r = setup("--owner", "Tester", cwd=str(self.checkout))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for f in self.skills(self.seat):
+            self.assertTrue(f.exists(), f)
+        for f in self.skills(self.checkout):
+            self.assertFalse(f.exists(), f)
+        self.assertIn(f"from {self.seat}", r.stdout)
+        other = self.root / "other seat"
+        other.mkdir()
+        r = setup("--owner", "Tester", "--orchestrator-dir", str(other), cwd=str(self.checkout))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"LOCAL.md's '- Orchestrator folder:' is {self.seat}, not {other}", r.stdout)
+        self.seat.rename(self.root / "moved")
+        r = setup("--owner", "Tester", cwd=str(self.checkout))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(f"LOCAL.md's '- Orchestrator folder:' is {self.seat}: no folder.", r.stderr)
+
+    def test_refusals(self):
+        r = setup("--state", str(self.root / "none"), cwd=str(self.seat))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Not inside a git checkout; pass --repo (or --state of an existing state folder).",
+                      r.stderr)
+        r = setup("--owner", "T", "--repo", str(self.checkout), "--state", str(self.root / "s"),
+                  "--orchestrator-dir", str(self.root / "gone"), cwd=str(self.seat))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(f"--orchestrator-dir: {self.root / 'gone'} is no folder.", r.stderr)
+        self.assertFalse((self.root / "s").exists())
 
 
 if __name__ == "__main__":

@@ -14,8 +14,13 @@ A row holds the present only; history, reasons and the owner's words go in the w
 - **PRs owned**: each PR this worker answers for, as `#70 <state> head <sha>` plus whichever
   holds: `approved`, `changes requested`, `failing`, and each requested reviewer's login, bare or
   as `review <login>` (for example `#70 open head abc1234 reviewer1`; a merged or closed PR needs
-  only its state). `board.py sync` compares these words with GitHub. It checks reviewers only for
-  a PR that names some, so leave reviewers out when they do not fit; `board.py pr` shows them.
+  only its state). A bare word counts as a login when GitHub requests it or it reviewed the PR;
+  `review <login>` always counts. `board.py sync` compares these words with GitHub. It checks
+  reviewers only for a PR that names some, so leave reviewers out when they do not fit;
+  `board.py pr` shows them.
+- **Repos**: a bare `#N` is the default repo, the first in `LOCAL.md`'s Repos table; `alpha#N`
+  names another repo in that table. A row working in another repo has a Repo cell (`repo=alpha`);
+  the column appears with the first such row.
 
 ## Waiting on owner
 

@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""agy-status STATUS_FILE [--usage-state DIR] [--usage-config-dir DIR] [--then COMMAND]: an agy
+worker's status line command.
+
+agy runs it with its status as JSON on stdin. It keeps the conversation id, title, the agent's
+state, whether a permission dialog is open, and the context figures in STATUS_FILE (written whole
+by a rename). When --usage-state is given, or when COMMAND wraps the kit's bin/usage-status for
+agy, it also updates <state>/usage.json in-process (unwrapping bin/usage-status so no extra Python
+subprocess is spawned; any usage error is ignored), then prints the owner's own status line
+(COMMAND, run by the shell with the same input, as bytes) or, without one, a short line of its own
+(ASCII). Never fails or hangs the status line: a bad input, a failing COMMAND, or one that runs
+past 5 seconds (its whole process group is killed) prints the short line, and a stdout that is
+closed is not an error. When STATUS_FILE cannot be written it is removed, so the last good file
+does not stand for a state that has changed since (the kit types nothing into a pane with no status
+file). Any locale: the input is read as bytes and decoded as UTF-8, every line goes out as bytes.
+
+Python 3.6, standard library only.
+"""
+import json
+import math
+import os
+import signal
+import subprocess
+import sys
+import time
+
+KEEP = ("conversation_id", "conversation_title", "agent_state", "tool_confirmation_pending")
+CONTEXT = ("used_percentage", "context_window_size")
+LIMIT = 5  # seconds the owner's command may take
+
+
+def put(data):
+    """Write the bytes DATA to stdout. A stdout that is closed, or whose reader is gone, is not
+    an error: nothing reads the line. stdout then goes to the null device, so the flush at exit
+    does not fail either."""
+    try:
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+    except (AttributeError, OSError, ValueError):
+        try:
+            null = os.open(os.devnull, os.O_WRONLY)
+            if null != 1:  # with stdout closed at the start, the null device may get its number
+                os.dup2(null, 1)
+                os.close(null)
+        except OSError:
+            pass
+
+
+def say(text):
+    """Print TEXT as one ASCII line, whatever the locale."""
+    put(text.encode("ascii", "replace") + b"\n")
+
+
+def number(value):
+    """VALUE when it is a finite int or float (not a bool), else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def keep(path, out):
+    """Write OUT to PATH whole, by a temporary file of this process and a rename. Returns None, or
+    the error; the temporary file does not outlive a failure, and neither does PATH: an older
+    status must not be read as the present one."""
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(out, f)
+        os.replace(tmp, path)
+    except (OSError, ValueError) as e:
+        for left in (tmp, path):
+            try:
+                os.unlink(left)
+            except OSError:
+                pass
+        return e
+    return None
+
+
+def end(proc):
+    """Kill PROC's process group, close its pipes and reap it."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    for pipe in (proc.stdin, proc.stdout):
+        try:
+            pipe.close()
+        except (OSError, ValueError, AttributeError):
+            pass
+    try:
+        proc.wait(timeout=1)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def owner_line(then, raw):
+    """The owner's COMMAND THEN's output (bytes) on input RAW, or None when it fails, prints
+    nothing, runs past LIMIT, or cannot be written to or read (then its process group is
+    killed and it is reaped)."""
+    try:
+        proc = subprocess.Popen(then, shell=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return None
+    try:
+        out, _ = proc.communicate(raw, timeout=LIMIT)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        end(proc)
+        return None
+    return out if not proc.returncode and out.strip() else None
+
+
+def _record_usage_and_unwrap(data, then, usage_state, usage_config_dir):
+    """Update usage.json in-process when configured, unwrapping bin/usage-status from THEN so no
+    extra Python subprocess is spawned. Never raises."""
+    if not usage_state and not (then and "usage-status" in then):
+        return then
+    try:
+        kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+        if kit not in sys.path:
+            sys.path.insert(0, kit)
+        import usage
+        unwrapped = then
+        recorded_state = None
+        if then:
+            parsed = usage.parse_wrapper_command(then, expected_script=usage.wrapper_script_path(kit))
+            if parsed is not None and parsed.get("vendor") == "agy":
+                usage.record_usage_safe(parsed["state"], data, vendor="agy", config_dir=parsed.get("config_dir"))
+                recorded_state = parsed["state"]
+                unwrapped = parsed.get("then")
+        if usage_state and not (recorded_state and usage.same_dir(usage_state, recorded_state)):
+            usage.record_usage_safe(usage_state, data, vendor="agy", config_dir=usage_config_dir)
+        return unwrapped
+    except Exception:
+        pass
+    return then
+
+
+def main(argv):
+    if not argv:
+        sys.exit(__doc__)
+    path, then, usage_state, usage_config_dir = argv[0], None, None, None
+    i = 1
+    while i < len(argv):
+        if argv[i] == "--then" and i + 1 < len(argv):
+            then = argv[i + 1]
+            i += 2
+        elif argv[i] == "--usage-state" and i + 1 < len(argv):
+            usage_state = argv[i + 1]
+            i += 2
+        elif argv[i] == "--usage-config-dir" and i + 1 < len(argv):
+            usage_config_dir = argv[i + 1]
+            i += 2
+        else:
+            i += 1
+    raw = sys.stdin.buffer.read()
+    try:
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        say("agy-status: no input")
+        return
+    out = {k: data.get(k) for k in KEEP if k in data}
+    cw = data.get("context_window") if isinstance(data.get("context_window"), dict) else {}
+    out["context_window"] = {k: cw.get(k) for k in CONTEXT if k in cw}
+    out["written_at"] = time.time()
+    e = keep(path, out)
+    if e:
+        say(f"agy-status: {e}")
+        return
+    then = _record_usage_and_unwrap(data, then, usage_state, usage_config_dir)
+    if then:
+        line = owner_line(then, raw)
+        if line is not None:
+            put(line.rstrip(b"\n") + b"\n")
+            return
+    pct = number(out["context_window"].get("used_percentage"))
+    state = out.get("agent_state")
+    state = state if isinstance(state, str) and state else "?"
+    say(state + (f" | ctx {pct:.0f}%" if pct is not None else "")
+        + (" | DIALOG OPEN" if out.get("tool_confirmation_pending") else ""))
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except Exception as e:  # never fail the status line
+        say(f"agy-status: {type(e).__name__}")

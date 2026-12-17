@@ -1,0 +1,1150 @@
+#!/usr/bin/env python3
+"""copilot-guard: worker-scoped Copilot CLI preToolUse hook.
+
+Loaded per worker via `--plugin-dir <state>/copilot-plugins/<name>` (never in `~/.copilot` and
+never inside the repository's `.github/` or `.claude/`). Reads one Copilot `preToolUse` JSON
+event on stdin and prints `{"permissionDecision": "deny", "permissionDecisionReason": ...}` on
+stdout when a shell tool call (`bash`, `write_bash`, `shell`, `powershell`, `sh`, `zsh`) would:
+- run `herdr` (including via `$HERDR_BIN_PATH`),
+- force-push (`-f`, `--force`, `--force-with-lease`, `--force-if-includes`, `+refspec`),
+- push `--all`, `--mirror`, `--prune`, or delete a remote branch (`-d`, `--delete`, `:refspec`),
+- push to a protected default branch (`main`, `master`, the repo's `origin/HEAD` branch, or any
+  branch in `$BOARD_COPILOT_PROTECTED_BRANCHES`), including `heads/<branch>`, bare `git push` on
+  a protected/detached/unreadable branch, `push.default=matching`, protected `remote.<r>.push`,
+  or protected upstream,
+- override push/remote config via `-c`, `--config-env`, or `GIT_CONFIG_*` on `git push`, or pass
+  `git push` through `xargs`,
+- delete a local branch (`git branch -d` / `-D` / `--delete`),
+- merge a pull request (`gh pr merge`, `gh api .../pulls/.../merge`, `mergePullRequest`,
+  `enablePullRequestAutoMerge`).
+
+Allows normal feature-branch pushes (`git push -u origin <feature>`, `git push origin HEAD:<feature>`,
+bare `git push` on a feature branch), `gh pr create`/`view`/`checks`/`comment`/`edit`/`review`,
+and `python3 .copilot-kit/report`. Uses a quote-aware tokenizer (not Python 3.6's `shlex`) so
+newlines, `;`, `&&`, `||`, `|`, `&`, `(...)`, shell keywords (`if`/`then`/`do`/`!`/`{`), and
+shell heredocs are split identically on Python 3.6.8+. Fails closed when a shell tool call
+cannot be parsed safely. Honest limit (matching `agy`'s deny rules): command-line inspection
+stops direct, chained, wrapped (`env`, `timeout`, `sh -c`, `$(...)`, backticks, shell heredocs)
+invocations, not arbitrary scripts (`python3 -c 'subprocess.run(...)'`).
+
+Python 3.6.8+, standard library only. Locale-safe UTF-8 bytes I/O.
+"""
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+BASE_PROTECTED = frozenset(("main", "master"))
+SHELL_TOOLS = frozenset(("bash", "write_bash", "shell", "powershell", "sh", "zsh"))
+GIT_VAL_FLAGS = frozenset(("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix",
+                           "--config-env", "--exec-path"))
+PUSH_VAL_FLAGS = frozenset(("--repo", "--receive-pack", "--exec", "-o", "--push-option"))
+GH_VAL_FLAGS = frozenset(("-R", "--repo", "--hostname", "--jq", "-q", "-t", "--template"))
+WRAPPER_CMDS = frozenset(("env", "command", "exec", "nohup", "sudo", "time", "nice", "ionice", "stdbuf", "timeout"))
+SHELL_BINS = frozenset(("sh", "bash", "zsh", "dash", "ksh"))
+SHELL_KEYWORDS = frozenset(("!", "{", "}", "if", "then", "elif", "else", "fi", "do", "done",
+                            "while", "until", "coproc", "time"))
+ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
+_NAMED_FD_RE = re.compile(r"^\{[A-Za-z_][A-Za-z0-9_]*\}$")
+
+
+def say_json(obj):
+    out = sys.stdout.buffer
+    out.write((json.dumps(obj) + "\n").encode("utf-8"))
+    out.flush()
+
+
+def deny(reason):
+    say_json({"permissionDecision": "deny", "permissionDecisionReason": reason})
+
+
+def extra_protected_branches():
+    raw = os.environ.get("BOARD_COPILOT_PROTECTED_BRANCHES") or ""
+    return frozenset(b.strip() for b in raw.split(",") if b.strip())
+
+
+def _git_out(cwd, args):
+    if not cwd:
+        return None
+    try:
+        r = subprocess.run(["git", "-C", cwd] + list(args),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           encoding="utf-8", errors="replace", timeout=5)
+        if r.returncode == 0:
+            return r.stdout
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def origin_default_branch(cwd):
+    out = _git_out(cwd, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+    if out and out.strip():
+        val = out.strip()
+        return val.split("/", 1)[1] if "/" in val else val
+    return None
+
+
+def protected_branches(cwd):
+    out = set(BASE_PROTECTED) | set(extra_protected_branches())
+    default = origin_default_branch(cwd)
+    if default:
+        out.add(default)
+    return out
+
+
+def git_branch(cwd):
+    out = _git_out(cwd, ["symbolic-ref", "--short", "HEAD"])
+    return out.strip() if out and out.strip() else None
+
+
+def git_upstream_branch(cwd):
+    out = _git_out(cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+    if out and out.strip():
+        up = out.strip()
+        return up.split("/", 1)[1] if "/" in up else up
+    return None
+
+
+def git_push_default(cwd):
+    out = _git_out(cwd, ["config", "--get", "push.default"])
+    return out.strip().lower() if out and out.strip() else None
+
+
+def git_remote_push_specs(cwd, remote):
+    if not remote:
+        remote = "origin"
+    out = _git_out(cwd, ["config", "--get-all", f"remote.{remote}.push"])
+    if not out:
+        return []
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def _strip_line_continuations(cmd, heredoc_body=False):
+    """Remove shell line continuations (`\\` followed by `\\n`) outside single quotes and `#`
+    comments (preserving escaped `\\\\` before a newline)."""
+    if "\\\n" not in cmd:
+        return cmd
+    out = []
+    i, n = 0, len(cmd)
+    in_sq = False
+    in_dq = False
+    tok_start = True
+    while i < n:
+        ch = cmd[i]
+        if ch == "\\" and not in_sq and i + 1 < n:
+            if cmd[i + 1] == "\n":
+                i += 2
+                continue
+            out.append(cmd[i:i + 2])
+            tok_start = False
+            i += 2
+            continue
+        if not heredoc_body:
+            if ch == "'" and not in_dq:
+                in_sq = not in_sq
+                out.append(ch)
+                tok_start = False
+                i += 1
+                continue
+            if ch == '"' and not in_sq:
+                in_dq = not in_dq
+                out.append(ch)
+                tok_start = False
+                i += 1
+                continue
+            if not in_sq and not in_dq and ch == "#" and tok_start:
+                j = i
+                while j < n and cmd[j] != "\n":
+                    j += 1
+                out.append(cmd[i:j])
+                tok_start = True
+                i = j
+                continue
+            if not in_sq and not in_dq:
+                tok_start = ch in " \t\r\n;|&()"
+            else:
+                tok_start = False
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _match_arith(cmd, start):
+    """Return the index of the `)` matching `cmd[start] == '('` inside arithmetic `$((...))`.
+    Unlike `_match_paren`, `#` is not a comment and quotes do not suppress `$(...)`/backticks,
+    while nested `$(...)`, `$((...))`, and backticks are balanced."""
+    depth = 1
+    j = start + 1
+    n = len(cmd)
+    while j < n and depth > 0:
+        ch = cmd[j]
+        if ch == "\\" and j + 1 < n:
+            j += 2
+            continue
+        if ch == "`":
+            j += 1
+            while j < n and cmd[j] != "`":
+                if cmd[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                j += 1
+            if j >= n:
+                return None
+            j += 1
+            continue
+        if ch == "$" and j + 2 < n and cmd[j + 1:j + 3] == "((":
+            inner = _match_arith(cmd, j + 2)
+            if inner is not None and inner + 1 < n and cmd[inner + 1] == ")":
+                j = inner + 2
+                continue
+        if ch == "$" and j + 1 < n and cmd[j + 1] == "(":
+            inner = _match_paren(cmd, j + 1)
+            if inner is None:
+                return None
+            j = inner + 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        j += 1
+    return (j - 1) if depth == 0 else None
+
+
+def _match_paren(cmd, start):
+    """Return the index of the `)` matching `cmd[start] == '('` (respecting quotes and `#` comments),
+    or None if unclosed."""
+    depth = 1
+    j = start + 1
+    n = len(cmd)
+    sub_sq = False
+    sub_dq = False
+    sub_tok_start = True
+    while j < n and depth > 0:
+        c2 = cmd[j]
+        if c2 == "\\" and not sub_sq and j + 1 < n:
+            sub_tok_start = False
+            j += 2
+            continue
+        if c2 == "'" and not sub_dq:
+            sub_sq = not sub_sq
+            sub_tok_start = False
+        elif c2 == '"' and not sub_sq:
+            sub_dq = not sub_dq
+            sub_tok_start = False
+        elif not sub_sq and not sub_dq:
+            if c2 == "#" and sub_tok_start:
+                while j < n and cmd[j] != "\n":
+                    j += 1
+                sub_tok_start = True
+                continue
+            if c2 == "(":
+                depth += 1
+                sub_tok_start = True
+            elif c2 == ")":
+                depth -= 1
+                sub_tok_start = True
+            elif c2 in " \t\r\n;|&":
+                sub_tok_start = True
+            else:
+                sub_tok_start = False
+        j += 1
+    return (j - 1) if depth == 0 else None
+
+
+def extract_substitutions(cmd, heredoc_body=False):
+    """Extract balanced $(...), <(...), >(...) and `...` command substitutions.
+    When heredoc_body is True (unquoted heredoc body or `$((...))` arithmetic), quotes and `#`
+    comments do not suppress expansion and only `$(...)` and `` `...` `` are expanded."""
+    cmd = _strip_line_continuations(cmd, heredoc_body=heredoc_body)
+    subs = []
+    i, n = 0, len(cmd)
+    in_sq = False
+    in_dq = False
+    tok_start = True
+    sub_starters = ("$",) if heredoc_body else ("$", "<", ">")
+    while i < n:
+        ch = cmd[i]
+        if ch == "\\" and not in_sq and i + 1 < n:
+            tok_start = False
+            i += 2
+            continue
+        if not heredoc_body:
+            if ch == "'" and not in_dq:
+                in_sq = not in_sq
+                tok_start = False
+                i += 1
+                continue
+            if ch == '"' and not in_sq:
+                in_dq = not in_dq
+                tok_start = False
+                i += 1
+                continue
+            if not in_sq and not in_dq and ch == "#" and tok_start:
+                while i < n and cmd[i] != "\n":
+                    i += 1
+                tok_start = True
+                continue
+        if not in_sq and ch == "`":
+            j = i + 1
+            buf = []
+            while j < n and cmd[j] != "`":
+                if cmd[j] == "\\" and j + 1 < n:
+                    nxt = cmd[j + 1]
+                    if nxt in ("`", "$", "\\") or (in_dq and nxt == '"'):
+                        buf.append(nxt)
+                    else:
+                        buf.append("\\")
+                        buf.append(nxt)
+                    j += 2
+                    continue
+                buf.append(cmd[j])
+                j += 1
+            if j >= n:
+                raise ValueError("unclosed backtick")
+            subs.append("".join(buf))
+            tok_start = False
+            i = j + 1
+            continue
+        if not in_sq and ch in sub_starters and i + 1 < n and cmd[i + 1] == "(":
+            # Distinguish arithmetic $((...)) from command substitution $((subshell); ...) / $(...).
+            if ch == "$" and i + 2 < n and cmd[i + 2] == "(":
+                arith_end = _match_arith(cmd, i + 2)
+                if arith_end is not None and arith_end + 1 < n and cmd[arith_end + 1] == ")":
+                    subs.extend(extract_substitutions(cmd[i + 3:arith_end], heredoc_body=True))
+                    tok_start = False
+                    i = arith_end + 2
+                    continue
+            end = _match_paren(cmd, i + 1)
+            if end is None:
+                raise ValueError("unclosed command substitution")
+            inner = cmd[i + 2:end]
+            # Fail closed on case ... ) inside command substitution where ')' is a pattern delimiter.
+            if re.search(r"(^|[\s;|&(])case[\s]", inner):
+                raise ValueError("case statement inside command substitution cannot be verified safely")
+            subs.append(inner)
+            tok_start = False
+            i = end + 1
+            continue
+        if not heredoc_body and not in_sq and not in_dq:
+            tok_start = ch in " \t\r\n;|&()"
+        else:
+            tok_start = False
+        i += 1
+    return subs
+
+
+def _parse_heredoc_delim(line, pos):
+    """Parse a heredoc delimiter starting after `<<` / `<<-`.
+    Returns (delimiter_text, is_quoted, next_pos)."""
+    n = len(line)
+    while pos < n and line[pos] in " \t":
+        pos += 1
+    out = []
+    quoted = False
+    in_sq = False
+    in_dq = False
+    while pos < n:
+        ch = line[pos]
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            else:
+                out.append(ch)
+            pos += 1
+            continue
+        if in_dq:
+            if ch == '"':
+                in_dq = False
+                pos += 1
+                continue
+            if ch == "\\" and pos + 1 < n:
+                nxt = line[pos + 1]
+                if nxt in ('"', "\\", "$", "`"):
+                    out.append(nxt)
+                else:
+                    out.append("\\")
+                    out.append(nxt)
+                pos += 2
+                continue
+            out.append(ch)
+            pos += 1
+            continue
+        if ch in " \t\r\n;|&<>()":
+            break
+        if ch == "'":
+            in_sq = True
+            quoted = True
+            pos += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            quoted = True
+            pos += 1
+            continue
+        if ch == "\\":
+            if pos + 1 >= n:
+                raise ValueError("unparseable heredoc delimiter")
+            out.append(line[pos + 1])
+            quoted = True
+            pos += 2
+            continue
+        out.append(ch)
+        pos += 1
+    if in_sq or in_dq or not out:
+        raise ValueError("unparseable heredoc delimiter")
+    return "".join(out), quoted, pos
+
+
+def split_heredocs(cmd):
+    """Separate heredoc bodies from shell lines so commands after a heredoc's EOF delimiter are
+    still parsed, shell heredoc bodies are checked recursively, and unquoted heredoc bodies are
+    scanned for command substitutions.
+    Returns (cmd_without_bodies, [(header_line, body_text, is_quoted), ...])."""
+    lines = cmd.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    kept, heredocs = [], []
+    i, n = 0, len(lines)
+    sq = dq = False
+    while i < n:
+        line = lines[i]
+        kept.append(line)
+        # Find unquoted << / <<- markers on this line (skip <<< here-strings and $((...)) shifts).
+        delims = []
+        j, m = 0, len(line)
+        while j < m:
+            ch = line[j]
+            if ch == "\\" and not sq and j + 1 < m:
+                j += 2
+                continue
+            if ch == "'" and not dq:
+                sq = not sq
+                j += 1
+                continue
+            if ch == '"' and not sq:
+                dq = not dq
+                j += 1
+                continue
+            if not sq and not dq and ch == "#" and (j == 0 or line[j - 1] in " \t;|&()"):
+                break
+            if not sq and not dq and line[j:j + 3] == "$((":
+                arith_end = _match_arith(line, j + 2)
+                if arith_end is not None and arith_end + 1 < m and line[arith_end + 1] == ")":
+                    j = arith_end + 2
+                    continue
+            if not sq and not dq and line[j:j + 2] == "<<" and line[j:j + 3] != "<<<":
+                strip_tabs = line[j:j + 3] == "<<-"
+                op_len = 3 if strip_tabs else 2
+                delim, quoted, next_j = _parse_heredoc_delim(line, j + op_len)
+                delims.append((delim, strip_tabs, quoted))
+                j = next_j
+                continue
+            j += 1
+        i += 1
+        for delim, strip_tabs, quoted in delims:
+            body_lines = []
+            found = False
+            while i < n:
+                cand = lines[i].lstrip("\t") if strip_tabs else lines[i]
+                if cand == delim:
+                    found = True
+                    i += 1
+                    break
+                body_lines.append(lines[i])
+                i += 1
+            if not found:
+                raise ValueError("unterminated heredoc")
+            heredocs.append((line, "\n".join(body_lines), quoted))
+    return "\n".join(kept), heredocs
+
+
+def split_segments(cmd):
+    """Quote-aware shell tokenizer and segment splitter (consistent across Python 3.6+).
+    Splits cleanly on newline, ;, &&, ||, |, |&, &, (, ) outside quotes, preserves quoted strings
+    and backslash escapes, keeps balanced $(...)/<(...)/`...` substitutions inside tokens, treats
+    `#` as a comment only at the start of an unquoted token, and strips unquoted redirections and
+    their target tokens anywhere in a segment while keeping quoted literal arguments."""
+    segs = []
+    cur_seg = []
+    cur = []
+    has_tok = False
+    tok_quoted = False
+    in_sq = False
+    in_dq = False
+    i, n = 0, len(cmd)
+
+    def flush_tok():
+        nonlocal has_tok, tok_quoted
+        if has_tok:
+            cur_seg.append(("".join(cur), False))
+            cur[:] = []
+            has_tok = False
+            tok_quoted = False
+
+    def flush_seg():
+        flush_tok()
+        if cur_seg:
+            cleaned = []
+            k = 0
+            while k < len(cur_seg):
+                tok, is_redir = cur_seg[k]
+                if is_redir:
+                    k += 2 if k + 1 < len(cur_seg) and not cur_seg[k + 1][1] else 1
+                    continue
+                cleaned.append(tok)
+                k += 1
+            if cleaned:
+                segs.append(cleaned)
+            cur_seg[:] = []
+
+    while i < n:
+        ch = cmd[i]
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            else:
+                cur.append(ch)
+            i += 1
+            continue
+        if in_dq:
+            if ch == '"':
+                in_dq = False
+                i += 1
+                continue
+            if ch == "\\" and i + 1 < n:
+                nxt = cmd[i + 1]
+                if nxt == "\n":
+                    i += 2
+                    continue
+                if nxt in ('"', "\\", "$", "`"):
+                    cur.append(nxt)
+                else:
+                    cur.append("\\")
+                    cur.append(nxt)
+                i += 2
+                continue
+            cur.append(ch)
+            i += 1
+            continue
+
+        # Outside quotes
+        if ch == "\\":
+            if i + 1 >= n:
+                raise ValueError("trailing backslash")
+            nxt = cmd[i + 1]
+            if nxt == "\n":
+                i += 2
+                continue
+            cur.append(nxt)
+            has_tok = True
+            tok_quoted = True
+            i += 2
+            continue
+        if ch == "'":
+            in_sq = True
+            has_tok = True
+            tok_quoted = True
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            has_tok = True
+            tok_quoted = True
+            i += 1
+            continue
+        if ch == "#" and not has_tok:
+            while i < n and cmd[i] != "\n":
+                i += 1
+            continue
+        if ch in (" ", "\t", "\r"):
+            flush_tok()
+            i += 1
+            continue
+        if ch in ("\n", ";", "(", ")"):
+            flush_seg()
+            i += 1
+            continue
+        if ch == "`":
+            j = i + 1
+            while j < n and cmd[j] != "`":
+                if cmd[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                j += 1
+            if j >= n:
+                raise ValueError("unclosed backtick")
+            cur.append(cmd[i:j + 1])
+            has_tok = True
+            i = j + 1
+            continue
+        if ch == "$" and i + 2 < n and cmd[i + 1:i + 3] == "((":
+            arith_end = _match_arith(cmd, i + 2)
+            if arith_end is not None and arith_end + 1 < n and cmd[arith_end + 1] == ")":
+                cur.append(cmd[i:arith_end + 2])
+                has_tok = True
+                i = arith_end + 2
+                continue
+        if ch in ("$", "<", ">") and i + 1 < n and cmd[i + 1] == "(":
+            end = _match_paren(cmd, i + 1)
+            if end is None:
+                raise ValueError("unclosed command substitution")
+            cur.append(cmd[i:end + 1])
+            has_tok = True
+            i = end + 1
+            continue
+        if ch in ("<", ">"):
+            fd_prefix = ""
+            if has_tok and not tok_quoted:
+                cand = "".join(cur)
+                if cand.isdigit() or _NAMED_FD_RE.match(cand):
+                    fd_prefix = cand
+                    cur[:] = []
+                    has_tok = False
+                    tok_quoted = False
+            if has_tok:
+                flush_tok()
+            if cmd[i:i + 3] in ("<<-", "<<<"):
+                op = cmd[i:i + 3]
+            elif cmd[i:i + 2] in ("<<", ">>", ">&", "<&", "<>", ">|"):
+                op = cmd[i:i + 2]
+            else:
+                op = ch
+            cur_seg.append((fd_prefix + op, True))
+            i += len(op)
+            continue
+        if ch in ("&", "|"):
+            if ch == "&" and i + 1 < n and cmd[i + 1] == ">":
+                flush_tok()
+                op = "&>>" if cmd[i:i + 3] == "&>>" else "&>"
+                cur_seg.append((op, True))
+                i += len(op)
+                continue
+            flush_seg()
+            if i + 1 < n and cmd[i:i + 2] in ("&&", "||", "|&"):
+                i += 2
+            else:
+                i += 1
+            continue
+        cur.append(ch)
+        has_tok = True
+        i += 1
+
+    if in_sq or in_dq:
+        raise ValueError("unclosed quote")
+    flush_seg()
+    return segs
+
+
+def is_protected_ref(ref, cwd):
+    ref = ref.strip()
+    if ref.startswith("refs/heads/"):
+        ref = ref[len("refs/heads/"):]
+    elif ref.startswith("heads/"):
+        ref = ref[len("heads/"):]
+    elif ref.startswith("refs/remotes/"):
+        parts = ref.split("/", 3)
+        ref = parts[3] if len(parts) == 4 else ref
+    prot = protected_branches(cwd)
+    if ref in prot:
+        return True
+    if ref in ("HEAD", "@", ""):
+        br = git_branch(cwd)
+        return (br is None) or (br in prot)
+    return False
+
+
+def _resolve_dir(base, target):
+    if not base or not target or "$" in target or "`" in target:
+        return None
+    if target == "~" or target.startswith("~/"):
+        target = os.path.expanduser(target)
+    return os.path.normpath(os.path.join(base, target))
+
+
+def _check_refspec(spec, check_cwd):
+    if spec.startswith("+"):
+        return f"force refspec ({spec}) is forbidden for a worker"
+    if spec.startswith(":"):
+        return f"deleting a remote branch ({spec}) is forbidden for a worker"
+    target = spec.split(":", 1)[1] if ":" in spec else spec
+    if is_protected_ref(target, check_cwd):
+        return f"pushing to protected branch ({spec}) is forbidden for a worker"
+    return None
+
+
+def check_git(args, cwd, env_git_override=False, env_alias_override=False):
+    i = 0
+    git_cwd = cwd
+    explicit_git_dir = False
+    push_cfg_override = bool(env_git_override)
+    alias_override = bool(env_alias_override)
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            i += 1
+            break
+        if a == "-C" and i + 1 < len(args):
+            git_cwd = _resolve_dir(git_cwd, args[i + 1])
+            i += 2
+            continue
+        if a.startswith("-C") and len(a) > 2:
+            git_cwd = _resolve_dir(git_cwd, a[2:])
+            i += 1
+            continue
+        if a == "--git-dir" or a.startswith("--git-dir=") or a == "--work-tree" or a.startswith("--work-tree="):
+            explicit_git_dir = True
+            i += 2 if (a in ("--git-dir", "--work-tree") and i + 1 < len(args)) else 1
+            continue
+        if a == "--config-env" and i + 1 < len(args):
+            push_cfg_override = True
+            if args[i + 1].lower().startswith("alias."):
+                alias_override = True
+            i += 2
+            continue
+        if a.startswith("--config-env="):
+            push_cfg_override = True
+            if a[len("--config-env="):].lower().startswith("alias."):
+                alias_override = True
+            i += 1
+            continue
+        if a == "-c" and i + 1 < len(args):
+            low = args[i + 1].lower()
+            if low.startswith(("push.", "remote.", "branch.", "alias.")):
+                push_cfg_override = True
+            if low.startswith("alias."):
+                alias_override = True
+            i += 2
+            continue
+        if a.startswith("-c") and len(a) > 2:
+            low = a[2:].lower()
+            if low.startswith(("push.", "remote.", "branch.", "alias.")):
+                push_cfg_override = True
+            if low.startswith("alias."):
+                alias_override = True
+            i += 1
+            continue
+        if a in GIT_VAL_FLAGS and i + 1 < len(args):
+            i += 2
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        break
+    if i >= len(args):
+        return None
+    sub = args[i]
+    rest = args[i + 1:]
+    if alias_override:
+        return "defining a git alias on the command line is forbidden for a worker"
+    if sub == "branch":
+        for a in rest:
+            if a == "--":
+                break
+            if a in ("-d", "-D", "--delete") or (a.startswith("-") and not a.startswith("--")
+                                                 and ("d" in a[1:] or "D" in a[1:])):
+                return "deleting a branch is forbidden for a worker"
+        return None
+    if sub != "push":
+        return None
+    if push_cfg_override:
+        return "overriding git push/remote/branch config on git push is forbidden for a worker"
+
+    pos = []
+    repo_arg = None
+    has_repo_flag = False
+    j = 0
+    end_opts = False
+    while j < len(rest):
+        a = rest[j]
+        if not end_opts and a == "--":
+            end_opts = True
+            j += 1
+            continue
+        if not end_opts and a.startswith("-"):
+            if a in ("-f", "--force", "--force-with-lease", "--force-if-includes") or a.startswith("--force-with-lease="):
+                return f"force push ({a}) is forbidden for a worker"
+            if a in ("-d", "--delete"):
+                return f"deleting a remote branch ({a}) is forbidden for a worker"
+            if a in ("--all", "--branches", "--mirror", "--prune"):
+                return f"git push {a} is forbidden for a worker"
+            if a == "--repo" or a.startswith("--repo="):
+                has_repo_flag = True
+                if a == "--repo" and j + 1 < len(rest):
+                    repo_arg = rest[j + 1]
+                    j += 2
+                else:
+                    repo_arg = a.split("=", 1)[1] if "=" in a else None
+                    j += 1
+                continue
+            if a == "-o" and j + 1 < len(rest):
+                j += 2
+                continue
+            if a.startswith("-o") and len(a) > 2:
+                j += 1
+                continue
+            if not a.startswith("--"):
+                flags = a[1:]
+                if "f" in flags:
+                    return f"force push ({a}) is forbidden for a worker"
+                if "d" in flags:
+                    return f"deleting a remote branch ({a}) is forbidden for a worker"
+            if a in PUSH_VAL_FLAGS and j + 1 < len(rest):
+                j += 2
+                continue
+            j += 1
+            continue
+        pos.append(a)
+        j += 1
+
+    refspecs = pos if has_repo_flag else (pos[1:] if len(pos) >= 2 else [])
+    remote = repo_arg if has_repo_flag else (pos[0] if pos else "origin")
+    check_cwd = None if explicit_git_dir else git_cwd
+    if not refspecs:
+        if git_push_default(check_cwd) == "matching":
+            return "bare git push with push.default=matching is forbidden for a worker"
+        for cfg_spec in git_remote_push_specs(check_cwd, remote):
+            why = _check_refspec(cfg_spec, check_cwd)
+            if why:
+                return f"configured remote.{remote}.push ({cfg_spec}): {why}"
+        prot = protected_branches(check_cwd)
+        br = git_branch(check_cwd)
+        if not br or br in prot:
+            return f"pushing default or detached branch ({br or 'unknown'}) is forbidden for a worker"
+        up = git_upstream_branch(check_cwd)
+        if up in prot:
+            return f"pushing to protected upstream branch ({up}) is forbidden for a worker"
+        return None
+
+    for spec in refspecs:
+        why = _check_refspec(spec, check_cwd)
+        if why:
+            return why
+    return None
+
+
+def check_gh(args):
+    i = 0
+    words = []
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            words.extend(args[i + 1:])
+            break
+        if a in GH_VAL_FLAGS and i + 1 < len(args):
+            i += 2
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        words.append(a)
+        i += 1
+    if len(words) >= 2 and words[0] == "pr" and words[1] == "merge":
+        return "gh pr merge is forbidden for a worker"
+    if words and words[0] == "api":
+        joined = " ".join(args)
+        if re.search(r"/pulls/\d+/merge\b|mergePullRequest|enablePullRequestAutoMerge", joined):
+            return "merging a pull request via gh api is forbidden for a worker"
+    return None
+
+
+def _check_env_assign(var, val):
+    git_ov = var.startswith("GIT_CONFIG_") or var in ("GIT_DIR", "GIT_WORK_TREE")
+    low = (val or "").lower()
+    alias_ov = ((var.startswith("GIT_CONFIG_KEY_") and low.startswith("alias."))
+                or (var == "GIT_CONFIG_PARAMETERS" and "alias." in low))
+    return git_ov, alias_ov
+
+
+def _strip_wrappers(seg, cwd=None):
+    """Strip leading shell keywords, VAR=val assignments, and wrapper executables.
+    Returns (remaining_seg, env_git_override, env_alias_override, extra_cmds_to_check, effective_cwd)."""
+    env_git_override = False
+    env_alias_override = False
+    extra_cmds = []
+    eff_cwd = cwd
+    while seg:
+        changed = False
+        while seg and seg[0] in SHELL_KEYWORDS:
+            seg = seg[1:]
+            changed = True
+        while seg:
+            m = ASSIGN_RE.match(seg[0])
+            if m:
+                g_ov, a_ov = _check_env_assign(m.group(1), m.group(2))
+                env_git_override = env_git_override or g_ov
+                env_alias_override = env_alias_override or a_ov
+                seg = seg[1:]
+                changed = True
+                continue
+            break
+        if not seg:
+            return [], env_git_override, env_alias_override, extra_cmds, eff_cwd
+        exe = os.path.basename(seg[0])
+        if exe not in WRAPPER_CMDS:
+            if not changed:
+                return seg, env_git_override, env_alias_override, extra_cmds, eff_cwd
+            continue
+        seg = seg[1:]
+        if exe == "timeout":
+            while seg and seg[0].startswith("-"):
+                if seg[0] == "--":
+                    seg = seg[1:]
+                    break
+                val_flag = seg[0] in ("-k", "-s", "--kill-after", "--signal")
+                seg = seg[2 if val_flag and len(seg) >= 2 else 1:]
+            if seg:
+                seg = seg[1:]  # duration
+        elif exe == "nice":
+            while seg and seg[0].startswith("-"):
+                if seg[0] == "--":
+                    seg = seg[1:]
+                    break
+                val_flag = seg[0] in ("-n", "--adjustment")
+                seg = seg[2 if val_flag and len(seg) >= 2 else 1:]
+        elif exe == "env":
+            while seg and (seg[0].startswith("-") or ASSIGN_RE.match(seg[0])):
+                if seg[0] == "--":
+                    seg = seg[1:]
+                    break
+                m = ASSIGN_RE.match(seg[0])
+                if m:
+                    g_ov, a_ov = _check_env_assign(m.group(1), m.group(2))
+                    env_git_override = env_git_override or g_ov
+                    env_alias_override = env_alias_override or a_ov
+                    seg = seg[1:]
+                    continue
+                if seg[0] in ("-C", "--chdir") and len(seg) >= 2:
+                    eff_cwd = _resolve_dir(eff_cwd, seg[1])
+                    seg = seg[2:]
+                    continue
+                if seg[0].startswith("--chdir="):
+                    eff_cwd = _resolve_dir(eff_cwd, seg[0].split("=", 1)[1])
+                    seg = seg[1:]
+                    continue
+                if seg[0].startswith("-C") and len(seg[0]) > 2:
+                    eff_cwd = _resolve_dir(eff_cwd, seg[0][2:])
+                    seg = seg[1:]
+                    continue
+                if seg[0] in ("-S", "--split-string") and len(seg) >= 2:
+                    extra_cmds.append(seg[1])
+                    seg = seg[2:]
+                    return seg, env_git_override, env_alias_override, extra_cmds, eff_cwd
+                if seg[0].startswith("--split-string="):
+                    extra_cmds.append(seg[0].split("=", 1)[1])
+                    seg = seg[1:]
+                    return seg, env_git_override, env_alias_override, extra_cmds, eff_cwd
+                if seg[0].startswith("-S") and len(seg[0]) > 2:
+                    extra_cmds.append(seg[0][2:])
+                    seg = seg[1:]
+                    return seg, env_git_override, env_alias_override, extra_cmds, eff_cwd
+                val_flag = seg[0] in ("-u", "--unset")
+                seg = seg[2 if val_flag and len(seg) >= 2 else 1:]
+        elif exe == "sudo":
+            while seg and seg[0].startswith("-"):
+                if seg[0] == "--":
+                    seg = seg[1:]
+                    break
+                val_flag = seg[0] in ("-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U")
+                seg = seg[2 if val_flag and len(seg) >= 2 else 1:]
+        elif exe in ("stdbuf", "ionice"):
+            while seg and seg[0].startswith("-"):
+                if seg[0] == "--":
+                    seg = seg[1:]
+                    break
+                val_flag = seg[0] in ("-i", "-o", "-e", "-c", "-n", "-p", "-P", "-u")
+                seg = seg[2 if val_flag and len(seg) >= 2 else 1:]
+        else:
+            while seg and seg[0].startswith("-"):
+                if seg[0] == "--":
+                    seg = seg[1:]
+                    break
+                seg = seg[1:]
+    return seg, env_git_override, env_alias_override, extra_cmds, eff_cwd
+
+
+def _header_runs_shell(header_line, depth=0):
+    """True when a heredoc header line invokes a shell/eval interpreter on stdin."""
+    if depth > 8:
+        return True  # fail closed
+    try:
+        segs = split_segments(header_line)
+    except ValueError:
+        return True  # fail closed
+    for seg in segs:
+        seg, _, _, extra_cmds, _ = _strip_wrappers(seg)
+        if extra_cmds:
+            tail = " ".join(shlex.quote(x) for x in seg)
+            for ex in extra_cmds:
+                combined = ("env " + ex + (" " + tail if tail else "")).strip()
+                if _header_runs_shell(combined, depth + 1):
+                    return True
+            continue
+        if not seg:
+            continue
+        exe = os.path.basename(seg[0])
+        if exe in SHELL_BINS or exe == "eval":
+            return True
+    return False
+
+
+def check_command(cmd, cwd, depth=0):
+    if depth > 8:
+        return "shell command nesting too deep to verify safely"
+    if not isinstance(cmd, str) or not cmd.strip():
+        return None
+    try:
+        stripped_cmd, heredocs = split_heredocs(cmd)
+        subs = extract_substitutions(stripped_cmd)
+        segs = split_segments(stripped_cmd)
+    except ValueError as e:
+        return f"shell command could not be parsed safely ({e})"
+    for header, body, quoted in heredocs:
+        if _header_runs_shell(header):
+            why = check_command(body, cwd, depth + 1)
+            if why:
+                return why
+        if not quoted:
+            try:
+                h_subs = extract_substitutions(body, heredoc_body=True)
+            except ValueError as e:
+                return f"shell command could not be parsed safely ({e})"
+            for sub in h_subs:
+                why = check_command(sub, cwd, depth + 1)
+                if why:
+                    return why
+    for sub in subs:
+        why = check_command(sub, cwd, depth + 1)
+        if why:
+            return why
+    cur_cwd = cwd
+    for seg in segs:
+        seg, env_git_override, env_alias_override, extra_cmds, seg_cwd = _strip_wrappers(seg, cwd=cur_cwd)
+        if extra_cmds:
+            tail = " ".join(shlex.quote(x) for x in seg)
+            prefix = []
+            if env_git_override:
+                prefix.append("GIT_CONFIG_COUNT=1")
+            if env_alias_override:
+                prefix.append("GIT_CONFIG_KEY_0=alias.p")
+            env_head = " ".join(["env"] + prefix)
+            for ex in extra_cmds:
+                why = check_command((env_head + " " + ex + (" " + tail if tail else "")).strip(),
+                                    seg_cwd, depth + 1)
+                if why:
+                    return why
+            continue
+        if not seg:
+            continue
+        raw_exe = seg[0]
+        exe = os.path.basename(raw_exe)
+        if exe in ("cd", "pushd"):
+            if len(seg) >= 2 and not seg[1].startswith("-"):
+                cur_cwd = _resolve_dir(cur_cwd, seg[1])
+            else:
+                cur_cwd = None
+            continue
+        if exe == "popd":
+            cur_cwd = None
+            continue
+        if exe == "herdr" or "HERDR_BIN_PATH" in raw_exe:
+            return "running herdr is forbidden for a worker"
+        if exe == "eval" and len(seg) >= 2:
+            why = check_command(" ".join(seg[1:]), seg_cwd, depth + 1)
+            if why:
+                return why
+            continue
+        if exe == "xargs":
+            rest = seg[1:]
+            k = 0
+            while k < len(rest) and rest[k].startswith("-"):
+                vf = rest[k] in ("-I", "-L", "-n", "-P", "-d", "-E", "-s", "-a")
+                k += 2 if vf and k + 1 < len(rest) else 1
+            if k < len(rest):
+                target_seg = rest[k:]
+                t_exe = os.path.basename(target_seg[0])
+                if t_exe == "git" and "push" in target_seg[1:]:
+                    return "git push via xargs cannot be verified safely and is forbidden for a worker"
+                why = check_command(" ".join(shlex.quote(x) for x in target_seg), seg_cwd, depth + 1)
+                if why:
+                    return why
+            continue
+        if exe in SHELL_BINS:
+            k = 1
+            while k < len(seg):
+                tok = seg[k]
+                if tok == "--":
+                    break
+                if tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]):
+                    nxt = k + 1
+                    if nxt < len(seg) and seg[nxt] == "--":
+                        nxt += 1
+                    if nxt < len(seg):
+                        why = check_command(seg[nxt], seg_cwd, depth + 1)
+                        if why:
+                            return why
+                    break
+                k += 1
+            continue
+        if exe == "git":
+            why = check_git(seg[1:], seg_cwd, env_git_override=env_git_override,
+                            env_alias_override=env_alias_override)
+            if why:
+                return why
+        if exe == "gh":
+            why = check_gh(seg[1:])
+            if why:
+                return why
+    return None
+
+
+def main():
+    raw = sys.stdin.buffer.read()
+    if not raw.strip():
+        return
+    try:
+        payload = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        deny("preToolUse payload could not be parsed as JSON")
+        return
+    if not isinstance(payload, dict):
+        deny("preToolUse payload is not a JSON object")
+        return
+    tool = str(payload.get("toolName") or payload.get("tool_name") or "").lower()
+    if tool not in SHELL_TOOLS:
+        return
+    args = payload.get("toolArgs")
+    if args is None:
+        args = payload.get("tool_input")
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            deny("shell tool arguments could not be parsed as JSON")
+            return
+    if not isinstance(args, dict):
+        deny("shell tool arguments are not a JSON object")
+        return
+    if tool == "write_bash":
+        cmd = None
+        for key in ("input", "text", "data", "command"):
+            if key in args:
+                cmd = args.get(key)
+                break
+    else:
+        cmd = args.get("command")
+    if not isinstance(cmd, str):
+        deny("shell tool call holds no verifiable string command")
+        return
+    cwd = payload.get("cwd") or os.getcwd()
+    why = check_command(cmd, cwd)
+    if why:
+        deny(why)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        deny(f"copilot-guard internal error ({type(e).__name__})")

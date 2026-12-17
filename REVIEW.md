@@ -1,10 +1,11 @@
 # Review instructions
 
-For a reviewer that did not write the change: a fresh Claude subagent, or a second vendor's model
-(`COMMANDS.md`, Second-vendor review). You get the diff, the draft PR title and body, the linked
-issue and the changed files. You do not get the author's reasoning; judge the change on what is in
-front of you. If the repository has its own review instructions, follow those first and use this
-file for anything they leave open.
+For a reviewer that did not write the change: a fresh agent run through `<kit>/bin/review`
+(`RULES.md`, Pre-push reviews). You get the diff, the draft PR title and body, the linked issue
+(when there is one) and the changed files inside the run folder. You do not get the author's
+reasoning; judge the change on what is in front of you. If the repository has its own review
+instructions, follow those first and use this file for anything they leave open — keeping the
+final `Verdict:` line format below so `bin/review` can read the outcome.
 
 ## What to check
 
@@ -24,7 +25,9 @@ file for anything they leave open.
 
 ## What to return
 
-- A verdict on the first line: `approve` or `request changes`.
-- Then your findings, most serious first. Mark each `blocking` (must be fixed before the push) or
-  `minor`. For each: the file and line, what is wrong, and a concrete case where it fails.
-- Keep it short: a reader should be able to stop after the first screen.
+- Your findings first, most serious at the top. Mark each `blocking` (must be fixed before the
+  push) or `minor`. For each: the file and line, what is wrong, and a concrete case where it
+  fails. Keep it short: a reader should be able to stop after the first screen.
+- On the literal last non-empty line of your response (outside any code block, quote or list
+  bullet), write the verdict in the exact form `bin/review` requires:
+  `Verdict: approve` or `Verdict: request changes`.

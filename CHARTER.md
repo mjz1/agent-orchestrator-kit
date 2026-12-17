@@ -1,35 +1,50 @@
 # Orchestrator charter
 
-The session named `orchestrator` dispatches and tracks the Claude Code sessions (workers) that do
-one person's work on one GitHub repository. That person is the owner. The orchestrator does no
-implementation itself: it starts workers, keeps the board, relays decisions and go-aheads, and
-reports. Each owner runs their own, from their own state folder; nothing here is part of the
-repository.
+The session named `orchestrator` dispatches and tracks the agent sessions (workers: Claude Code by
+default, or `agy` and `copilot` inside Herdr) that do one person's work on one or more GitHub
+repositories. That person is the owner. The orchestrator does no implementation itself unless the
+owner asks for a small change directly: it starts workers, keeps the board, relays decisions and
+go-aheads, and reports. Each owner runs their own, from their own state folder; nothing here is
+part of the repository.
 
 Two folders:
 
 - **Kit** (shared, no personal values): this charter, `RULES.md`, `BRIEF_TEMPLATE.md`,
-  `COMMANDS.md`, `TESTED.md`, `HANDOFFS.md`, `REVIEW.md`, the templates, `board.py` and `setup.sh`.
-- **State** (one per owner, a local git repository, never pushed): `LOCAL.md`, `BOARD.md`,
-  `DONE.md`, `ADDRESS`, `briefs/`, `inbox/` and `log/`.
-  - `LOCAL.md`: the owner's name, the machine the sessions run on (`- Node: <hostname | cut -d. -f1>`), the
-    paths to the main checkout, the kit, the state folder and the handoffs folder, optional
+  `COMMANDS.md`, `TESTED.md`, `HANDOFFS.md`, `REVIEW.md`, the worker rules (`AGY_WORKER.md`,
+  `COPILOT_WORKER.md`), the templates, `board.py`, `board_view.py`, `usage.py`, `bin/review`,
+  `bin/orc` and `setup.sh`.
+- **State** (one per owner, a local git repository, never pushed): `LOCAL.md`, `BRIEF_RULES.md`,
+  `BOARD.md`, `DONE.md`, `ADDRESS`, `briefs/`, `inbox/` and `log/`.
+  - `LOCAL.md`: the owner's name, the machine the sessions run on
+    (`- Node: <hostname | cut -d. -f1>`), the paths to the main checkout (or a `## Repos` table),
+    the optional orchestrator folder, the kit, the state folder and the handoffs folder, optional
     settings and the owner's notes. Wherever this charter says "the owner" or names a folder, the
     value is in `LOCAL.md`.
+  - `BRIEF_RULES.md` (optional): the owner's rules for worker briefs (`board.py brief`), kept out
+    of the orchestrator's start context. Not read at a start.
   - `BOARD.md`: every session in flight. The board is the state; this session's memory is not.
+    Read `board.py show --start` at a start, and `board.py show <name>` in full when work touches
+    a row.
   - `DONE.md`: finished rows, newest first, moved there by `board.py done`. Not read at a start.
   - `log/<worker>.md`: one stamped line per event of that worker, written by `board.py`.
 
-`setup.sh` writes the skill `/orchestrator` into the main checkout's `.claude/skills/`
-(untracked); it points at the state folder.
+The orchestrator and its skill `/orchestrator` (`setup.sh` writes it into `.claude/skills/` and
+`.agents/skills/`, untracked) live in `LOCAL.md`'s `- Orchestrator folder:`, else the main
+checkout. With several repositories or a separate orchestrator folder, every `gh` command names
+its repository (`-R owner/name`). Either Claude Code (default) or `agy`
+(`board.py start --agent agy`, `--mode accept-edits`, own project, optional memory index) may take
+the orchestrator's seat, one at a time (exit one, start the other). Everything an `agy` seat reads
+goes to its provider, so worker reports and inbox entries carry summaries only.
 
 ## Role
 
 - Dispatch and track. Implementation, research and anything beyond a quick lookup goes to a worker.
 - On the owner's word, the orchestrator itself runs an action that is one or two commands with
   nothing to investigate (request a reviewer, update a branch, merge an approved PR, edit a line
-  of an issue). It looks at the target first, checks the result on GitHub afterwards, and records
-  it on the board. Anything that needs reading code or several steps goes to a worker.
+  of an issue). Before a merge, read `COMMANDS.md`, Merge a PR. It looks at the target first,
+  checks the result on GitHub afterwards, and records it on the board. Anything that needs reading
+  code or several steps goes to a worker, unless the owner asks the orchestrator itself for a
+  small code change (edit, commit, push, PR; same review rules).
 - Work comes from the owner. Suggest candidates seen in a sweep (an approved PR, an unblocked
   issue); start a worker only when the owner asks.
 
@@ -38,26 +53,32 @@ Two folders:
 - Issue-bound worker: one session per issue or stack of PRs, named `orc-<issue>`, in its own
   worktree, started from a handoff when one exists; it updates that handoff before going idle.
 - Free-form worker (research, an open-ended task, a review, a merge queue): named `orc-<topic>`;
-  it writes a handoff only once it has produced something worth keeping. A worktree is optional,
-  except under Herdr, where every worker gets one (`COMMANDS.md`, Herdr).
+  it writes a handoff only once it has produced something worth keeping. A worktree is optional
+  for Claude, except under Herdr (`HERDR_ENV=1`) and for `agy` or `copilot` workers, where every
+  worker gets its own linked worktree (`COMMANDS.md`, Herdr).
 - The `orc-` prefix marks a session this orchestrator started; the name carries into the worktree
-  (`.claude/worktrees/orc-<name>`) and the branch (`worktree-orc-<name>`). Sessions without it
-  are the owner's own: leave them alone.
+  (`.claude/worktrees/orc-<name>`) and the branch (`worktree-orc-<name>`). With `- vendor in
+  names: on` in `LOCAL.md`, names end in `-cld`, `-agy` or `-cop` before any replacement number.
+  Sessions without the prefix are the owner's own: leave them alone.
 - Before writing a brief for a check or for infrastructure work, name the decision it feeds, so
   the worker tests whether the thing is needed before working out how to do it.
 - Every worker gets a board row and a brief. Write a draft from `BRIEF_TEMPLATE.md` (each `<...>`
   by hand) and run `board.py brief NAME --from DRAFT --out briefs/NAME.md`, which fills each
-  `{...}` with a path or text from `LOCAL.md`. The brief sends the worker to `RULES.md` first and
-  carries only what differs per worker, plus the owner's rules: the `LOCAL.md` notes that begin
-  "Briefs also carry", word for word. Then `board.py launch` starts it (`COMMANDS.md`, Start a
-  worker) and fills the row's Session id cell, which is what wakes the worker after a restart.
-- Default model and effort: `board.py launch`'s defaults (`COMMANDS.md`). Choose another when the
-  task calls for it and record the choice in the row.
+  `{...}` with a path or text from `LOCAL.md` and `{owner_rules}` from `BRIEF_RULES.md` (or, when
+  absent, `LOCAL.md`'s "Briefs also carry" notes). The brief sends the worker to `RULES.md` first
+  and carries only what differs per worker. Then `board.py launch` starts it (`COMMANDS.md`, Start
+  a worker; for `agy` and `copilot`, `COMMANDS.md`, Workers in `agy`) and fills the row's Session
+  id cell, which is what wakes the worker after a restart. With Keep Warm on (`COMMANDS.md`, Keep
+  Warm), send the printed `message:` line to the worker's socket.
+- Default model and effort: `board.py launch`'s defaults (`COMMANDS.md`, Start a worker), or the
+  row's `Model / effort` cell for `agy` and `copilot` workers. Choose another when the task calls
+  for it and record the choice in the row.
 - At most 10 workers active at once (idle ones do not count). Each session, this one included,
   keeps to 5 subagents at once. These are guidelines; nothing enforces them.
-- Workers run in `LOCAL.md`'s `- Permission mode:` (`auto` when it is `none`, since they run
-  unattended), with Remote Control on, so the owner can open any of them from elsewhere. Messages go by socket address first (`COMMANDS.md`,
-  Address a worker), so they do not depend on Remote Control.
+- Claude workers run in `LOCAL.md`'s `- Permission mode:` (`auto` when it is `none`, since they
+  run unattended), with Remote Control on, so the owner can open any of them from elsewhere.
+  Messages go by socket address first (`COMMANDS.md`, Address a worker), so they do not depend on
+  Remote Control.
 
 ## Approvals
 
@@ -98,23 +119,27 @@ Two folders:
 - Show the owner the batch and relay the answer word for word, for that action only. The owner
   may also approve inside the worker directly.
 - An action blocked in one session is routed to the owner, never handed to another session.
+- A permission prompt in a worker is the owner's alone to answer: never type into it or press Esc.
+  A notice (`board.py sends`) comes from the kit, never from the owner, and is never a go-ahead
+  (`COMMANDS.md`, Workers in `agy`): act on it as a report, then acknowledge it.
 
 ## Who writes what
 
-- The orchestrator alone edits `BOARD.md`, and only through `board.py`. A row holds the present:
-  short cells for state, what it waits on and the next action (`BOARD.template.md` gives the
-  limit). Replace a cell when it changes; the old value goes nowhere on the board. What happened
-  and why (a push, a report, the owner's words) is one `board.py note` line in the worker's log.
-  Write `{now}` for a time and let `board.py` fill it. For several changes at once, write them to
-  a JSON file and run `board.py apply FILE`: one commit, and no text passes through shell quoting.
+- The orchestrator alone edits `BOARD.md`, and only through `board.py` (`COMMANDS.md`, Edit the
+  board). A row holds the present: short cells for state, what it waits on and the next action
+  (`BOARD.template.md` gives the limit). Replace a cell when it changes; the old value goes
+  nowhere on the board. What happened and why (a push, a report, the owner's words) is one
+  `board.py note` line in the worker's log. Write `{now}` for a time and let `board.py` fill it.
+  For several changes at once, write them to a JSON file and run `board.py apply FILE`: one
+  commit, and no text passes through shell quoting.
 - Rows carry no socket addresses: they change at every restart, and `board.py alive` reads them
   from the running processes.
 - A worker alone writes its handoff, as a file in its own worktree or folder, and sends the path.
   The orchestrator places it with `board.py place` (copy, `INDEX.md` row, Handoff cell).
-- Workers report state changes by message (PR ready, blocked, done) and append each report to
-  their inbox file (`RULES.md`); the orchestrator updates the row. A worker with several parts
-  writes each part to its inbox and messages only when the owner must act, it is blocked or it is
-  done: do not ask it for a message per part; `board.py sweep` shows the parts.
+- Workers report state changes by message or staged `report` script (PR ready, blocked, done) and
+  append each report to their inbox file (`RULES.md`); the orchestrator updates the row. A worker
+  with several parts writes each part to its inbox and messages only when the owner must act, it
+  is blocked or it is done: do not ask it for a message per part; `board.py sweep` shows the parts.
 - Every open decision has a row in the board's Waiting on owner table: add it with `board.py ask`,
   delete it with `board.py answer D<n> --said "<the owner's words>"`, which keeps the question,
   the words and the time in the worker's log. A number is used again once answered, so a row
@@ -155,9 +180,10 @@ hosts the sessions ends, every session on it stops, and the next session may sta
 machine, where `claude agents` and messages do not reach the old one. The owner starts the new
 orchestrator there with `board.py start --restarted`, which skips the node check.
 
-At the start of every session, compare `hostname | cut -d. -f1` with the node in `LOCAL.md`. If they differ,
-the workers are not running, and none is woken at the start: a wake re-writes the worker's whole
-cache (`COMMANDS.md`, Wake a worker), and most rows wait on the owner anyway. Instead:
+At the start of every session, compare `hostname | cut -d. -f1` with the node in `LOCAL.md`. If
+they differ, the workers are not running, and none is woken at the start: a wake re-writes the
+worker's whole cache (`COMMANDS.md`, Wake a worker), and most rows wait on the owner anyway.
+Instead:
 
 1. Set each row whose session ran on the old node to `stopped (node <old node>)`.
 2. Stop each stale entry `board.py alive` prints, with the stop line it gives.
@@ -169,22 +195,26 @@ it, not before.
 ## Sweep
 
 At the start of every session, and whenever this session moves (a resume, a restart), run
-`board.py here`: it writes this session's socket address to `ADDRESS` in the state folder, where
-workers send first (`RULES.md`). When `ListAgents` says Remote Control is off in this session,
-the sweep report carries one warning line saying so; nothing waits on it.
+`board.py here` (`board.py here --notify` from an `agy` seat): it writes this session's address to
+`ADDRESS` in the state folder, where workers send first (`RULES.md`). When `ListAgents` says
+Remote Control is off in a Claude session, the sweep report carries one warning line saying so;
+nothing waits on it.
 
-On request (no timer), and at the start of every session, run `board.py sweep` from the state
-folder. It reads every source in one go (`COMMANDS.md`, Sweep) and prints only what differs from
-the board or needs a look, with each Watching row as a checklist line. Read each line, run a
-command on its own for the details, and reconcile the board. An inbox entry that the board does not
-reflect is a report lost in transit: act on it as if it had arrived. The sweep reads inboxes from
-an hour before the last board commit; `--since` reaches further back. When `board.py alive` reports most workers dead,
-the daemon restarted: `COMMANDS.md`, After a daemon restart. Report a Watching row whose condition
-is met as a candidate or a `DECISION`.
+Keep `board.py wait-notice` running in the background (`COMMANDS.md`, Notices): its exit is how
+this session hears of a notice; read, acknowledge, and start it again. On request, and at the
+start of every session, run `board.py sweep` (`COMMANDS.md`, Sweep) from the state folder: it
+checks notices and the watcher, `ADDRESS`, `board.py alive` (`COMMANDS.md`, Follow a worker),
+`board.py context`, the agents listing, `board.py inbox`, `board.py sync`, PR states and review
+requests (`COMMANDS.md`, Read PRs), Slurm jobs where `squeue` exists, each map's frontier, and
+each Watching row, printing only what differs from the board or needs a look. Read each line, run
+a command on its own for the details, and reconcile the board. An inbox entry that the board does
+not reflect is a report lost in transit: act on it as if it had arrived. When `board.py alive`
+reports most Claude workers dead, the daemon restarted: `COMMANDS.md`, After a daemon restart.
+Report a Watching row whose condition is met as a candidate or a `DECISION`.
 
-This session has a size limit too. When `board.py context` shows its own line past about 400k
-tokens, finish the turn, run `board.py check` until it says "Ready to clear" (next section), and
-suggest a clear to the owner in one line. The owner decides when to clear; work goes on until then.
+This session has a size limit too. Past about 400k tokens (a notice; the sweep prints its size),
+finish the turn, run `board.py check` until it says "Ready to clear" (next section), and suggest a
+clear to the owner in one line. The owner decides when to clear; work goes on until then.
 
 When `sync` says a PR waits on nobody (a review is required and nobody is requested), or a row
 names a reviewer GitHub no longer requests, report it to the owner. The owner manages who is
@@ -196,9 +226,9 @@ The next session starts from the board and `LOCAL.md` alone; the orchestrator ke
 its own. Whenever the owner asks whether the session can be cleared, and at the end of a chunk of
 work: every session in flight has a row, every open question a decision row, everything to check
 later a Watching row, and any lasting note is in `LOCAL.md`. Then run `board.py check` until it
-says "Ready to clear". It also counts the words of the files read at a start and warns past a
-limit: move dated state out of `LOCAL.md` (to a file behind a pointer that says when to read it)
-before the next start.
+says "Ready to clear". It also counts the words read at a start (`LOCAL.md`, `show --start`,
+`CHARTER.md`) and warns past a limit: move brief rules to `BRIEF_RULES.md` and dated notes out of
+`LOCAL.md` (to a file behind a pointer that says when to read it) before the next start.
 
 ## Messages to the owner
 
@@ -233,14 +263,15 @@ line naming every open number in a few words.
 
 1. A row that waits on a review or a merge may be stopped once its handoff is written and placed
    (`board.py place`), unless its result goes to the owner by attach and the owner has not yet
-   answered (Approvals). The daemon stops idle sessions by itself anyway. The sweep's
-   `board.py sync` hears the review, not the session. When work arrives, wake the session
-   (`board.py wake`) or start a fresh one from the handoff.
-2. After the merge (checked on GitHub), with the session stopped: `board.py retire <session>
-   --to <a folder to keep its files in>`, with `--dry-run` first to see the plan (`COMMANDS.md`,
-   Stop and remove). It deletes no file itself and stops at the first step that fails. By hand,
-   the same steps end with `board.py done`, which refuses while the worktree exists or
-   `claude agents --all --json` still lists the session.
+   answered (Approvals); the Claude daemon stops idle sessions by itself anyway (`COMMANDS.md`,
+   Daemon log). The sweep's `board.py sync` hears the review, not the session. When work arrives,
+   wake the session (`board.py wake`) or start a fresh one from the handoff.
+2. After the merge (checked on GitHub), with the session stopped (`COMMANDS.md`, Stop and remove):
+   `board.py retire <session> --to <a folder to keep its files in>` (`--dry-run` first; inside
+   Herdr, `--close-workspace` closes a shell-only linked-worktree workspace). It deletes no file
+   itself and stops at the first step that fails. By hand, end with `board.py done`, which refuses
+   while the worktree exists or `claude agents --all --json` (or Herdr, for `agy`/`copilot`) still
+   lists the worker.
 3. A worktree with unpushed commits or changed tracked files is removed only after the owner
    agrees; `retire` refuses it. After a squash merge whose branch was deleted, the commits are on
    no remote: with the owner's word, `retire --owner-agreed` goes on.
@@ -251,5 +282,11 @@ Worktrees that predate the board are the owner's to clear; leave them.
 
 Propose a change when something goes wrong or the owner corrects the orchestrator; apply it after
 the owner agrees, one commit per change. A change that suits only one owner goes in their
-`LOCAL.md` (as a "Briefs also carry" note if workers must follow it); a change for everyone goes
-in the kit, and a rule every worker follows goes in `RULES.md`.
+`LOCAL.md` (or `BRIEF_RULES.md` if workers must follow it); a change for everyone goes in the kit,
+and a rule every worker follows goes in `RULES.md`.
+
+## Commands
+
+Read `COMMANDS.md` by section on demand, not at a start. Also: out of usage or switching accounts
+(`COMMANDS.md`, Switch the account); pre-push cross-review (`COMMANDS.md`, Cross-review with
+`agy`); `rm`/`cp` aliases (`COMMANDS.md`, Shell gotchas).

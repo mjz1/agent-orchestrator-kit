@@ -98,8 +98,10 @@ class BoardCase(unittest.TestCase):
         self.tmp.cleanup()
 
     def run_board(self, *args, ok=True, env=None):
+        base = {k: v for k, v in os.environ.items()
+                if k not in ("ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_ROOT_CONVERSATION_ID")}
         r = subprocess.run([sys.executable, str(BOARD_PY), *args], cwd=self.state, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           universal_newlines=True, env={**os.environ, **(env or {})})
+                           universal_newlines=True, env={**base, **(env or {})})
         if ok:
             self.assertEqual(r.returncode, 0, r.stderr)
         return r
@@ -121,18 +123,17 @@ class TestLocalValuesAndCells(BoardCase):
 
     def test_start_refuses_flags_it_would_drop(self):
         r = self.run_board("start", "--permission-mode", "manual", ok=False)
-        self.assertIn("start [--dry-run] [--restarted]: model, effort and permission mode come from "
-                      "LOCAL.md", r.stderr)
+        self.assertIn("permission mode comes from LOCAL.md", r.stderr)
 
-    def test_a_worktree_path_needs_no_backticks(self):
+    def test_worktree_path_reads_the_first_backticked_path(self):
         sys.path.insert(0, str(KIT))
         import board
-        for cell in ("`.claude/worktrees/orc-12`, branch worktree-orc-12",
-                     ".claude/worktrees/orc-12 (branch worktree-orc-12)"):
-            self.assertEqual(board.worktree_path("/c", {"worktree": cell}), "/c/.claude/worktrees/orc-12", cell)
-        self.assertEqual(board.worktree_path("/c", {"worktree": "none"}), "/c")
-        # A path with a space, in backticks.
-        self.assertEqual(board.worktree_path("/c", {"worktree": "`/jobs/my task/`"}), "/jobs/my task")
+        self.assertEqual(
+            board.worktree_path("/c", {"worktree": "`.claude/worktrees/orc-12`, branch worktree-orc-12"}),
+            "/c/.claude/worktrees/orc-12",
+        )
+        # Unbackticked branch names with slashes do not masquerade as folders.
+        self.assertEqual(board.worktree_path("/c", {"worktree": "none; branch feat/x"}), "/c")
 
 
 class TestSessionId(BoardCase):
@@ -353,8 +354,8 @@ class TestContext(BoardCase):
         self.assertRegex(out, r"orc-7 +no +500,000 +13:00 +29  past 400k")
         self.assertRegex(out, r"orc-notes +no +no session id")
         self.assertRegex(out, r"\(this orchestrator\) +yes +120,000 +13:29 +1\n")
-        self.assertIn("Orchestrator session 99999999: found by the newest transcript of the main "
-                      "checkout's project folder", out)
+        self.assertIn("Orchestrator session 99999999: found by the newest transcript of the "
+                      "orchestrator folder's project folder", out)
 
     def test_orchestrator_by_the_address_socket(self):
         (self.state / "ADDRESS").write_text("uds:/tmp/socks/4242.sock\n\nwritten by board.py here\n")
@@ -465,7 +466,7 @@ class TestBrief(BoardCase):
         self.assertIn("/jobs/x/INBOX_orc-notes.md", inbox("orc-notes", "--in", "/jobs/x/"))
         r = self.run_board("brief", "orc-notes", "--in", "/jobs/x/", "--from", str(self.draft))
         self.assertIn("warning: the sweep reads that inbox only when orc-notes's row names the "
-                      "folder: board.py row orc-notes worktree=/jobs/x/", r.stderr)
+                      "folder: board.py row orc-notes 'worktree=`/jobs/x/`'", r.stderr)
         self.assertIn(f"{self.state.resolve()}/inbox/orc-notes.md", inbox("orc-notes"))
         self.assertIn(f"{self.state.resolve()}/inbox/orc-new.md", inbox("orc-new"))
 
@@ -500,6 +501,64 @@ class TestBrief(BoardCase):
         self.assertIn("A job past this size is asked for each time", steps)
         rules = " ".join((KIT / "RULES.md").read_text().split())
         self.assertIn("merges, deletions, and jobs beyond the size the brief states", rules)
+
+    def test_brief_rules_file_overrides_local_and_warns_on_leftover_local_notes(self):
+        (self.state / "BRIEF_RULES.md").write_text(
+            "# Brief rules\n\n"
+            "Copied into every worker's brief; not read at orchestrator start.\n\n"
+            "- shell: `rm` is aliased; use `\\rm -f`.\n"
+            "- Briefs also carry, Owner 2026-11-18: every post gets a pass\n"
+            "  first (plain sentences).\n"
+            "- review cadence:\n"
+            "  | Push | Claude | agy |\n"
+            "  |---|---|---|\n"
+            "  | First | yes | yes |\n"
+            "  - sub-rule one\n"
+            "    wrapped sub-rule\n"
+            "\n"
+            "  second paragraph under same rule\n"
+            "- Briefs also carry-over rule stays intact.\n"
+            "\n"
+            "## Ignored heading\n"
+            "Plain prose outside bullets is ignored.\n"
+        )
+        r = self.run_board("brief", "orc-7", "--from", str(self.draft))
+        self.assertIn("Warning: BRIEF_RULES.md exists, so 3 'Briefs also carry' note(s) in LOCAL.md "
+                      "were ignored; move them to BRIEF_RULES.md.", r.stderr)
+        self.assertIn(
+            "- **Owner's rules**:\n"
+            "  - shell: `rm` is aliased; use `\\rm -f`.\n"
+            "  - Owner 2026-11-18: every post gets a pass\n"
+            "    first (plain sentences).\n"
+            "  - review cadence:\n"
+            "    | Push | Claude | agy |\n"
+            "    |---|---|---|\n"
+            "    | First | yes | yes |\n"
+            "    - sub-rule one\n"
+            "      wrapped sub-rule\n"
+            "\n"
+            "    second paragraph under same rule\n"
+            "  - Briefs also carry-over rule stays intact.\n"
+            "- **For this worker only**: none\n",
+            r.stdout,
+        )
+        self.assertNotIn("Plain prose outside bullets", r.stdout)
+        no_rules_draft = self.root / "no_rules.md"
+        no_rules_draft.write_text("# Brief: {name}\n\nOwner: {owner_name}\n")
+        r_no_rules = self.run_board("brief", "orc-7", "--from", str(no_rules_draft))
+        self.assertEqual(r_no_rules.stderr, "")
+        saved_rules = (self.state / "BRIEF_RULES.md").read_text()
+        (self.state / "BRIEF_RULES.md").write_text("# Brief rules\n\nNothing yet.\n")
+        r = self.run_board("brief", "orc-7", "--from", str(self.draft))
+        self.assertIn("- **Owner's rules**:\n  - none\n", r.stdout)
+        (self.state / "BRIEF_RULES.md").write_text(saved_rules)
+        clean_local = "\n".join(l for l in (self.state / "LOCAL.md").read_text().splitlines()
+                                if not l.startswith("- Briefs also carry") and not l.startswith("  "))
+        (self.state / "LOCAL.md").write_text(clean_local + "\n")
+        r = self.run_board("brief", "orc-7", "--from", str(KIT / "BRIEF_TEMPLATE.md"))
+        self.assertNotIn("left as written", r.stderr)
+        self.assertNotIn("BRIEF_RULES.md exists", r.stderr)
+        self.assertIn("  - shell: `rm` is aliased; use `\\rm -f`.\n", r.stdout)
 
 
 # claude for launch: sessions in a JSON file, transcripts under $BOARD_PROJECTS, each call
@@ -558,7 +617,7 @@ elif args[:2] == ["pane", "process-info"] and "panes" in st:
 """
 
 
-class TestLaunch(BoardCase):
+class LaunchCase(BoardCase):
     def setUp(self):
         super().setUp()
         self.checkout = self.root / "checkout"
@@ -611,6 +670,7 @@ class TestLaunch(BoardCase):
             os.symlink(str(cwd), str(d / "cwd"))
         (self.root / "socks" / f"{pid}.sock").write_text("")
 
+class TestLaunch(LaunchCase):
     def test_w_launch_records_the_id_and_prints_the_message(self):
         self.process(500, tasks=SID_T)  # the new session's process, found by its id
         r, calls = self.launch("orc-7", "-w", "--model", "claude-haiku-5-5", "--effort", "low")
@@ -840,6 +900,102 @@ class TestLaunch(BoardCase):
         r, _ = self.launch("orc-7-2", "--in", str(self.jobdir), env={"HERDR_ENV": "1"})
         self.assertIn(f"herdr: {self.jobdir} is in no linked worktree, so no workspace", r.stdout)
         self.assertEqual(self.herdr_calls(), [])
+
+    def test_strict_mcp_config_is_off_by_default_and_passed_when_on(self):
+        dry, _ = self.launch("orc-7", "-w", "--dry-run")
+        self.assertNotIn("--strict-mcp-config", dry.stdout)
+        with open(str(self.state / "LOCAL.md"), "a") as fh:
+            fh.write("- strict MCP config: off\n")
+        git(self.state, "commit", "-qam", "strict mcp off")
+        dry, _ = self.launch("orc-7", "-w", "--dry-run")
+        self.assertNotIn("--strict-mcp-config", dry.stdout)
+        local = (self.state / "LOCAL.md").read_text().replace("- strict MCP config: off", "- strict MCP config: on")
+        (self.state / "LOCAL.md").write_text(local)
+        git(self.state, "commit", "-qam", "strict mcp on")
+        dry, _ = self.launch("orc-7", "-w", "--dry-run")
+        self.assertIn("--remote-control orc-7 --strict-mcp-config '/keepwarm 8h'", dry.stdout)
+        dry_no_kw, _ = self.launch("orc-7-2", "--in", str(self.jobdir), "--no-keepwarm", "--dry-run")
+        self.assertIn("--remote-control orc-7-2 --strict-mcp-config ", dry_no_kw.stdout)
+        self.process(500, tasks=SID_T)
+        _, calls = self.launch("orc-7", "-w")
+        started = [c for c in calls if c["args"][0] != "agents"]
+        self.assertEqual(started[0]["args"], ["--bg", "-n", "orc-7", "-w", "orc-7", "--model",
+                                              "claude-opus-5-5", "--effort", "medium", "--permission-mode", "auto",
+                                              "--remote-control", "orc-7", "--strict-mcp-config",
+                                              "/keepwarm 8h"])
+
+
+class TestLaunchVendorNames(LaunchCase):
+    SID = "463f7702-27ff-4926-9fef-77f839bc1f36"
+
+    def names_on(self, value="on"):
+        with open(str(self.state / "LOCAL.md"), "a") as fh:
+            fh.write(f"- vendor in names: {value}\n")
+
+    def refused(self, *args):
+        r, calls = self.launch(*args, ok=False)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual(calls, [], "nothing runs before the name is checked")
+        return r.stderr.strip()
+
+    def test_on_an_unknown_vendor_is_refused_before_the_name(self):
+        self.names_on()
+        self.run_board("row", "orc-9-agy", "model=gemini-4-neon high")
+        err = self.refused("orc-9-agy", "-w", "--dry-run")
+        self.assertNotIn("suffix", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_off_any_name_launches_as_before(self):
+        self.run_board("row", "orc-9-agy", "model=Opus / medium")
+        for value in (None, "off"):
+            if value:
+                self.names_on(value)
+            for name in ("orc-7", "orc-9-agy"):
+                r, _ = self.launch(name, "-w", "--dry-run")
+                self.assertIn("dry run, nothing started", r.stdout)
+
+    def test_on_a_name_without_the_suffix_is_refused_with_the_name_to_use(self):
+        self.names_on()
+        err = self.refused("orc-7", "-w", "--dry-run")
+        self.assertEqual(err.count("\n"), 0, err)
+        self.assertIn("orc-7 does not end in -cld, the claude suffix", err)
+        self.assertIn("launch it as orc-7-cld,", err)
+
+    def test_on_the_other_vendors_suffix_is_refused_and_swapped(self):
+        self.names_on()
+        self.run_board("row", "orc-9-agy-2", "model=Opus / medium", f"id={self.SID}")
+        err = self.refused("orc-9-agy-2", "-w", "--dry-run")
+        self.assertIn("launch it as orc-9-cld-2,", err)
+        self.run_board("row", "orc-7", f"id={self.SID}")
+        err = self.refused("orc-9-agy-2", "--in", str(self.wt), "--row", "orc-7", "--dry-run")
+        self.assertIn("launch it as orc-9-cld-2,", err)
+
+    def test_on_the_suffix_and_a_replacement_number_launch(self):
+        self.names_on()
+        self.run_board("row", "orc-9-cld", "model=Opus / medium")
+        for name, extra in (("orc-9-cld", ["-w"]), ("orc-9-cld-2", ["--in", str(self.wt)]),
+                            ("orc-9-cld-3", ["--in", str(self.wt), "--row", "orc-9-cld"])):
+            r, _ = self.launch(name, *extra, "--dry-run")
+            self.assertIn("row orc-9-cld;", r.stdout)
+
+    def test_on_a_replacement_on_an_older_row_keeps_its_naming(self):
+        self.names_on()
+        err = self.refused("orc-7-2", "--in", str(self.wt), "--row", "orc-7", "--dry-run")
+        self.assertIn("launch it as orc-7-cld-2, with its row named orc-7-cld or --row ROW.", err)
+        for bad in ("-", "n/a", "pending", "20261208"):
+            self.run_board("row", "orc-7", f"id={bad}")
+            self.refused("orc-7-2", "--in", str(self.wt), "--row", "orc-7", "--dry-run")
+        self.run_board("row", "orc-7", f"id={self.SID}")
+        for name, row in (("orc-7-2", "orc-7"), ("orc-7-3", "`orc-7`"), ("orc-7", "orc-7")):
+            r, _ = self.launch(name, "--in", str(self.wt), "--row", row, "--dry-run")
+            self.assertIn(f"row {row}; brief", r.stdout)
+        self.assertIn("launch it as orc-7-cld-2,", self.refused("orc-7-2", "--in", str(self.wt), "--dry-run"))
+        self.run_board("row", "orc-9-cld", "model=Opus / medium", f"id={self.SID}")
+        err = self.refused("orc-9-2", "--in", str(self.wt), "--row", "orc-9-cld", "--dry-run")
+        self.assertIn("launch it as orc-9-cld-2, with its row named orc-9-cld or", err)
+        err = self.refused("orc-other", "--in", str(self.wt), "--row", "orc-7", "--dry-run")
+        self.assertIn("launch it as orc-other-cld, with its row named orc-other-cld", err)
 
 
 # claude for wake: `--bg --resume` appends to the session's transcript what st["mode"] says: a
@@ -1476,6 +1632,80 @@ class TestAskChecksStates(BoardCase):
         self.assertIn("warning: gh took over 2s; states of #70 not checked", r.stderr)
 
 
+class TestWorktreeCellBackticks(BoardCase):
+    def refused(self, *args):
+        before, n = self.board(), git(self.state, "rev-list", "--count", "HEAD")
+        r = self.run_board(*args, ok=False)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual(self.board(), before)
+        self.assertEqual(git(self.state, "rev-list", "--count", "HEAD"), n)
+        return r.stderr
+
+    def test_row_refuses_a_worktree_path_board_py_would_not_read(self):
+        for cell, path in ((".claude/worktrees/orc-review-88; files in notes/x/",
+                            ".claude/worktrees/orc-review-88"),
+                           (".claude/worktrees/orc-9; `feat/9-branch`", ".claude/worktrees/orc-9"),
+                           ("/abs/elsewhere, branch b", "/abs/elsewhere"),
+                           ("`feat/7-x`; .claude/worktrees/x", ".claude/worktrees/x"),
+                           ("branch `feat/7-x`; `.claude/worktrees/x`", ".claude/worktrees/x"),
+                           ("`.claude/worktrees/x; branch b`", ".claude/worktrees/x"),
+                           ("`.claude/worktrees/x `", ".claude/worktrees/x"),
+                           ("`.claude/worktrees/x; files", ".claude/worktrees/x"),
+                           (".claude/worktrees/x`; files", ".claude/worktrees/x"),
+                           ("wt=.claude/worktrees/x", ".claude/worktrees/x"),
+                           (".claude/worktrees/x;branch b", ".claude/worktrees/x"),
+                           (".claude/worktrees/b; `.claude/worktrees/a`", ".claude/worktrees/b")):
+            err = self.refused("row", "orc-7", f"worktree={cell}")
+            self.assertIn(f"the path {path} is not the first backticked path in the cell", err)
+            self.assertIn(f"start the cell with `{path}`", err)
+        err = self.refused("row", "orc-7", "worktree=`feat/7-x`; .claude/worktrees/x")
+        self.assertIn("board.py would read feat/7-x as the worker's folder", err)
+        for read in (".claude/worktrees/x'", ".claude/worktrees/x;", ".claude/worktrees/x;branch",
+                     ".claude/worktrees/x,branch", "/abs/wt;branch", "wt=/abs/.claude/worktrees/x",
+                     "'/abs/.claude/worktrees/x'"):
+            err = self.refused("row", "orc-7", f"worktree=`{read}` branch b")
+            self.assertIn(f"the path `{read}` holds punctuation", err)
+
+    def test_row_writes_backticked_and_pathless_cells(self):
+        for cell in ("`.claude/worktrees/orc-7`; files in notes/x/, branch feat/7-x",
+                     "`.claude/worktrees/a`; earlier in .claude/worktrees/b", "—", "n/a", "none",
+                     "job folder notes/7/", "`feat/7-x` only", "checkout; run /simplify next",
+                     "`/abs/wt/`; branch b", "`.claude/worktrees/` (none yet)"):
+            self.run_board("row", "orc-7", f"worktree={cell}")
+            self.assertIn(f"| {cell} |", self.board())
+
+    def test_a_row_change_without_the_worktree_cell_is_not_checked(self):
+        board = self.board().replace("`.claude/worktrees/orc-7`; `worktree-orc-7`",
+                                     ".claude/worktrees/orc-7; `worktree-orc-7`")
+        (self.state / "BOARD.md").write_text(board)
+        git(self.state, "commit", "-qam", "an old cell")
+        self.run_board("row", "orc-7", "state=running")
+        self.assertIn("| running |", self.board())
+
+    def test_apply_refuses_every_such_cell_and_writes_nothing(self):
+        changes = self.root / "changes.json"
+        changes.write_text(json.dumps([
+            {"op": "note", "worker": "orc-7", "text": "first"},
+            {"op": "row", "session": "orc-7", "worktree": ".claude/worktrees/orc-7; branch b"},
+            {"op": "row", "session": "orc-notes", "worktree": "/abs/notes"},
+        ]))
+        err = self.refused("apply", str(changes))
+        self.assertIn("change 2, orc-7 worktree: the path .claude/worktrees/orc-7 is not", err)
+        self.assertIn("change 3, orc-notes worktree: the path /abs/notes is not", err)
+        self.assertFalse((self.state / "log" / "orc-7.md").exists())
+
+    def test_apply_lists_long_cells_and_paths_at_once(self):
+        changes = self.root / "changes.json"
+        changes.write_text(json.dumps([
+            {"op": "row", "session": "orc-7", "worktree": ".claude/worktrees/orc-7; branch b"},
+            {"op": "row", "session": "orc-notes", "next": "x" * 130},
+        ]))
+        err = self.refused("apply", str(changes))
+        self.assertIn("1 cell(s) too long", err)
+        self.assertIn("change 1, orc-7 worktree: the path .claude/worktrees/orc-7 is not", err)
+
+
 class TestShortCellsAndLog(BoardCase):
     NOW = {"BOARD_NOW": "2026-11-18 21:00"}
 
@@ -1573,28 +1803,174 @@ class TestShortCellsAndLog(BoardCase):
 LONG = "a long story " * 12
 
 
+class TestShow(BoardCase):
+    def test_show_start_cuts_active_keeps_decisions_full_and_lists_watching_items_only(self):
+        long_q = "Approve the release plan for PR #70 after checking every single integration test and report? " + "x" * 90
+        self.run_board("ask", "orc-7", long_q)
+        long_name = "orc-very-long-session-name-beyond-36-chars-here"
+        long_state = "stopped (node verylonghostname01)"
+        long_waits = "waiting on a very long review explanation past forty characters"
+        long_next = "do a very long sequence of follow-up checks well past fifty characters"
+        self.run_board("row", long_name, f"state={long_state}", f"waits={long_waits}", f"next={long_next}",
+                       "handoff=active/2026-12-11_long.md", "prs=#99 open head abcdef1")
+        self.run_board("watch", "PR #70 merge", "once reviewer approves", "retire orc-7")
+        out = self.run_board("show", "--start").stdout
+        self.assertIn("Waiting on owner (1):", out)
+        self.assertIn(long_q, out)
+        self.assertIn("Active (3):", out)
+        self.assertIn(f"  {long_name[:33]}...  [{long_state[:25]}...]  "
+                      f"waits on: {long_waits[:37]}...  next: {long_next[:47]}...", out)
+        self.assertNotIn("active/2026-12-11_long.md", out)
+        self.assertNotIn("abcdef1", out)
+        self.assertIn("Watching (1):\n  PR #70 merge\n", out)
+        self.assertNotIn("once reviewer approves", out)
+        self.assertNotIn("retire orc-7", out)
+        plain = self.run_board("show").stdout
+        self.assertIn("watching: PR #70 merge  when: once reviewer approves  then: retire orc-7", plain)
+        self.assertIn(long_next, plain)
+
+    def test_show_start_on_empty_sections(self):
+        (self.state / "BOARD.md").write_text((KIT / "BOARD.template.md").read_text())
+        git(self.state, "commit", "-qam", "empty board")
+        out = self.run_board("show", "--start").stdout
+        self.assertEqual(out, "Waiting on owner: none.\nActive: none.\nWatching: none.\n")
+
+    def test_show_start_drops_leading_date_from_state_and_keeps_description(self):
+        cases = (
+            ("orc-a", "running (2026-12-11 17:32): building start-context and tests",
+             "[running: building start-c...]", True),
+            ("orc-b", "stopped (2026-12-11 17:32): handoff placed",
+             "[stopped: handoff placed]", True),
+            ("orc-c", "stopped (2026-12-08 10:00)",
+             "[stopped]", True),
+            ("orc-c2", "stopped (2026-12-11 17:32):",
+             "[stopped]", True),
+            ("orc-d", "blocked since 2026-12-09 10:00; past 400k",
+             "[blocked: past 400k]", True),
+            ("orc-d2", "stopped at 2026-12-09 10:00: idle",
+             "[stopped: idle]", True),
+            ("orc-e", "stopped (node a; 2026-12-07 10:00)",
+             "[stopped (node a)]", True),
+            ("orc-e2", "stopped (node a; 2026-12-07 10:00): handoff",
+             "[stopped (node a): handoff]", True),
+            ("orc-f", "waiting-review (2026-12-11 17:32): -1 failing",
+             "[waiting-review: -1 failing]", True),
+            ("orc-f2", "running (2026-12-11 17:32) - waiting",
+             "[running: waiting]", True),
+            ("orc-g", "running (2026-12-11 17:32, agy): tests (2 of 3)",
+             "[running: agy; tests (2 of 3)]", True),
+            ("orc-h", "running 2026-12-11_note.md",
+             "[running 2026-12-11_note.md]", False),
+            ("orc-h2", "running (2026-12-11_note.md)",
+             "[running (2026-12-11_note.md)]", False),
+            ("orc-i", "running: rerun (2026-12-01 - 2026-12-05)",
+             "[running: rerun (2026-12-0...]", False),
+            ("orc-j", "waiting: due (due: 2026-12-15)",
+             "[waiting: due (due: 2026-1...]", False),
+            ("orc-k", "stopped (: 2026-12-07 10:00)",
+             "[stopped (: 2026-12-07 10:00)]", False),
+            ("orc-l", "running (2026-12-11 17:32:05Z): done",
+             "[running (2026-12-11 17:32...]", False),
+            ("orc-m", "running 2026-12-11 17:32Z: building",
+             "[running 2026-12-11 17:32Z...]", False),
+            ("orc-n", "running (2026-12-11 17:32-18:00): run",
+             "[running (2026-12-11 17:32...]", False),
+        )
+        for name, state, _, _ in cases:
+            self.run_board("row", name, f"state={state}")
+        out = self.run_board("show", "--start").stdout
+        for name, _, want, stripped in cases:
+            line = next(l for l in out.splitlines() if l.startswith(f"  {name}  "))
+            self.assertIn(want, line, line)
+            if stripped:
+                self.assertNotIn("2026-12-", line, line)
+        self.assertIn("State: running (2026-12-11 17:32): building start-context and tests",
+                      self.run_board("show", "orc-a").stdout)
+        self.assertIn("[running (2026-12-11 17:32): building start-context and tests]",
+                      self.run_board("show").stdout)
+
+    def test_show_row_prints_all_columns_untruncated_and_its_open_decisions(self):
+        self.run_board("row", "orc-7", f"id={ID7}", "kind=issue-bound, result: files",
+                       "prs=#70 open head abc1234", "next=full untruncated next action text beyond fifty characters here")
+        self.run_board("ask", "orc-7", "Merge #70 now?")
+        self.run_board("ask", "orc-7-2", "Push replacement commit?")
+        self.run_board("ask", "orc-notes", "Keep notes open?")
+        out = self.run_board("show", "orc-7").stdout
+        for expected in (
+            "Session: `orc-7`",
+            "Kind: issue-bound, result: files",
+            "Model / effort: Opus / medium",
+            "Worktree / branch: `.claude/worktrees/orc-7`; `worktree-orc-7`",
+            "Issues / PRs: #7, PR #70 (open, head abc1234)",
+            "Handoff: none yet",
+            "State: waiting-review",
+            "Waits on: review of #70",
+            "Next action: full untruncated next action text beyond fifty characters here",
+            f"Session id: {ID7}",
+            "PRs owned: #70 open head abc1234",
+            "Waiting on owner:\n  D1  `orc-7`  Merge #70 now?",
+            "D2  `orc-7-2`  Push replacement commit?",
+        ):
+            self.assertIn(expected, out)
+        self.assertNotIn("Keep notes open?", out)
+        self.assertEqual(self.run_board("show", "`orc-7`").stdout, out)
+        self.assertEqual(self.run_board("show", "orc-7-2").stdout, out)
+        r = self.run_board("show", "orc-missing", ok=False)
+        self.assertIn("No Active row for orc-missing.", r.stderr)
+        self.assertIn("No Active row for orc-7 extra.", self.run_board("show", "orc-7 extra", ok=False).stderr)
+        self.assertIn("show [--start | SESSION]", self.run_board("show", "--unknown", ok=False).stderr)
+        self.assertIn("show [--start | SESSION]", self.run_board("show", "--start", "orc-7", ok=False).stderr)
+
+
 class TestStartReading(BoardCase):
-    def test_check_counts_the_start_files_and_warns_but_still_clears(self):
+    def test_check_counts_the_start_reading_and_warns_but_still_clears(self):
         out = self.run_board("check").stdout
         self.assertIn("Ready to clear", out)
-        self.assertRegex(out, r"Start reading: [\d,]+ words \(LOCAL\.md \d+, BOARD\.md \d+, CHARTER\.md "
-                              r"[\d,]+, COMMANDS\.md [\d,]+\)\.")
+        self.assertRegex(out, r"Start reading: [\d,]+ words \(LOCAL\.md \d+, show --start \d+, "
+                              r"CHARTER\.md [\d,]+\)\.")
+        self.assertNotIn("COMMANDS.md", out)
+        self.assertNotIn("BOARD.md", out)
         self.assertNotIn("Warning", out)
+        (self.state / "BRIEF_RULES.md").write_text("# Brief rules\n\n- " + "rule " * 6000 + "\n")
+        git(self.state, "add", "BRIEF_RULES.md")
+        git(self.state, "commit", "-qm", "brief rules")
+        self.assertNotIn("Warning", self.run_board("check").stdout)
         local = (self.state / "LOCAL.md").read_text()
-        (self.state / "LOCAL.md").write_text(local + "\n- A note: " + "word " * 6600 + "\n")
+        (self.state / "LOCAL.md").write_text(local + "\n- Briefs also carry: leftover rule.\n")
+        git(self.state, "commit", "-qam", "leftover")
+        r = self.run_board("check")
+        self.assertIn("Ready to clear", r.stdout)
+        self.assertIn("Warning: BRIEF_RULES.md exists, so 1 'Briefs also carry' note(s) in LOCAL.md "
+                      "are ignored: move them to BRIEF_RULES.md.", r.stdout)
+        (self.state / "LOCAL.md").write_text(local + "\n- A note: " + "word " * 5100 + "\n")
         git(self.state, "commit", "-qam", "long note")
         r = self.run_board("check")
         self.assertIn("Ready to clear", r.stdout)
-        self.assertIn("Warning: LOCAL.md is 6,", r.stdout)
-        self.assertIn("past its 6,500: move dated notes, or a topic, to a file of its own", r.stdout)
-        # Counted also when check refuses.
+        self.assertIn("Warning: LOCAL.md is 5,", r.stdout)
+        self.assertIn("past its 5,000: move brief rules to BRIEF_RULES.md", r.stdout)
         (self.state / "stray.txt").write_text("x")
         r = self.run_board("check", ok=False)
         self.assertIn("Not ready to clear", r.stderr)
-        self.assertIn("Warning: LOCAL.md is 6,", r.stdout)
-        # The kit's own files are under their limits as committed.
+        self.assertIn("Warning: LOCAL.md is 5,", r.stdout)
+        (self.state / "stray.txt").unlink()
+        (self.state / "LOCAL.md").write_text(local)
+        git(self.state, "commit", "-qam", "short local")
+        self.run_board("ask", "orc-7", "decision " * 1550)
+        r = self.run_board("check")
+        self.assertIn("Warning: show --start is 1,", r.stdout)
+        self.assertIn("past its 1,500: move finished rows off BOARD.md", r.stdout)
+        (self.state / "LOCAL.md").write_text(local + "\n- Note: " + "word " * 4700 + "\n")
+        git(self.state, "commit", "-qam", "combined total")
+        r = self.run_board("check")
+        self.assertIn("Warning: the start reading holds ", r.stdout)
+        self.assertIn("past 9,500.", r.stdout)
+        (self.state / "BOARD.md").write_text("# Broken board\n\nNo tables here.\n")
+        git(self.state, "commit", "-qam", "broken board")
+        r = self.run_board("check")
+        self.assertIn("Ready to clear", r.stdout)
+        self.assertNotIn("show --start", r.stdout)
+        self.assertNotIn("Traceback", r.stderr)
         self.assertNotIn("CHARTER.md is", r.stdout)
-        self.assertNotIn("COMMANDS.md is", r.stdout)
 
 
 class TestHere(BoardCase):
@@ -1763,7 +2139,7 @@ class TestInbox(BoardCase):
         job = self.root / "jobs" / "x"
         job.mkdir(parents=True)
         (job / "INBOX_orc-notes.md").write_text(f"## {self.new} EST\n\nDONE notes are written.\n")
-        self.run_board("row", "orc-notes", "kind=free-form; result: files", f"worktree={job}",
+        self.run_board("row", "orc-notes", "kind=free-form; result: files", f"worktree=`{job}`",
                        "state=running")
         out = self.run_board("inbox", "--since", self.old).stdout
         self.assertIn("DONE notes are written.", out)
@@ -1847,6 +2223,62 @@ class TestPlace(BoardCase):
         self.assertNotIn("`active/2026-01-02_other.md`", self.index())
         self.assertIn("| `archive/2026-01-02_other.md` | other work | #9 | 2026-01-02 | "
                       "Done: PR #90 merged |", self.index())
+
+    def test_place_does_not_archive_background_handoff_reference(self):
+        for cell in (
+            "none yet (kit background: active/2026-01-02_other.md)",
+            "none yet (`active/2026-01-02_other.md` background)",
+            "see active/2026-01-02_other.md",
+        ):
+            with self.subTest(cell=cell):
+                self.run_board("row", "orc-8", f"handoff={cell}")
+                self.run_board("place", "orc-8", str(self.src), "topic_8", "#8")
+                self.assertTrue((self.handoffs / "active" / "2026-01-02_other.md").exists())
+                self.assertFalse((self.handoffs / "archive" / "2026-01-02_other.md").exists())
+                self.assertIn("`active/2026-01-02_other.md`", self.index())
+                self.assertIn(f"`active/{self.today}_topic_8.md` (placed {self.today})", self.board())
+        self.run_board("row", "orc-7",
+                       "handoff=active/2026-01-01_first_7.md,active/2026-01-02_other.md")
+        self.run_board("place", "orc-7", str(self.src), "second_7", "#7")
+        self.assertTrue((self.handoffs / "archive" / "2026-01-01_first_7.md").exists())
+        self.assertTrue((self.handoffs / "active" / "2026-01-02_other.md").exists())
+
+    def test_retire_and_sweep_ignore_background_handoff_reference(self):
+        checkout = self.root / "checkout"
+        checkout.mkdir(parents=True, exist_ok=True)
+        git(checkout, "init", "-q")
+        git(checkout, "config", "user.email", "t@example.com")
+        git(checkout, "config", "user.name", "t")
+        (checkout / "README").write_text("hi\n")
+        git(checkout, "add", "README")
+        git(checkout, "commit", "-qm", "init")
+        wt = checkout / ".claude" / "worktrees" / "orc-8"
+        wt.mkdir(parents=True, exist_ok=True)
+        (wt / "HANDOFF_8.md").write_text("fresh\n")
+        local = (self.state / "LOCAL.md").read_text().replace("`/checkout`", f"`{checkout}`")
+        (self.state / "LOCAL.md").write_text(local)
+        git(self.state, "add", "LOCAL.md")
+        git(self.state, "commit", "-qm", "local checkout")
+        self.run_board("row", "orc-8", "worktree=`.claude/worktrees/orc-8`",
+                       "handoff=none yet (kit background: active/2026-01-02_other.md)")
+        sweep_env = dict(BOARD_GH="false", BOARD_SQUEUE="true", BOARD_CLAUDE="false", BOARD_PROC=str(NO_PROC))
+        sweep = self.run_board("sweep", env=sweep_env).stdout
+        self.assertIn("orc-8: its worktree holds HANDOFF_8.md", sweep)
+        self.assertIn("the row has no placed copy", sweep)
+        stub = self.root / "claude_none"
+        stub.write_text("#!/bin/sh\necho '[]'\n")
+        stub.chmod(0o755)
+        retire_env = dict(BOARD_CLAUDE=str(stub), BOARD_PROC=str(NO_PROC))
+        out = self.run_board("retire", "orc-8", "--to", str(self.root / "keep"), "--dry-run",
+                             env=retire_env).stdout
+        self.assertNotIn("2026-01-02_other.md", out)
+        out7 = self.run_board("retire", "orc-7", "--to", str(self.root / "keep7"), "--dry-run",
+                              env=retire_env).stdout
+        self.assertIn("archive handoff 2026-01-01_first_7.md", out7)
+        (self.handoffs / "archive" / "2026-01-02_done_8.md").write_text("fresh\n")
+        self.run_board("row", "orc-8", "handoff=`archive/2026-01-02_done_8.md` (archived)")
+        sweep2 = self.run_board("sweep", env=sweep_env).stdout
+        self.assertNotIn("orc-8: its worktree holds HANDOFF_8.md", sweep2)
 
 
 FAKE_GH = """import json, re, sys, time
@@ -2301,7 +2733,7 @@ class TestSweep(BoardCase):
         self.assertIn("Handoffs in worktrees not placed, or newer than the placed copy: 0.", text)
         self.assertNotIn("could not be read", text)
         self.assertNotIn("hint", text)
-        self.assertLessEqual(len(out), 16, text)
+        self.assertLessEqual(len(out), 17, text)  # 16, and the watcher line
 
     def test_flags_a_newer_handoff_an_unplaced_one_and_a_moved_address(self):
         os.utime(str(self.placed), (1, 1))
@@ -2878,6 +3310,16 @@ class TestAccountSwitch(AccountCase):
         out = self.run_board("account", env=self.env).stdout
         self.assertIn(f"account.env names: {c}", out)
 
+    def test_trust_of_a_parent_folder_covers_the_checkout(self):
+        self.set_local(None)
+        c = self.root / "acct-c"
+        (c / "projects").mkdir(parents=True)
+        (c / ".claude.json").write_text(json.dumps({"projects": {
+            "/": {"hasTrustDialogAccepted": True}, "/checkout": {"hasTrustDialogAccepted": False}}}))
+        r = self.switch(c, "--yes", env={"CLAUDE_CONFIG_DIR": str(self.a)})
+        self.assertIn("trusts the checkout: yes", r.stdout)
+        self.assertNotIn("has not trusted", r.stdout + r.stderr)
+
     def unshared(self, name):
         """A logged-in account folder trusting /checkout, with its own projects folder."""
         c = self.root / name
@@ -3126,6 +3568,28 @@ class TestAccountSwitch(AccountCase):
         # On a new machine, --restarted starts it; the skill then moves the board to this node.
         r = self.run_board("start", "--restarted", "--dry-run", env=self.env)
         self.assertIn("Dry run: nothing started.", r.stdout)
+
+    def test_start_and_switch_pass_strict_mcp_config_only_when_on(self):
+        checkout = self.root / "checkout"
+        checkout.mkdir()
+        base = self.local().replace("`/checkout`", f"`{checkout}`")
+        (self.state / "LOCAL.md").write_text(base + "- strict MCP config: off\n")
+        git(self.state, "commit", "-qam", "strict off")
+        r = self.run_board("start", "--dry-run", env=self.env)
+        self.assertNotIn("--strict-mcp-config", r.stdout)
+        (self.state / "LOCAL.md").write_text(base + "- strict MCP config: on\n")
+        git(self.state, "commit", "-qam", "strict on")
+        r = self.run_board("start", "--dry-run", env=self.env)
+        self.assertIn(f"cd {checkout} && CLAUDE_CONFIG_DIR={self.a} claude -n orchestrator "
+                      "--remote-control orchestrator --strict-mcp-config /orchestrator", r.stdout)
+        self.run_board("start", env=self.env)
+        self.assertEqual(self.calls(), [{"config": str(self.a), "args": [
+            "-n", "orchestrator", "--remote-control", "orchestrator",
+            "--strict-mcp-config", "/orchestrator"]}])
+        (self.b / ".claude.json").write_text(json.dumps(
+            {"projects": {str(checkout): {"hasTrustDialogAccepted": True}}, "mcpServers": {"m1": {}}}))
+        out = self.switch(self.b, "--yes").stdout
+        self.assertIn("--remote-control orchestrator --strict-mcp-config /orchestrator", out)
 
     def test_claude_runs_under_the_account_that_lists_the_session_live(self):
         self.set_local(self.b, [self.a])

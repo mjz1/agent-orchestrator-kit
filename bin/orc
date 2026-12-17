@@ -12,8 +12,9 @@ usage() {
   cat <<'USAGE'
 orc status                      the account in force, each live row's account, what is listed
 orc switch NAME [--dry-run]     move every session to the account NAME (or a folder); asks first
-orc start [--dry-run] [--restarted]
-                                start the orchestrator under the account in force
+orc start [--agent claude|agy] [--mode accept-edits|auto] [--model M] [--effort E] [--restarted] [--dry-run]
+                                start the orchestrator (Claude under account.env, or agy) in
+                                LOCAL.md's Orchestrator folder, else the default repo's checkout
 orc agents | attach ID | stop ID | logs ID
                                 claude under the account that lists the session
 orc claude ARGS...              claude ARGS under the account in force

@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""usage-status --state DIR --vendor claude|agy [--config-dir DIR] [--then COMMAND]
+
+Status-line wrapper for Claude Code and agy. Reads session status JSON on stdin, updates the
+matching account in <state>/usage.json (atomic rename, locked, only when a number or active
+account changed), and pipes the exact stdin bytes unchanged to COMMAND, printing its stdout.
+
+Never breaks a status line: on any error (bad JSON, missing config, unwritable state dir,
+closed stdout, hanging COMMAND) it still runs COMMAND when given and exits 0 with empty stderr.
+
+Python 3.6.8+, standard library only.
+"""
+import json
+import os
+import signal
+import subprocess
+import sys
+
+LIMIT = 5  # seconds the owner's status command may take
+
+
+def put(data):
+    """Write raw bytes DATA to stdout, silencing closed stdout or broken pipe cleanly."""
+    if not data:
+        return
+    try:
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+    except (AttributeError, OSError, ValueError):
+        try:
+            null = os.open(os.devnull, os.O_WRONLY)
+            if null != 1:
+                os.dup2(null, 1)
+                os.close(null)
+        except OSError:
+            pass
+
+
+def end(proc):
+    """Kill PROC's process group, close its pipes, and reap it."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    for pipe in (proc.stdin, proc.stdout):
+        try:
+            pipe.close()
+        except (OSError, ValueError, AttributeError):
+            pass
+    try:
+        proc.wait(timeout=1)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def run_then(cmd, raw):
+    """Run owner status command CMD with RAW bytes on stdin; return stdout bytes or None."""
+    try:
+        proc = subprocess.Popen(
+            cmd, shell=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+    except OSError:
+        return None
+    try:
+        out, _ = proc.communicate(raw, timeout=LIMIT)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        end(proc)
+        return None
+    return out if out else None
+
+
+def parse_args(argv):
+    state = None
+    config_dir = None
+    vendor = None
+    then = None
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--state" and i + 1 < len(argv):
+            state = argv[i + 1]
+            i += 2
+        elif tok == "--config-dir" and i + 1 < len(argv):
+            config_dir = argv[i + 1]
+            i += 2
+        elif tok == "--vendor" and i + 1 < len(argv):
+            vendor = argv[i + 1]
+            i += 2
+        elif tok == "--then" and i + 1 < len(argv):
+            then = argv[i + 1]
+            i += 2
+        else:
+            i += 1
+    return state, config_dir, vendor, then
+
+
+def main(argv):
+    state, config_dir, vendor, then = parse_args(argv)
+    try:
+        raw = sys.stdin.buffer.read()
+    except (AttributeError, OSError, ValueError):
+        raw = b""
+
+    if state and vendor in ("claude", "agy") and raw:
+        try:
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+            if isinstance(data, dict):
+                kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+                if kit not in sys.path:
+                    sys.path.insert(0, kit)
+                import usage
+                usage.record_usage_safe(state, data, vendor=vendor, config_dir=config_dir)
+        except Exception:
+            pass
+
+    if then:
+        out = run_then(then, raw)
+        if out:
+            put(out)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except Exception:
+        pass
+    sys.exit(0)

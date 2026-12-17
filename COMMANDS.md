@@ -1,9 +1,12 @@
 # Commands
 
-The commands the orchestrator runs, in the form they were tested. Run `claude` and `gh` from the
-main checkout (path in `LOCAL.md`) and `board.py` from the state folder; `board.py launch` runs
-`claude` in the right folder itself. `board.py` below stands for `python3 <kit>/board.py`; with
-no arguments it lists every command.
+The commands the orchestrator runs, in the form they were tested. The orchestrator runs in
+`LOCAL.md`'s `- Orchestrator folder:`, else the main checkout (the `## Repos` table's first row,
+else `- Main checkout:`); `orc start` and `board.py start` go there themselves. Run `board.py`
+from the state folder; `board.py launch` runs `claude` in the right folder itself. With several
+repositories or a separate orchestrator folder, every `gh` command names its repository
+(`-R owner/name`, `--repo`, or `repos/owner/name/` in an API path). `board.py` below stands for
+`python3 <kit>/board.py`; with no arguments (or `--help`) it lists every command.
 When a command misbehaves, read its section in `TESTED.md` before changing it.
 
 ## Start a worker
@@ -21,8 +24,10 @@ state folder:
   folder for a task with no worktree. With neither flag, the session starts in the main checkout.
 - Defaults: `LOCAL.md`'s `- Worker model:`, `- Worker effort:` and `- Permission mode:`, else
   `--model claude-opus-5-5 --effort medium --permission-mode auto`. Workers run unattended, so
-  `auto` is the default (`SETUP.md`, step 6). A worker cannot see its own effort level; trust
-  the flag.
+  `auto` is the default (`SETUP.md`, step 6). With `- strict MCP config: on` in `LOCAL.md` (off by
+  default), `board.py start` and `board.py launch` pass `--strict-mcp-config` to Claude, skipping
+  all MCP servers and connectors (`TESTED.md`, Start a worker). With `- vendor in names: on`,
+  `<name>` ends in `-cld`, `-agy` or `-cop` before any replacement number `-N`.
 - `--dry-run` prints the commands and starts nothing. `launch` writes only the row's Session id
   cell and the worker's log. A failed step stops it and says what to look at.
 
@@ -42,8 +47,9 @@ The message names the brief, and the worker's one-line reply confirms the brief 
 
 With Keep Warm on (next section), the launch prompt is `/keepwarm 8h` instead, and `launch` ends
 by printing the socket and a `message:` line: send that line with `SendMessage` to the socket,
-from a Claude session (the orchestrator). A slash command and a message cannot share one prompt, and `claude` has no command that
-sends a message to a session.
+from a Claude session (the orchestrator; from an `agy` seat, `launch` arms Keep Warm, stops, waits
+for settle, and resumes with the brief automatically). A slash command and a message cannot share
+one prompt, and `claude` has no command that sends a message to a session.
 
 - `<name>` is `orc-<issue>` or `orc-<topic>` (`CHARTER.md`, Workers).
 - `claude --bg` prints a short id. `claude attach` and `claude logs` take the name too;
@@ -51,24 +57,24 @@ sends a message to a session.
   up for you. The full id, for the Session id cell, is `sessionId` in `claude agents --all --json`.
 - The worker loads the main checkout's `CLAUDE.md` and `CLAUDE.local.md` and sees its skills.
 
-Why the brief is never sent by a stop and a resume: `TESTED.md`, Start a worker.
+Why the brief is never sent by an unguarded stop and resume: `TESTED.md`, Start a worker.
 
 ## Keep Warm
 
 Optional, and only with a plugin that provides a `/keepwarm` command; none ships with this kit.
-It keeps a worker's prompt
-cache warm for a fixed window (8 hours from launch) by pinging after each idle stretch, so a worker
-woken during the day reads its cache instead of re-writing it. Turn it on with `- Keep Warm: yes`
-in `LOCAL.md`, or per launch with `--keepwarm`; `--no-keepwarm` turns it off for one launch.
-`launch` then waits for `keepwarm on for` in the transcript before printing the message. What
-the window survives: `TESTED.md`, Keep Warm.
+It keeps a worker's prompt cache warm for a fixed window (8 hours from launch) by pinging after
+each idle stretch, so a worker woken during the day reads its cache instead of re-writing it. Turn
+it on with `- Keep Warm: yes` in `LOCAL.md`, or per launch with `--keepwarm`; `--no-keepwarm`
+turns it off for one launch. `launch` then waits for `keepwarm on for` in the transcript before
+printing the message. What the window survives: `TESTED.md`, Keep Warm.
 
 ## Wake a worker
 
     board.py wake <name> [--message-file FILE]
 
 It resumes the row's session with the line `board.py resume` prints (without FILE, the message
-asks for one line back), reads the transcript for a turn, attaches the session in Herdr when
+asks for one line back), reads the transcript for a turn (or starts an `agy` or `copilot` row
+again in its Herdr workspace with its saved flags), attaches the session in Herdr when
 `HERDR_ENV=1`, and prints its socket. A live row is only attached; a stale entry is refused, with
 its stop line.
 
@@ -93,42 +99,48 @@ frontier: open sub-issues with no assignee and no open blocker, with their label
         | select(([.blockedBy.nodes[]|select(.state=="OPEN")]|length)==0)
         | "\(.number)\t\([.labels.nodes[].name]|join(","))\t\(.title)"'
 
-`<map>` is the only value to fill in: `gh` fills `{owner}` and `{repo}` from the checkout it runs
-in. No output means no ticket is takeable (a claimed ticket has an assignee).
+`<map>` is the only value to fill in when run inside the checkout (`gh` fills `{owner}` and
+`{repo}`); outside a checkout, pass `-f owner=<owner> -f repo=<name>`. No output means no ticket
+is takeable (a claimed ticket has an assignee).
 
 ## Follow a worker
 
-- `board.py alive`: each row's session, live or dead, and its socket. It finds a session by the
-  folder its process holds open, then by a process with a socket in the row's worktree ("found by
-  its folder"), then in `claude agents --json`. A listed entry that no process holds, woken over
-  10 minutes ago, is stale: it is printed with its stop line, not counted as live. Stop it before
-  a wake.
+- `board.py alive`: each row's session, live or dead, any open permission prompt, and its socket.
+  It finds a Claude session by the folder its process holds open, then by a process with a socket
+  in the row's worktree ("found by its folder"), then in `claude agents --json`. A listed entry
+  that no process holds, woken over 10 minutes ago, is stale: it is printed with its stop line,
+  not counted as live. Stop it before a wake.
 - `claude agents --json`: `id`, `sessionId`, `name`, `cwd`, `kind`, `state`, `startedAt` for
   sessions working or waiting on input. `--all` adds idle and stopped ones until `claude rm`.
 - Workers message when they need a go-ahead, are blocked or are done, so leave
-  `notify_when_idle` off. A worker that has gone quiet shows at a sweep as live but idle.
+  `notify_when_idle` off. A worker that has gone quiet is caught by the watcher (Notices) and
+  shows at a sweep as live but idle.
 - `claude logs <id>` prints raw terminal drawing; ask the worker instead.
-- The owner opens a worker with `claude attach <name>`, or through Remote Control.
+- The owner opens a Claude worker with `claude attach <name>` or through Remote Control, and an
+  `agy` or `copilot` worker by opening its Herdr workspace pane.
 
 ## Address a worker
 
 Send by socket address first, and by name only when that fails.
 
 - To the orchestrator: the `uds:` line of `ADDRESS` in the state folder, which `board.py here`
-  writes at every start.
-- To a worker: the `uds:<socket dir>/<pid>.sock` that `board.py alive` prints for each live row.
-  A worker replies to the address a message came from.
+  writes at every start and move (when line 1 starts with `agy:`, the orchestrator is an `agy`
+  session and workers report through their inbox files instead).
+- To a Claude worker: the `uds:<socket dir>/<pid>.sock` that `board.py alive` prints for each live
+  row (or `board.py send <name>` from an `agy` orchestrator). A worker replies to the address a
+  message came from.
 
 A send by socket needs nothing else. A send by name works only through Remote Control, and only
-under the session's Remote Control name. So start every session, the orchestrator included, with
-`--remote-control` set to the same name as `-n`:
+under the session's Remote Control name. So start every Claude session, the orchestrator included,
+with `--remote-control` set to the same name as `-n`:
 
     claude -n orchestrator --remote-control orchestrator
 
-`board.py start` runs that line, with `LOCAL.md`'s permission mode, model and effort, and types
-`/orchestrator`. It refuses inside a Claude session, on a machine other than `LOCAL.md`'s node, and
-while the process that `ADDRESS` names still holds its socket. After a reboot or a move to another
-machine, `board.py start --restarted` skips the last two checks.
+`board.py start` runs that line in the orchestrator folder (else the checkout), with `LOCAL.md`'s
+permission mode, model, effort and optional `--strict-mcp-config`, and types `/orchestrator`. It
+refuses inside a Claude or `agy` session, on a machine other than `LOCAL.md`'s node, and while the
+process that `ADDRESS` names is alive. After a reboot or a move to another machine, `board.py
+start --restarted` skips the last two checks.
 
 When `ListAgents` says Remote Control is off, the sweep report says so in one line and work goes
 on by socket. The owner turns it on (`/remote-control`) only to attach from elsewhere. What
@@ -139,14 +151,27 @@ names, Remote Control and sockets did in tests: `TESTED.md`, Address a worker.
     board.py sweep [--since "YYYY-MM-DD HH:MM"]
 
 From the state folder, it runs the charter's sweep in one read and prints a line or two per
-source: this session's socket against `ADDRESS`, `alive`, `context`, the agents listing, `inbox`,
-`sync`'s differences, bot reviews not on a PR's head, `reviews`, Slurm jobs (only where `squeue`
-exists), each map's frontier, each Watching row as a checklist line with the issues and PRs it
-names read from GitHub, each open decision that names a closed or merged `#N`, and each worktree
-handoff (`HANDOFF*.md` at the worktree's root or up to two folders down) that is not placed or is
-newer than its placed copy. Details come only for what needs a look. A source that fails prints
-one line and the rest runs. It writes nothing; a socket that differs from `ADDRESS` is reported,
-and running `here` stays the orchestrator's call.
+source: unread notices and whether the watcher is armed (Notices), this session's address against
+`ADDRESS`, `alive` (with open prompts), `context`, the agents listing, `inbox`, `sync`'s
+differences, bot reviews not on a PR's head, `reviews`, Slurm jobs (only where `squeue` exists),
+each map's frontier, each Watching row as a checklist line with the issues and PRs it names read
+from GitHub, each open decision that names a closed or merged `#N`, and each worktree handoff
+(`HANDOFF*.md` at the worktree's root or up to two folders down) that is not placed or is newer
+than its placed copy. Details come only for what needs a look. A source that fails prints one line
+and the rest runs. It writes nothing; an address that differs from `ADDRESS` is reported, and
+running `here` stays the orchestrator's call.
+
+## Notices
+
+`board.py wait-notice`, run in the background from the start, is the watcher. It queues in
+`sends/`, once each: a permission prompt open a minute, a `running` row idle 30 minutes with no
+report (unless it waits on the owner, a review or a merge), a failed send, and this session past
+400k (and, for an `agy` seat or with `--inboxes`, wakes on unread non-`UPDATE` inbox entries).
+Inside Herdr each also shows a notification (sound for a prompt or a `DECISION`): that is what the
+owner hears. The watcher exits while one is unacknowledged: that is what this session hears. Read
+(`board.py sends`), act, `board.py sends --ack ID|--all` (and `board.py inbox --ack` when
+applicable), then start `wait-notice` again. The sweep lists unread notices first and says when no
+watcher is armed. What a live notification showed: `TESTED.md`, Notices.
 
 ## Read PRs
 
@@ -164,26 +189,29 @@ is the login `gh` runs as.
 
 ## Merge a PR
 
-Only for a merge the owner approved. Run `gh` from the main checkout.
+Only for a merge the owner approved. `<repo>` is the PR's repository as `owner/name` (from the
+`## Repos` table when used; omit `-R <repo>` in a single-repo checkout). `mergeable` reads the
+default repository; in another repository read the same facts with `gh pr view <n> -R <repo>`.
 
 1. `board.py mergeable <n>` prints what to read: state, behind or clean, the review bot's latest
-   review and whether it approves the head or says a person must approve, each person's latest
-   review, required checks, unresolved threads, the stack. Go on only when the PR is approved,
-   green and every thread is resolved. A required check that has not started is not listed, so
-   "none reported" is not "pass".
-2. If the merge state is `BEHIND`, update the branch once: `gh pr update-branch <n>`.
-3. Wait for the checks on the new head (`gh pr checks <n> --watch`), then read `headRefOid`
-   again: the merge is pinned to that full sha.
-4. Merge: `gh pr merge <n> --squash --match-head-commit <full sha>` (or `--merge` or `--rebase`,
-   as your repository merges).
+   review (when `LOCAL.md` names one) and whether it approves the head or says a person must
+   approve, each person's latest review, required checks, unresolved threads, the stack. Go on
+   only when the PR is approved, green and every thread is resolved. A required check that has not
+   started is not listed, so "none reported" is not "pass".
+2. If the merge state is `BEHIND`, update the branch once: `gh pr update-branch <n> [-R <repo>]`.
+3. Wait for the checks on the new head (`gh pr checks <n> [-R <repo>] --watch`), then read
+   `headRefOid` again: the merge is pinned to that full sha.
+4. Merge: `gh pr merge <n> [-R <repo>] --squash --match-head-commit <full sha>` (or `--merge` or
+   `--rebase`, as your repository merges).
 5. After a second server error (502, "Something went wrong while executing your query"), stop
    retrying and merge asynchronously:
 
-       gh api -X PUT repos/{owner}/{repo}/pulls/<n>/merge-async -f merge_method=squash -f sha=<full sha>
+       gh api -X PUT repos/<repo>/pulls/<n>/merge-async -f merge_method=squash -f sha=<full sha>
 
-   It returns a `uuid`; poll `gh api repos/{owner}/{repo}/pulls/<n>/merge-async/<uuid>` until
-   `status` is `merged`.
-6. Confirm on GitHub (`gh pr view <n> --json state,mergeCommit`) and record the commit on the board.
+   (In a single-repo checkout, `{owner}/{repo}` works in place of `<repo>`.) It returns a `uuid`;
+   poll `gh api repos/<repo>/pulls/<n>/merge-async/<uuid>` until `status` is `merged`.
+6. Confirm on GitHub (`gh pr view <n> [-R <repo>] --json state,mergeCommit`) and record the commit
+   on the board.
 
 A stacked PR refuses `gh pr merge` and always goes by step 5, which also merges every open PR
 below it in the stack. Check that each of those is approved and meant to merge first. What
@@ -193,73 +221,151 @@ The bot's wording that `mergeable` reads: a review whose text says "a person mus
 person approves", "need a person's approval") asks for a person; a review that starts "> This
 review is of <sha>, but the PR moved on" is not counted.
 
-## Second-vendor review
+## Cross-review with `agy`
 
-Optional: a review by another vendor's model beside the independent Claude review, never in place
-of it (`RULES.md`, Reviews). Tested with Google's Antigravity CLI, `agy`. A run sends the files of
-its folder to that vendor, so:
+Every worker's pre-push review rule and `bin/review` recipe (`--vendor claude|agy|copilot`, run
+from a clean folder outside any git repository using `REVIEW.md` or the repository's review skill)
+live in `RULES.md`, Pre-push reviews. For `agy`, `--project` (or `$BOARD_AGY_REVIEW_PROJECT`)
+keeps review runs out of the workers' project and requires empty `projectResources` and permission
+grants; `--title` labels the run in Remote Control. `bin/review --vendor copilot` adds an optional
+GitHub Copilot CLI reviewer (defaults: `gpt-6.2-sol`, `high` reasoning effort, `--context
+long_context`; tools restricted to `view`, `grep` and `glob`, `--sync-session=off`, AI credits
+reported via `--usage-output-file`; `$BOARD_COPILOT` overrides the binary; the project-config
+guard refuses `.copilot`, `copilot-instructions.md` and Copilot subpaths under `.github/` for
+every vendor while leaving `.github/workflows/` and templates reviewable). What was seen:
+`TESTED.md`, Cross-review with `agy`.
 
-1. Make the run folder outside any git repository (`git -C <folder> rev-parse` must fail).
-2. Put in only the files the prompt names: `diff.patch` (`gh pr diff <n>`, or `git diff
-   origin/main` before the PR exists), `pr.json` (the title and body), `issue.txt`, the changed
-   files under `files/`, and the kit's `REVIEW.md`.
-3. Read each file first: nothing private (a credential, a machine path, data that must not leave)
-   goes in.
-4. From the folder:
+## Workers in `agy`
 
-       D='{"permissions":{"deny":["command(gh)"]}}'
-       agy --model <model> --mode plan --settings "$D" --output-format json --print-timeout 15m -p "Follow the
-       review instructions in REVIEW.md. Review the pull request whose diff is diff.patch, whose
-       title and body are in pr.json and whose issue is issue.txt; the changed files are under
-       files/. Do not run shell commands. Return a verdict and your findings, most serious first." > review_agy.json
+Inside Herdr, with Antigravity's `agy` CLI; off until `LOCAL.md` says `- agy workers: on`. The
+worker runs in a pane of its worktree's Herdr workspace; the owner attaches by opening it. Its
+row's Model cell names it: `agy gemini-4-neon` (an effort may follow). Then:
 
-For a plan or a spec: the same flags, with the prompt "Read <files>. Do not run shell commands.
-Say what is wrong, missing or risky in this plan, most serious first."
+    board.py launch <name> --agent agy -w --brief <brief>
 
-Keep plan mode, the named files, "Do not run shell commands", `-p` last and the `gh` deny: they are
-the guards (`TESTED.md`, Second-vendor review). Another vendor's CLI works the same way if it has a
-read-only mode.
+makes the worktree, stages `.agy-kit/` (brief, `RULES.md`, `WORKER.md` from `AGY_WORKER.md`,
+`report` script), starts `agy --mode auto` as Herdr agent `<name>`, and sends `/rename <name>`
+before the brief. Optional `LOCAL.md` lines: `- agy remote control: on` (passes `--remote-control`
+and `--remote-control-name <name>` on launch and wake), `- agy project: <name or id>`
+(`--project`), `- agy review project: <name or id>` (exports `BOARD_AGY_REVIEW_PROJECT`). Its deny
+rules (a push to `main`, `herdr`) are speed bumps, not guards: auto mode leaves its sandbox
+without asking.
+
+- The worker reports with `python3 .agy-kit/report TAG "text"`: an inbox entry and, for every tag
+  but `UPDATE`, a notice (Notices). Nothing is typed into this session's pane.
+- `board.py alive`, `send`, `stop` (`--interrupt` sends Esc first, never into a prompt) and `wake`
+  (refreshes `statusLine`) reach the worker by name. Typed text answers an open dialog, so the kit
+  types nothing while one shows. That narrows the race without closing it: a dialog may open after
+  the check, or before `agy`'s status line shows it.
+- Workers message each other with the same script, `--to <worker> --file FILE`: the body lands in
+  its worktree (`.agy-kit/messages/` for `agy`, `.copilot-kit/messages/` for `copilot`,
+  `.kit-messages/` for Claude). A Claude worker's brief ("For this worker only") gives:
+  `python3 <kit>/bin/agy-report --as <name> --address <ADDRESS file> --to <worker> --file FILE`.
+  Relay an inbox entry "notice not typed" (`board.py send`) or "pass it on" (SendMessage) in one
+  line, naming the file: the kit never types into a Claude worker's pane.
+- `board.py send` defaults to `--wait 3600` (run in background). Code stamps every message (`send`,
+  `report --to` notices) with sender, recipient, written and delivered times; `sends/` holds
+  outcomes and notices (`board.py sweep`, `board.py sends --ack ID|--all`).
+- `agy` trusts an exact path only: a worktree made by hand needs `<kit>/bin/agy-here [agy args]`,
+  which trusts the current folder.
+- **Orchestrator in `agy`**: `board.py start --agent agy` (or `orc start --agent agy`; defaults
+  `gemini-4-carbon` at `high` effort, `--mode accept-edits`; optional `LOCAL.md` `- Orchestrator
+  vendor:`, `- Orchestrator agy model: <model> [<effort>]`, `- Orchestrator agy effort:`,
+  `- Orchestrator agy mode:`, `- Orchestrator agy project:` apart from `- agy project:`,
+  `- Orchestrator agy allow stop: off`, `- Orchestrator memory index: <path>` read in place via
+  `read_file` allow + `write_file` ask, not `--add-dir`). Under `accept-edits`, `allow` covers
+  reads, board edits, briefs (`--out` confined to state, handoffs or the row's worktree), launches
+  (pinned to `--permission-mode auto`), sends, wakes, `board.py stop`, `herdr workspace close`,
+  `board.py retire`, `done` and `account --check`; `ask` holds back `account switch` and
+  `gh pr merge` (and bare `account` is not allowed); `deny` blocks `herdr workspace close --group`,
+  `write_file` on `agy` state, force pushes and footguns (the kit, `.git` folders and `account.env`
+  are writable, as for a Claude seat); GitHub writes, `git push`, `sbatch` and deletes stop in the
+  pane. Changing seats is by hand (`start` refuses while the other seat's `ADDRESS` process lives;
+  `board.py here --notify` writes `agy:<id>` + `agy pid:` outside the sandbox and notifies live
+  workers). `wait-notice` also wakes on unread non-`UPDATE` inboxes (`board.py inbox --ack`). For
+  Claude workers: `launch` honors `- Keep Warm: yes` / `--keepwarm` (arm, stop, settle, resume with
+  brief; off by default); `board.py send` drops a file into `.kit-messages/` when the worker runs
+  background `board.py wait-message` (exempt from `idle()` checks), else stops when idle and
+  resumes via `wake`; `board.py stop` stops an idle Claude worker.
+- **Workers in `copilot`**: GitHub Copilot CLI workers in Herdr panes, off until `LOCAL.md` says
+  `- copilot workers: on`. Row Model cell: `copilot <model> [<effort>]` (explicit model required;
+  suffix `-cop` under `- vendor in names: on`). Launch with:
+
+      board.py launch <name> --agent copilot -w --brief <brief>
+
+  Stages `.copilot-kit/` (`BRIEF.md`, `RULES.md`, `WORKER.md` from `COPILOT_WORKER.md`, `report`,
+  `report.json`) and a worker-scoped `--plugin-dir` guard (`bin/copilot-guard`, outside the
+  worktree in `<state>/copilot-plugins/<name>/`, never in `~/.copilot` or `.github/`), generates a
+  session UUID (`--session-id`), starts `copilot --allow-all-tools --add-dir <git common dir>
+  --deny-tool shell(herdr) --no-ask-user --no-auto-update --sync-session=off` as Herdr agent
+  `<name>`, sends `/rename <name>` then the brief, and records the session id. Optional `LOCAL.md`
+  lines: `- copilot allow all: on` (exports `COPILOT_ALLOW_ALL=true` for untrusted scratch folders
+  only) and `- copilot sync session: on`. The worker reports with `python3 .copilot-kit/report TAG
+  "text"` and messages peers with `--to <worker> --file FILE`. `alive`, `context`, `send`, `stop`
+  (`--interrupt`), `wake` (`--resume <uuid>`), `retire` (`--close-workspace`) and `done` reach it
+  by name, using Herdr `agent get` plus `$COPILOT_HOME/session-state/<uuid>/events.jsonl` to fail
+  closed on open dialogs or active turns (independent of `~/.copilot/hooks/herdr-agent-state.sh`).
+  No orchestrator seat (`start --agent copilot` is refused).
+
+What was seen: `TESTED.md`, Workers in `agy`.
 
 ## Edit the board
 
-`board.py`, run from the state folder; each call commits. Use `apply FILE` (a JSON list of
+`board.py`, run from the state folder; each call commits. A Worktree cell's folder is its first
+backticked path (`worktree=`.claude/worktrees/orc-12``). Use `apply FILE` (a JSON list of
 operations; `python3 board.py` shows the format) whenever a value holds quotes, `$` or more than a
-few words, or for several changes at once. `board.py check` says whether the orchestrator can be
-cleared. `board.py renumber` takes the open decisions back to D1..Dn.
+few words, or for several changes at once. `board.py show --start` prints the compact start view
+(open decisions in full, one short line per Active row, Watching by item only), and
+`board.py show <name>` prints one Active row in full. `board.py check` says whether the
+orchestrator can be cleared. `board.py renumber` takes the open decisions back to D1..Dn.
 
-To watch the board in a terminal pane: `python3 -I <kit>/board_view.py` from the state folder.
-It shows open decisions in full, then one or two lines per Active row, then Watching, scrolls
-(j/k, PgUp/PgDn, g/G, q) and reloads when `BOARD.md` changes. `--plain` prints it once.
+To watch the board in a terminal pane: `python3 -I <kit>/board_view.py` from the state folder. It
+shows open decisions, Active rows grouped by state (with ages, PR status, dimmed stopped rows,
+clickable section folding, blue `#N` / `org/repo#N` links, `o` row inspection and `f` state/vendor
+filtering), and Watching; scrolls and reloads automatically. Populate its optional `usage.json`
+footer (one account per line in aligned columns: % used and reset countdowns on `5h`, `wk`, and
+`mo` for Copilot; `LOW` at `>= 85%`) via `usage.py install` / `undo` (`README.md`); interactive
+mode refreshes stale Claude and Copilot accounts in the background via zero-spend `usage.py poll`
+(Claude `/usage`, Copilot `account.getQuota`; disabled with `--no-poll` or `"poll": false` in
+`usage-accounts.json`). What was seen: `TESTED.md`, Edit the board.
+
+Several repositories: `LOCAL.md` may hold a `## Repos` table (`| Name | Checkout | GitHub | Notes |`,
+the first row the default repository) and `- GitHub organization: <org>`, which fills an empty
+GitHub cell as `<org>/<Name>`. A bare `#N` is always the default repository; `alpha#N`, or
+`owner/name#N`, names another, and `row`, `apply`, `ask` and `watch` refuse a name not in the
+table (`PR#45` stays a bare ref). `row <name> repo=alpha` gives a row its repository; `show`
+prints it. Without the table, refs and `gh` work as before.
 
 ## Stop and remove
 
-- `claude stop <short id>` stops a session and keeps its conversation and worktree. A stopped
-  session receives no messages. The full id gives "No session matching".
+- `claude stop <short id>` stops a Claude session and keeps its conversation and worktree (`board.py
+  stop <name> [--interrupt]` stops an `agy` or `copilot` worker, or an idle Claude worker from an
+  `agy` seat). A stopped session receives no messages. The full id gives "No session matching".
 - The daemon stops idle background sessions by itself, usually after about an hour.
-- Wake a stopped session from its folder with `claude --bg --resume <full session id>
+- Wake a stopped Claude session from its folder with `claude --bg --resume <full session id>
   "<message>"` and no other flag; `board.py resume [--message-file FILE]` prints that line for
   each dead row. A resume of a session that is still running or stopping, or one with any launch
   flag (`-n`, `--model`, `--effort`), starts a copy under a new id: wait for the stop, and
   `claude rm` any copy. The full id is in the row's Session id cell.
 - `claude rm <id>` removes the session entry, and its worktree if that is safe. It can print
   "removed" and leave the worktree; `board.py done` checks both.
-- `board.py retire <session> --to DIR [--outcome TEXT] [--owner-agreed] [--dry-run]` closes out a finished row
-  (`CHARTER.md`, When a worker finishes). It finds the row's session entries by session id, by
-  folder and by name (`<name>-2` too, unless that is another row). It moves the worktree's
-  untracked and ignored files (caches aside) into DIR with `mv -n`, runs `claude rm`, removes the
-  worktree without `--force`, archives the handoff and moves the row to `DONE.md`. `--dry-run`
-  prints the plan, including entries named like the row's that it leaves; `--also <short id>`
-  takes one. It stops at the first step that fails and says what is left. It refuses a worktree
-  whose commits are on no remote; after a squash merge whose branch GitHub deleted, check the PR
-  merged, get the owner's word, and pass `--owner-agreed` (the branch itself stays). With `- Report list:`
-  in `LOCAL.md` (a YAML file of `file:` entries; `setup.sh --reports`), it refuses while an entry
-  names a file inside the worktree.
+- `board.py retire <session> --to DIR [--outcome TEXT] [--owner-agreed] [--close-workspace]
+  [--dry-run]` closes out a finished row (`CHARTER.md`, When a worker finishes). It finds a Claude
+  row's session entries by session id, by folder and by name (`<name>-2` too, unless that is
+  another row). With `--close-workspace` inside Herdr, it closes the linked-worktree workspace
+  when every pane runs only its shell. It moves the worktree's untracked and non-cache ignored
+  files into DIR with `mv -n`, runs `claude rm` (or cleans up `agy`/`copilot` records and guard
+  plugins), removes the worktree without `--force`, archives the handoff and moves the row to
+  `DONE.md`. `--dry-run` prints the plan; `--also <short id>` takes an extra entry. It refuses a
+  worktree whose commits are on no remote; after a squash merge whose branch GitHub deleted, check
+  the PR merged, get the owner's word, and pass `--owner-agreed`. With `- Report list:` in
+  `LOCAL.md`, it refuses while an entry names a file inside the worktree.
 
 ## Daemon log
 
 `daemon.log` in the Claude config folder (`~/.claude/daemon.log` by default) has one line per
-background-session event, stamped in UTC. One
-`grep <short id>` answers "who woke this session, and when":
+background-session event, stamped in UTC. One `grep <short id>` answers "who woke this session,
+and when":
 
 - `bg claimed-spare <id> (shell)`: a new launch.
 - `bg claimed-spare <id> (fleet)`: an existing session woken, as by `--resume`.
@@ -273,8 +379,9 @@ More on the log: `TESTED.md`, Daemon log.
 ## After a daemon restart
 
 An update of Claude Code can restart the daemon and stop every background session. Shells and jobs
-the workers started keep running. Signs: `board.py alive` opens with "MOST WORKERS ARE DEAD", a
-send fails with ENOENT, and `claude agents --json` lists almost nothing.
+the workers started keep running (`agy` and `copilot` workers in Herdr panes are unaffected).
+Signs: `board.py alive` opens with "MOST WORKERS ARE DEAD", a send fails with ENOENT, and `claude
+agents --json` lists almost nothing.
 
 As after a move to another machine (`CHARTER.md`, Node and restart), wake a worker only when work
 arrives for it or the owner is about to attach: `board.py wake <name> --message-file FILE`, where
@@ -286,28 +393,29 @@ so it is the owner's choice.
 ## Switch the account
 
 Optional, for an owner with more than one Claude Code account. An account is a config folder,
-chosen by `CLAUDE_CONFIG_DIR` (default `~/.claude`). One account owns every session at a time:
-`account.env` in the state folder names it in one line, `CLAUDE_CONFIG_DIR=/abs/path` (plain or in
-single quotes), and `board.py` runs every `claude` call, and prints every command, with that value.
-Without the file, calls keep the caller's environment. To create it for the account in use, add
-`- Claude config folder: <absolute path>` to `LOCAL.md` and commit: `board.py` writes the file from
-that line on its next run (`switch` refuses a move to the account already in use). Start the orchestrator under the same
-account; the start skill's first step, `board.py account --check`, stops a start under another
-one with a single question.
+chosen by `CLAUDE_CONFIG_DIR` (default `~/.claude`). One account owns every Claude session at a
+time: `account.env` in the state folder names it in one line, `CLAUDE_CONFIG_DIR=/abs/path` (plain
+or in single quotes), and `board.py` runs every `claude` call, and prints every command, with that
+value (`agy` and `copilot` workers have no Claude account and keep running). Without the file,
+calls keep the caller's environment; an empty value or extra text on the line is refused. To
+create it for the account in use, add `- Claude config folder: <absolute path>` to `LOCAL.md` and
+commit: `board.py` writes `account.env` from that line on its next run. Start a Claude
+orchestrator under the same account; the start skill's first step, `board.py account --check`,
+stops a start under another one with a single question.
 
 Read `TESTED.md`, Switch the account, before a first switch. Once per account folder, log in and
-trust the checkout under it: `cd <checkout> &&
-CLAUDE_CONFIG_DIR=<folder> claude`, `/login` if asked, accept the trust prompt, `/exit`.
+trust the checkout (or a parent folder of it) under it: `cd <checkout> &&
+CLAUDE_CONFIG_DIR=<folder> claude`, `/login` if asked, accept the trust prompt, `/exit` — and the
+orchestrator folder too, when `LOCAL.md` names one apart.
 
-Workers resume under another account only when both accounts read the same transcripts. Before
-the first switch, with no session running, make the second account's `projects/` a link to the
+Workers resume under another account only when both accounts read the same transcripts. Before the
+first switch, with no session running, make the second account's `projects/` a link to the
 first's: move any files it holds into the first's, then `rm -r <folder two>/projects && ln -s
 <folder one>/projects <folder two>/projects`. Without the link, `switch` warns, and each worker
 starts afresh from its handoff after the switch.
 
 Put the `orc` command in a folder on your `PATH` (here `~/bin`, which must exist). `--account`
-names each account and writes the `- Claude accounts:` line into `LOCAL.md`, in the form
-``- Claude accounts: work `/abs/folder/one`, personal `/abs/folder/two` ``:
+names each account and writes `- Claude accounts:` into `LOCAL.md`:
 
     <kit>/setup.sh --install-bin ~/bin --state <state folder> --account work=<folder one> --account personal=<folder two>
 
@@ -316,43 +424,39 @@ Then, at an idle time, from any folder:
     orc status                          # the account in force, each live row's, what is listed
     orc switch personal --dry-run       # the checks; nothing changes
     orc switch personal                 # asks first, at a terminal
-    orc start                           # after /exit in the old orchestrator: the new one
+    orc start                           # after /exit in a Claude orchestrator: the new one
     orc agents | attach ID | stop ID    # claude under the account that lists the session
 
-The switch refuses while any check fails: not logged in, the checkout not trusted, another machine
-than `LOCAL.md`'s node, uncommitted state, a worker that is not idle (a turn or a background task
-still running), or a live session no account lists. Once agreed, it stops each idle worker, sets
-its row to stopped, writes `LOCAL.md` and `account.env`, and prints what is left: `/exit` the
-orchestrator, `orc start` from a plain terminal, then `board.py here` and `board.py alive` in the
-new one. With a shared `projects/`, wake workers with `board.py resume`'s lines; each re-writes its
-cache once. A session new
-to an account comes back without Remote Control and at the default effort: type
-`/remote-control <name>` in it to turn Remote Control on, and never send it `/effort`, which saves
-a default for every session.
+The switch refuses while any check fails: not logged in, the checkout (or orchestrator folder) not
+trusted, another machine than `LOCAL.md`'s node, uncommitted state, a worker that is not idle (a
+turn, a queued message after the last turn, or a background task other than `wait-message` still
+running), or a live session no account lists. Once agreed, it stops each idle Claude worker, sets
+its row to stopped, writes `LOCAL.md` and `account.env`, and prints what is left.
 
 ## Herdr
 
 Optional, for an owner who runs the orchestrator inside Herdr, a terminal multiplexer, and wants
-each worker's workspace nested under the orchestrator's. Run `herdr <group>` with no subcommand
-for the installed syntax.
+each worker's workspace nested under the orchestrator's (required for `agy` and `copilot`
+workers). Run `herdr <group>` with no subcommand for the installed syntax.
 
 - **Every worker gets a worktree.** Herdr nests a workspace only for a linked worktree of the same
   repository, so start every worker with `-w`.
-- **Launch** as in Start a worker: with `HERDR_ENV=1`, `board.py launch` opens the worktree's
-  workspace (`herdr worktree open --cwd <checkout> --path <worktree> --label <label> --no-focus`;
-  label `--label`, default the worker's name), checks `is_linked_worktree`, and attaches the
-  session in its pane (`herdr pane run <pane> "claude attach <short id>"`). A workspace already
-  open on the worktree is kept. `board.py wake` attaches the same way. Closing the workspace ends
-  only the attach; the session keeps running.
-- **Prompts** go by socket, not by `herdr agent prompt`, which a dialog in the session can take.
-- **A session started inside a pane** (`herdr agent start`) dies when its pane closes and is
-  missing from `claude agents`, so `claude stop`, `claude rm` and `retire` do not find it. Start
-  workers with `board.py launch` instead.
-- **Close-out**: `herdr workspace close <id>`, then `board.py retire`, which refuses while a
-  workspace is open on the worktree. `herdr workspace close` keeps the folder and the branch;
-  `herdr worktree remove` deletes the folder with its untracked files.
+- **Launch** as in Start a worker (or Workers in `agy`): with `HERDR_ENV=1`, `board.py launch`
+  opens the worktree's workspace (`herdr worktree open --cwd <checkout> --path <worktree> --label
+  <label> --no-focus`; label `--label`, default the worker's name), checks `is_linked_worktree`,
+  and attaches a Claude session (`herdr pane run <pane> "claude attach <short id>"`) or starts an
+  `agy`/`copilot` agent in its pane. A workspace already open on the worktree is kept. `board.py
+  wake` attaches or restarts the same way. Closing a workspace ends only a Claude attach.
+- **Prompts** to Claude go by socket, not by `herdr agent prompt`, which a dialog can take.
+- **A Claude session started inside a pane** (`herdr agent start --kind claude`) dies when its
+  pane closes and is missing from `claude agents`, so `claude stop`, `claude rm` and `retire` do
+  not find it (`TESTED.md`, Workers in `agy`). Start workers with `board.py launch` instead.
+- **Close-out**: `board.py retire <session> --to DIR --close-workspace` (which closes the
+  linked-worktree workspace when every pane runs only its shell), or `herdr workspace close <id>`
+  then `board.py retire`. `herdr workspace close` keeps the folder and the branch; `herdr worktree
+  remove` deletes the folder with its untracked files.
 
 ## Shell gotchas
 
 If `rm` or `cp` is aliased to prompt (`-i`), a non-interactive command hangs: use `\rm -f` and
-`\cp`. Your own gotchas go in `LOCAL.md`.
+`\cp`. Your own gotchas go in `LOCAL.md` or `BRIEF_RULES.md`.

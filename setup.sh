@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
-# Set up (or refresh) an orchestrator for one repository's main checkout. Safe to rerun: it never
-# overwrites BOARD.md, LOCAL.md or a handoffs INDEX.md that already exist, and never touches
-# tracked files.
+# Set up (or refresh) an orchestrator for one repository's main checkout (or an orchestrator
+# folder above several repositories). Safe to rerun: it never overwrites BOARD.md, LOCAL.md or a
+# handoffs INDEX.md that already exist, and never touches tracked files.
 set -euo pipefail
 
 usage() {
   cat <<'EOF'
 Usage: setup.sh --owner NAME [--repo DIR] [--state DIR] [--handoffs DIR] [--reports FILE]
-                [--claude-config DIR]
+                [--claude-config DIR] [--orchestrator-dir DIR]
        setup.sh --install-bin DIR [--state DIR] [--account NAME=FOLDER]...
 
   --owner       Your name, as workers should address you (needed on first setup).
-  --repo        The repository's main checkout. Default: the main checkout of the current directory.
+  --repo        The repository's main checkout. Default: the checkout the existing state folder's
+                LOCAL.md names (its Repos table's first row, else its '- Main checkout:' line)
+                when --orchestrator-dir is given or LOCAL.md names an orchestrator folder; else
+                the main checkout of the current directory, and outside any git checkout LOCAL.md's.
   --state       Your state folder (board + LOCAL.md). Default: <repo>/.orchestrator/state
   --handoffs    Your handoffs folder. Default: <state>/../handoffs
   --reports     Optional: a YAML file listing reports you publish, as `file:` entries.
@@ -21,6 +24,13 @@ Usage: setup.sh --owner NAME [--repo DIR] [--state DIR] [--handoffs DIR] [--repo
                 written to account.env in a new state folder. Without it, each call keeps its
                 caller's. To change it later: board.py account switch DIR (COMMANDS.md,
                 Switch the account).
+  --orchestrator-dir  Optional: the folder the orchestrator runs in, when it is not the checkout
+                (for example the folder that holds several repos' checkouts). Both start skills
+                are written under it (.claude/skills/ and .agents/skills/), not under the
+                checkout; it need not be a git checkout. A new LOCAL.md gets its
+                '- Orchestrator folder:' line; for an existing one, the line to add is printed.
+                Default: LOCAL.md's '- Orchestrator folder:' line, so a rerun keeps the skills
+                there.
 
   --install-bin  Only this: write DIR/orc, the command for switching accounts and starting the
                 orchestrator from any folder (COMMANDS.md, Switch the account). It names the kit
@@ -28,11 +38,12 @@ Usage: setup.sh --owner NAME [--repo DIR] [--state DIR] [--handoffs DIR] [--repo
                 With --account NAME=FOLDER (repeatable) and no '- Claude accounts:' line in
                 LOCAL.md, it adds that line (and commits it). Nothing else is written.
 
-Run it from inside the repository's checkout, or pass --repo.
+Run it from inside the repository's checkout, or pass --repo (or --state of an existing state
+folder).
 EOF
 }
 
-OWNER="" REPO_ROOT="" STATE="" HANDOFFS="" REPORTS="" CLAUDE_CONFIG="" INSTALL_BIN="" ACCOUNTS=()
+OWNER="" REPO_ROOT="" STATE="" HANDOFFS="" REPORTS="" CLAUDE_CONFIG="" INSTALL_BIN="" ORCH_DIR="" ACCOUNTS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --owner) OWNER="$2"; shift 2 ;;
@@ -42,6 +53,7 @@ while [[ $# -gt 0 ]]; do
     --reports) REPORTS="$(realpath -m "$2")"; shift 2 ;;
     --claude-config) CLAUDE_CONFIG="$(realpath -m "$2")"; shift 2 ;;
     --install-bin) INSTALL_BIN="$(realpath -m "$2")"; shift 2 ;;
+    --orchestrator-dir) ORCH_DIR="$(realpath -m "$2")"; shift 2 ;;
     --account) ACCOUNTS+=("$2"); shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 1 ;;
@@ -102,13 +114,44 @@ if [[ -n "$INSTALL_BIN" ]]; then
   exit 0
 fi
 
+# A value board.py reads from an existing state folder's LOCAL.md: "checkout" (the Repos table's
+# first row, else the '- Main checkout:' line) or "folder" (the '- Orchestrator folder:' line);
+# empty when there is none.
+named() {
+  [[ -n "$STATE" && -f "$STATE/LOCAL.md" ]] || return 0
+  python3 -I -c 'import os, pathlib, sys; sys.path.insert(0, sys.argv[1]); import board
+b = pathlib.Path(sys.argv[2]) / "BOARD.md"
+v = board.main_checkout(b) if sys.argv[3] == "checkout" else board.local_value(b, "Orchestrator folder")
+print(os.path.expanduser(v) if v else "")' "$KIT" "$(realpath -m "$STATE")" "$1"
+}
+named_checkout() { named checkout; }
+
+# The orchestrator folder: --orchestrator-dir, else LOCAL.md's line. Read once STATE is known
+# (here when --state is given, again below once STATE has its default), so a rerun from the
+# checkout with neither flag keeps the skills where the line says.
+FLAG_DIR="$ORCH_DIR"
+seat() {
+  NAMED_DIR="$(named folder)"
+  [[ -n "$NAMED_DIR" ]] && NAMED_DIR="$(realpath -m "$NAMED_DIR")"
+  [[ -n "$FLAG_DIR" ]] || ORCH_DIR="$NAMED_DIR"
+  return 0
+}
+seat
+
+if [[ -z "$REPO_ROOT" && -n "$ORCH_DIR" ]]; then
+  REPO_ROOT="$(named_checkout)"
+fi
 if [[ -z "$REPO_ROOT" ]]; then
-  common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || {
-    echo "Not inside a git checkout; pass --repo." >&2; exit 1; }
-  REPO_ROOT="$(dirname "$common")"
-  if [[ -f "$REPO_ROOT/LOCAL.md" && -f "$REPO_ROOT/BOARD.md" ]]; then
-    echo "This is the orchestrator's state folder, not your checkout: run setup.sh from the main" \
-         "checkout, or pass --repo." >&2; exit 1
+  if common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then
+    REPO_ROOT="$(dirname "$common")"
+    if [[ -f "$REPO_ROOT/LOCAL.md" && -f "$REPO_ROOT/BOARD.md" ]]; then
+      echo "This is the orchestrator's state folder, not your checkout: run setup.sh from the main" \
+           "checkout, or pass --repo." >&2; exit 1
+    fi
+  else
+    REPO_ROOT="$(named_checkout)"
+    [[ -n "$REPO_ROOT" ]] || {
+      echo "Not inside a git checkout; pass --repo (or --state of an existing state folder)." >&2; exit 1; }
   fi
 fi
 REPO_ROOT="$(realpath "$REPO_ROOT")"
@@ -117,6 +160,17 @@ GIT_COMMON="$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --git-common-
 
 STATE="$(realpath -m "${STATE:-$REPO_ROOT/.orchestrator/state}")"
 HANDOFFS="$(realpath -m "${HANDOFFS:-$(dirname "$STATE")/handoffs}")"
+
+seat
+if [[ -n "$FLAG_DIR" ]]; then
+  [[ -d "$FLAG_DIR" ]] || { echo "--orchestrator-dir: $FLAG_DIR is no folder." >&2; exit 1; }
+  if [[ -n "$NAMED_DIR" && "$NAMED_DIR" != "$FLAG_DIR" ]]; then
+    echo "  LOCAL.md's '- Orchestrator folder:' is $NAMED_DIR, not $FLAG_DIR: the skills go to"
+    echo "  $FLAG_DIR, but board.py start runs in $NAMED_DIR until you change that line."
+  fi
+elif [[ -n "$ORCH_DIR" && ! -d "$ORCH_DIR" ]]; then
+  echo "LOCAL.md's '- Orchestrator folder:' is $ORCH_DIR: no folder. Make it, or fix the line." >&2; exit 1
+fi
 
 if [[ -n "$CLAUDE_CONFIG" ]]; then
   [[ -d "$CLAUDE_CONFIG" ]] || { echo "--claude-config: $CLAUDE_CONFIG is no folder." >&2; exit 1; }
@@ -142,9 +196,9 @@ exclude() {
   rel="${path#"$REPO_ROOT"/}"
   top="${rel%%/*}/"
   # The whole top folder only when the repository tracks nothing in it (as .orchestrator/);
-  # otherwise just this folder, so a tracked folder such as docs/ stays visible.
+  # otherwise just this folder, so a tracked folder such as docs/ or .agents/skills/ stays visible.
   local pattern="$top"
-  if [[ "$rel" == .claude/* ]]; then
+  if [[ "$rel" == .claude/* || "$rel" == .agents/* ]]; then
     top="$rel/" pattern="$rel/"
   elif [[ -n "$(git -C "$REPO_ROOT" ls-files -- "$top" | head -1)" ]]; then
     top="$rel/" pattern="/$rel/"
@@ -215,7 +269,8 @@ Personal values for this orchestrator. The kit's files refer to these.
 - Owner: $OWNER
 - Node: $NODE
 - Main checkout: \`$REPO_ROOT\`
-${CLAUDE_CONFIG:+- Claude config folder: \`$CLAUDE_CONFIG\`
+${ORCH_DIR:+- Orchestrator folder: \`$ORCH_DIR\`
+}${CLAUDE_CONFIG:+- Claude config folder: \`$CLAUDE_CONFIG\`
 }- Kit: \`$KIT\`
 - State folder (this one): \`$STATE\`
 - Handoffs folder: \`$HANDOFFS\`
@@ -243,7 +298,8 @@ Parent issues whose open sub-issues the sweep lists as ready to take, one per li
 ## Notes
 
 Your own rules and gotchas go here. A bullet that starts with "- Briefs also carry" is copied, word
-for word, into every brief under "Owner's rules", such as a line reading
+for word, into every brief under "Owner's rules" (or put worker rules in BRIEF_RULES.md beside
+LOCAL.md), such as a line reading
 \`- Briefs also carry: run the linters before every commit.\`
 EOF
   echo "  wrote $STATE/LOCAL.md"
@@ -254,9 +310,15 @@ EOF
       "$CLAUDE_CONFIG" > "$STATE/account.env"
     echo "  wrote $STATE/account.env"
   fi
-elif [[ -n "$REPORTS" ]] && ! grep -q '^- Report list' "$STATE/LOCAL.md"; then
-  echo "  LOCAL.md exists, so it is left as it is. To have retire check the report list, add:"
-  echo "    - Report list (optional; \`board.py retire\` checks it): \`$REPORTS\`"
+else
+  if [[ -n "$REPORTS" ]] && ! grep -q '^- Report list' "$STATE/LOCAL.md"; then
+    echo "  LOCAL.md exists, so it is left as it is. To have retire check the report list, add:"
+    echo "    - Report list (optional; \`board.py retire\` checks it): \`$REPORTS\`"
+  fi
+  if [[ -n "$ORCH_DIR" ]] && ! grep -qE '^- Orchestrator folder( \([^)]*\))?:' "$STATE/LOCAL.md"; then
+    echo "  LOCAL.md exists, so it is left as it is. To start the orchestrator in $ORCH_DIR, add:"
+    echo "    - Orchestrator folder: \`$ORCH_DIR\`"
+  fi
 fi
 
 if [[ ! -d "$STATE/.git" ]]; then
@@ -275,22 +337,38 @@ if ! git -C "$STATE" diff --cached --quiet; then
   echo "  committed the state folder's files"
 fi
 
-SKILL_DIR="$REPO_ROOT/.claude/skills/orchestrator"
-if [[ -L "$SKILL_DIR" ]]; then
-  command rm -f "$SKILL_DIR"
-fi
-mkdir -p "$SKILL_DIR"
-# Plain text replacement (no sed), so any character in a path is copied as it is; the command in
-# the skill gets the path shell-quoted.
-STATE_DIR="$STATE" KIT_DIR="$KIT" BOARD_PY="$(printf %q "$KIT/board.py")" python3 -I -c '
+render_skill() {
+  local tpl="$1" out="$2"
+  # Plain text replacement (no sed), so any character in a path is copied as it is; the command in
+  # the skill gets the path shell-quoted.
+  STATE_DIR="$STATE" KIT_DIR="$KIT" BOARD_PY="$(printf %q "$KIT/board.py")" python3 -I -c '
 import os, sys
 text = open(sys.argv[1], encoding="utf-8").read()
 for key in ("STATE_DIR", "KIT_DIR", "BOARD_PY"):
     text = text.replace("{{" + key + "}}", os.environ[key])
 open(sys.argv[2], "w", encoding="utf-8").write(text)
-' "$KIT/skill/SKILL.template.md" "$SKILL_DIR/SKILL.md"
+' "$tpl" "$out"
+}
+
+# The start skills go where the orchestrator starts: --orchestrator-dir, else the checkout.
+SEAT="${ORCH_DIR:-$REPO_ROOT}"
+SKILL_DIR="$SEAT/.claude/skills/orchestrator"
+if [[ -L "$SKILL_DIR" ]]; then
+  command rm -f "$SKILL_DIR"
+fi
+mkdir -p "$SKILL_DIR"
+render_skill "$KIT/skill/SKILL.template.md" "$SKILL_DIR/SKILL.md"
 exclude "$SKILL_DIR"
 echo "  wrote $SKILL_DIR/SKILL.md"
+
+AGY_SKILL_DIR="$SEAT/.agents/skills/orchestrator"
+if [[ -L "$AGY_SKILL_DIR" ]]; then
+  command rm -f "$AGY_SKILL_DIR"
+fi
+mkdir -p "$AGY_SKILL_DIR"
+render_skill "$KIT/skill/SKILL.agy.template.md" "$AGY_SKILL_DIR/SKILL.md"
+exclude "$AGY_SKILL_DIR"
+echo "  wrote $AGY_SKILL_DIR/SKILL.md"
 
 # The account, for the start line below: account.env, sourced in a subshell; a state folder made
 # before it has only LOCAL.md's line (board.py writes account.env from it on its first run).
@@ -311,9 +389,11 @@ done
 
 cat <<EOF
 
-Done. Check LOCAL.md first (SETUP.md, step 6), then start the orchestrator (step 7) with
+Done. Check LOCAL.md first (SETUP.md, step 6), then start the orchestrator (step 7) from $SEAT with
   python3 $(printf %q "$KIT/board.py") --board $(printf %q "$STATE/BOARD.md") start
-or by hand, from $REPO_ROOT:
-  cd $(printf %q "$REPO_ROOT") && ${START}claude -n orchestrator --remote-control orchestrator${MODE_FLAG}     then run /orchestrator
-Worker sessions need Claude Code with 'claude --bg' and 'claude agents' (see $KIT/COMMANDS.md).
+or in agy with
+  python3 $(printf %q "$KIT/board.py") --board $(printf %q "$STATE/BOARD.md") start --agent agy
+or by hand, from $SEAT:
+  cd $(printf %q "$SEAT") && ${START}claude -n orchestrator --remote-control orchestrator${MODE_FLAG}     then run /orchestrator
+Worker sessions need Claude Code with 'claude --bg' and 'claude agents', or optional agy/copilot CLI workers inside Herdr (see $KIT/COMMANDS.md).
 EOF

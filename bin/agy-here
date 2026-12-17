@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""agy-here [agy arguments]: start agy in the current folder with that folder trusted.
+
+agy trusts an exact path only, so in every new worktree it stops at "Do you trust the contents
+of this project?". This script replaces itself with
+
+    agy --settings '{"trustedWorkspaces": ["<real path of the current folder>"]}' <arguments>
+
+so agy starts with no trust dialog, the trust lasts for that session, and nothing is written to
+agy's settings file. `board.py launch --agent agy` does the same for a worker; this is for a
+worktree made by hand.
+
+Refused (exit 2, one line) when the arguments before any `--` already hold --settings or
+--settings=...: agy takes one --settings, so the caller adds the trustedWorkspaces key to its
+own. Exit 1, one line, when the current folder cannot be read (it was removed). Exit 127 when
+agy cannot be started. $AGY_HERE_AGY replaces `agy` (for tests); a blank one is not taken.
+
+Any locale: the folder's path and the arguments go to agy as bytes.
+
+Python 3.6, standard library only.
+"""
+import json
+import os
+import sys
+
+
+def say(text):
+    sys.stderr.buffer.write(text.encode("utf-8", "replace") + b"\n")
+    sys.stderr.buffer.flush()
+
+
+def main(argv):
+    flags = argv[:argv.index("--")] if "--" in argv else argv  # after `--` nothing is an option
+    if any(a == "--settings" or a.startswith("--settings=") for a in flags):
+        say('agy-here: the arguments already hold --settings: add "trustedWorkspaces": ["<real path of '
+            'this folder>"] to it and run agy itself')
+        sys.exit(2)
+    try:
+        here = os.path.realpath(os.getcwdb())
+    except OSError as e:
+        say(f"agy-here: the current folder cannot be read ({e.strerror or type(e).__name__}): was it removed?")
+        sys.exit(1)
+    # The path as a JSON string, in UTF-8, whatever the locale decodes it to.
+    path = json.dumps(here.decode("utf-8", "surrogateescape"), ensure_ascii=False)
+    settings = b'{"trustedWorkspaces": [' + path.encode("utf-8", "surrogateescape") + b"]}"
+    cmd = [os.fsencode(a) for a in (os.environ.get("AGY_HERE_AGY") or "").split() or ["agy"]]
+    cmd += [b"--settings", settings] + [os.fsencode(a) for a in argv]
+    try:
+        os.execvp(cmd[0], cmd)
+    except OSError as e:
+        say(f"agy-here: {os.fsdecode(cmd[0])} could not be started: {e.strerror or type(e).__name__}")
+        sys.exit(127)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

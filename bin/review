@@ -1,0 +1,1377 @@
+#!/usr/bin/env python3
+"""review: a one-shot, read-only review by a fresh agent of one vendor, from a run folder.
+
+    review --vendor claude|agy|copilot --folder D --prompt-file P [--model M] [--effort E]
+           [--context default|long_context] [--project NAME] [--title TEXT] [--timeout SECONDS]
+           [--forbid-file F] [--dry-run]
+
+The run folder D holds only the files to review: the agent reads them and nothing else is sent.
+The script refuses (exit 2, a stderr line starting "REVIEW FAILED:") an empty --folder, a folder
+that is or resolves to the root folder /, a folder that is, or sits inside, a git repository, one
+holding a symlink, a special file or a file with another hard link, one holding at any depth a
+file or folder any CLI would load as project configuration (.claude, .mcp.json, CLAUDE.md,
+CLAUDE.local.md, AGENTS.md, GEMINI.md, .gemini, .agents, .agent, _agents, _agent, .copilot,
+copilot-instructions.md, or Copilot config paths under .github/: copilot, copilot-instructions.md,
+instructions, hooks, skills, agents, mcp.json, extensions), and an empty or missing prompt or one
+holding a NUL byte. The folder's config-name, symlink, special-file and hard-link checks run
+before any file in it is hashed. A prompt file starting with a UTF-8 byte order mark is read
+without it. With --forbid-file (one regular expression per line, blank lines and # comments
+ignored; a file with no pattern is refused) it also refuses when D's own path, a path under D, a
+file's text or the prompt matches a pattern; the message names the file and the pattern's line
+number in F, never the matched text.
+
+It then runs the agent from D, read-only, with every GIT_* variable removed from its
+environment. A prompt whose first non-blank character is "-" or "/" (a flag or a slash command
+to a CLI) is sent after a fixed first line, so it is never read as either.
+  claude: -p --restricted (no command-running tools, file tools confined to D), --tools
+    Read,Grep,Glob, --strict-mcp-config, no saved session, permission prompts answered "no",
+    plan mode, and a deny list (no shell, writes, web, MCP) given with --settings.
+    --setting-sources "" stops the user, project and local settings files from loading (the
+    --settings given here still applies). That is all it covers: anything else claude reads
+    from the user's ~/.claude is not checked by this script.
+  agy: --mode plan with a deny list (read_url, execute_url, download_url, command, write_file
+    and mcp: no URL reads or downloads, no shell, no writes, no MCP) and no access outside the
+    workspace. With --project (agy only; falls back to $BOARD_AGY_REVIEW_PROJECT when set), the
+    project is resolved read-only against ~/.gemini/config/projects/ ($BOARD_AGY_PROJECTS in
+    tests) and passed by its id so review runs stay apart from workers; missing, ambiguous,
+    symlinked or non-empty-resource/grant projects are refused so the project cannot widen the
+    workspace or permissions. With --title, one plain line (no leading "-" or "/") is prepended
+    to the prompt so agy's Remote Control preview shows it instead of the boilerplate lead. Both
+    --project and --title are scanned when --forbid-file is given. agy's user-level configuration
+    (~/.gemini and the like) still loads: this script cannot control it. Not denied: `search_web`
+    has no rule type, so agy can still send search queries (only the forbid scan keeps private
+    text out of them); agy's own writes to its app data (plan artifacts and the like) happen
+    outside D and are not seen by the folder check.
+  copilot: -p with --output-format json --stream off (JSONL events ending in a single result
+    event), defaulting to gpt-6.2-sol at high reasoning effort (--reasoning-effort) and --context
+    long_context (--context is copilot-only), locked down to read-only built-in tools
+    (--available-tools view grep glob), explicit --excluded-tools (shell, edits, web_fetch,
+    subagents, skill) and --deny-tool (shell, write, url, memory), --disable-builtin-mcps,
+    --no-custom-instructions, --disallow-temp-dir, --no-ask-user, --no-auto-update,
+    --sync-session=off and --log-level none. COPILOT_PLUGIN_DIR_ONLY=true and
+    COPILOT_AUTO_UPDATE=false disable auto-discovered plugins and startup plugin updates, and
+    ambient COPILOT_ALLOW_ALL / COPILOT_ASSISTED_APPROVAL / COPILOT_ALLOW_PROCESS_SPAWN /
+    COPILOT_MODEL / COPILOT_AUTO_TIER / COPILOT_PLUGIN_DIR / COPILOT_CUSTOM_INSTRUCTIONS_DIRS /
+    COPILOT_SKILLS_DIRS are removed from the child environment. --log-dir and --usage-output-file
+    point at a temporary folder cleaned up after the run; totalNanoAiu is converted to AI credits
+    and reported in review_copilot.json and on stdout. Not closed: user-level ~/.copilot settings,
+    hooks and personal skills still load (COPILOT_ALLOW_PROCESS_SPAWN=0 is not set because it
+    breaks user PreToolUse command hooks and denies read-only tools; --available-tools keeps
+    skills and MCP tools hidden from the model), and -p writes a local session folder under
+    ~/.copilot/session-state/ (kept off GitHub by --sync-session=off).
+It fails loudly on a non-zero exit, a timeout, output that is not JSON (or JSONL for copilot), an
+error status, a denied action, an empty response, a response whose verdict is not clear, and on any
+change to D during the run (every entry's path, mode, link count, size, mtime, inode and a file's
+content hash are compared before and after); the raw output is then saved as review_<vendor>.raw.txt.
+The verdict is the response's literal last non-empty line, lines split on "\\n" only ("\\r\\n"
+and "\\r" count as "\\n"). It fails when that line is inside a fenced code block (or a fence is
+left open), is a `>` quote, is indented 4 or more spaces or starts with a tab, or is not exactly
+a verdict: an optional heading mark (`#` to `######` and a space), an optional emphasis mark
+(`**`, `__`, `*`, `_` or a backtick) directly before "Verdict", `Verdict: approve` or
+`Verdict: request changes` (any case), the same closing mark, and one optional trailing
+period. `* Verdict: approve` (a bullet) and a line naming both outcomes fail.
+On success it writes review_<vendor>.md (the response), then review_<vendor>.json (written last:
+it marks a finished review), {"vendor": ..., "verdict": "approve" or "request changes",
+"output": the vendor's JSON} (plus "ai_credits" for copilot when reported), and prints
+`Verdict: approve` or `Verdict: request changes`.
+Each file is written to a temporary name in the output folder and then linked into place, so a
+failure leaves no partial file; where the file system has no hard links (or refuses one), the
+file is created under its name exclusively and written there instead.
+Every output goes to the sibling folder <D>.review/, never into D, so a later run on D (another
+vendor's) does not read earlier results. This vendor's earlier outputs there are removed before
+the folder checks, so a refused or failed run leaves no earlier pass behind; only a refusal of
+the arguments themselves (--timeout, $REVIEW_GRACE_SECONDS, an empty --folder, the root folder,
+a D that is not a directory or whose output folder is a symlink or a file) comes before that
+and keeps them. A D that still holds review_* files at its top (outputs of the earlier layout)
+is refused.
+
+The agent is killed GRACE seconds after --timeout (60, or $REVIEW_GRACE_SECONDS), with the whole
+process group it started; SIGTERM, SIGINT, SIGHUP or SIGQUIT to this script kills that group too,
+except a signal this script inherited as ignored (SIGHUP under nohup, SIGINT and SIGQUIT in a
+background job), which stays ignored. The stop signals are blocked while the agent starts.
+$BOARD_AGY, $BOARD_CLAUDE and $BOARD_COPILOT (split on whitespace) replace `agy`, `claude` and
+`copilot`, as in board.py.
+Python 3.6 or later, standard library only.
+"""
+import argparse
+import collections
+import errno
+import hashlib
+import json
+import math
+import os
+import re
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+
+MAX_PROMPT_BYTES = 100 * 1024
+MAX_SCAN_BYTES = 5 * 1024 * 1024
+MAX_PROJECT_BYTES = 1024 * 1024
+MAX_TITLE_CHARS = 200
+DEFAULT_TIMEOUT = 900
+GRACE_SECONDS = 60
+DRAIN_SECONDS = 5
+AGY_DEFAULT_MODEL = "gemini-4-neon-xhigh"
+CLAUDE_DEFAULT_MODEL = "claude-opus-5-5"
+CLAUDE_DEFAULT_EFFORT = "medium"
+COPILOT_DEFAULT_MODEL = "gpt-6.2-sol"
+COPILOT_DEFAULT_EFFORT = "high"
+COPILOT_DEFAULT_CONTEXT = "long_context"
+COPILOT_CONTEXT_CHOICES = ("default", "long_context")
+COPILOT_AVAILABLE_TOOLS = ("view", "grep", "glob")
+COPILOT_EXCLUDED_TOOLS = (
+    "bash", "read_bash", "stop_bash", "list_bash",
+    "create", "edit", "web_fetch", "task",
+    "read_agent", "list_agents", "write_agent", "skill",
+)
+COPILOT_DENY_TOOLS = ("shell", "write", "url", "memory")
+COPILOT_STRIP_ENV = frozenset((
+    b"COPILOT_ALLOW_ALL",
+    b"COPILOT_ASSISTED_APPROVAL",
+    b"COPILOT_ALLOW_PROCESS_SPAWN",
+    b"COPILOT_MODEL",
+    b"COPILOT_AUTO_TIER",
+    b"COPILOT_PLUGIN_DIR",
+    b"COPILOT_CUSTOM_INSTRUCTIONS_DIRS",
+    b"COPILOT_SKILLS_DIRS",
+))
+COPILOT_APPROVED_PERMISSIONS = frozenset((
+    "approved",
+    "approved-read-only-for-session",
+    "approved-for-session",
+    "approved-for-location",
+))
+REVIEW_PROJECT_ENV = "BOARD_AGY_REVIEW_PROJECT"
+LINE_SEPS = frozenset("\r\n\x0b\x0c\x1c\x1d\x1e\x1f\x85\u2028\u2029")
+PROJECT_META_KEYS = frozenset(("id", "name", "createdAt", "created_at", "updatedAt", "updated_at"))
+PROJECT_RES_KEYS = frozenset(("projectResources", "project_resources"))
+VERDICT_SUFFIX = "\n\nEnd with one line: `Verdict: approve` or `Verdict: request changes`."
+# The whole verdict line, after at most 3 leading spaces and trailing spaces or tabs are removed:
+# an optional heading mark, an optional emphasis mark right before "Verdict", the verdict, the
+# same closing mark and one optional period. [ \t] only, never \s: \s also matches \x0b, \x0c,
+# \x1c-\x1f, \x85 and U+2028/2029, which a reader may take as line breaks.
+VERDICT_RE = re.compile(r"(?:#{1,6} )?(?P<mark>\*\*|__|\*|_|`)?verdict: "
+                        r"(?P<word>approve|request changes)(?(mark)(?P=mark))\.?",
+                        re.I | re.A)
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+# Sent first when the prompt would start with "-" or "/" (a flag or a slash command).
+PROMPT_LEAD = "Review instructions follow.\n\n"
+# Names, at any depth in D, that claude, agy or copilot would load as project configuration.
+# agy reads all of .agents, .agent, _agents and _agent.
+PROJECT_CONFIG = (".claude", ".mcp.json", "CLAUDE.md", "CLAUDE.local.md", "AGENTS.md",
+                  "GEMINI.md", ".gemini", ".agents", ".agent", "_agents", "_agent",
+                  ".copilot", "copilot-instructions.md")
+# Subpaths directly under any .github/ directory in D that copilot would load as project config
+# (leaves unrelated .github/workflows/ and PR/issue templates reviewable inside files/).
+GITHUB_CONFIG_SUBPATHS = frozenset(("copilot", "copilot-instructions.md", "instructions",
+                                    "hooks", "skills", "agents", "mcp.json", "extensions"))
+
+# agy: rule forms as agy's settings take them (its rule types: read_file, write_file, read_url,
+# execute_url, download_url, command, unsandboxed, mcp). `command(gh)` and `command(herdr)` are
+# kept beside `command(*)` as defence in depth. Never pass `--disable-slash-commands`: with it,
+# agy warned "--mode plan has no effect while slash command expansion is disabled".
+# `search_web` has no rule type (see the docstring).
+AGY_SETTINGS = {
+    "allowNonWorkspaceAccess": False,
+    "permissions": {"deny": ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)",
+                             "download_url(*)", "mcp(*)", "command(gh)", "command(herdr)"]},
+}
+CLAUDE_SETTINGS = {
+    "permissions": {"deny": ["Bash", "Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch",
+                             "mcp__*"]},
+}
+# claude lockdown flags. Confirmed listed in `claude --help` (Claude Code 2.1.337): --restricted,
+# --tools, --strict-mcp-config, --no-session-persistence, --permission-prompts (choices host,
+# none), --setting-sources. The empty value for --setting-sources (no user, project or local
+# settings; --settings still applies) is not in the help text: it is from the CLI's own parser,
+# which returns no sources for "". --restricted already ignores those settings files, so the
+# flag is a second guard. `--tools` takes several values, so a flag always follows it and `--`
+# comes before the prompt.
+CLAUDE_LOCKDOWN = ["--restricted", "--tools", "Read,Grep,Glob", "--strict-mcp-config",
+                   "--no-session-persistence", "--permission-prompts", "none",
+                   "--setting-sources", ""]
+
+# digest: the SHA-256 of a file's bytes (None for a folder).
+Entry = collections.namedtuple("Entry", "rel is_dir mode nlink size mtime_ns ino digest")
+
+
+class Refusal(Exception):
+    """A reason to stop with exit 2 and a REVIEW FAILED line."""
+
+
+class Interrupted(BaseException):
+    """SIGTERM, SIGINT, SIGHUP or SIGQUIT reached this script while the agent ran."""
+
+
+def emit(stream, text):
+    """Write text as UTF-8 whatever the locale (Python 3.6 does not coerce a C locale)."""
+    stream.flush()
+    stream.buffer.write(text.encode("utf-8", "replace"))
+    stream.buffer.flush()
+
+
+def fail(why):
+    emit(sys.stderr, "REVIEW FAILED: {}\n".format(why))
+    sys.exit(2)
+
+
+def as_bytes(text):
+    """Text as bytes for the OS. Names Python decoded from the OS under any locale (surrogate-
+    escaped bytes) get their own bytes back; real non-ASCII text goes as UTF-8. os.fsencode alone
+    cannot encode a non-ASCII prompt under a C locale in Python 3.6."""
+    return text if isinstance(text, bytes) else text.encode("utf-8", "surrogateescape")
+
+
+def display(path):
+    """A path as text: names the file system gave as undecodable bytes come back as UTF-8."""
+    return as_bytes(path).decode("utf-8", "replace")
+
+
+def why(exc):
+    return getattr(exc, "strerror", None) or exc
+
+
+def read_bytes(path, what):
+    try:
+        with open(path, "rb") as fh:
+            return fh.read()
+    except OSError as exc:
+        raise Refusal("{}: cannot read ({})".format(what, why(exc)))
+
+
+# ---- 1. the folder, the output folder and the prompt -----------------------------------------
+
+def check_not_in_git(folder):
+    """Refuse a folder that is a git repository or lies inside one (a `.git` folder or file)."""
+    here = folder
+    while True:
+        if os.path.lexists(os.path.join(here, ".git")):
+            raise Refusal("{} is inside a git repository ({})".format(
+                display(folder), display(os.path.join(here, ".git"))))
+        parent = os.path.dirname(here)
+        if parent == here:
+            return
+        here = parent
+
+
+def open_listed(path, ino, label):
+    """A read-only fd on the regular file the listing saw at path (inode ino), opened without
+    following a symlink. The caller closes it."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        raise Refusal("{}: cannot read ({})".format(label, why(exc)))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_ino != ino:
+            raise Refusal("{}: changed while the folder was being checked".format(label))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, st
+
+
+def digest_of(path, ino, label):
+    """The SHA-256 of a listed file's bytes, whatever its size."""
+    fd, _ = open_listed(path, ino, label)
+    try:
+        sha = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                return sha.hexdigest()
+            sha.update(chunk)
+    except OSError as exc:
+        raise Refusal("{}: cannot read ({})".format(label, why(exc)))
+    finally:
+        os.close(fd)
+
+
+def entry_of(rel, st, digest=None):
+    return Entry(rel, stat.S_ISDIR(st.st_mode), st.st_mode, st.st_nlink, st.st_size,
+                 st.st_mtime_ns, st.st_ino, digest)
+
+
+def list_entries(folder):
+    """Every directory and file under folder as an Entry (one lstat each, no content hash yet),
+    sorted. Refuses a symlink anywhere, a nested `.git`, a file with another hard link and
+    anything that is neither a file nor a directory."""
+    entries = []
+    def unreadable(exc):
+        raise Refusal("{}: cannot read ({})".format(
+            display(os.path.relpath(exc.filename, folder)), why(exc)))
+
+    for top, dirs, files in os.walk(folder, onerror=unreadable, followlinks=False):
+        dirs.sort()
+        for name in dirs + sorted(files):
+            full = os.path.join(top, name)
+            rel = os.path.relpath(full, folder)
+            st = os.lstat(full)
+            if stat.S_ISLNK(st.st_mode):
+                raise Refusal("{}: is a symlink".format(display(rel)))
+            if name == ".git":
+                raise Refusal("{}: a git repository inside the folder".format(display(rel)))
+            if stat.S_ISDIR(st.st_mode):
+                entries.append(entry_of(rel, st))
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                raise Refusal("{}: not a regular file".format(display(rel)))
+            if st.st_nlink > 1:
+                raise Refusal("{}: has another hard link".format(display(rel)))
+            entries.append(entry_of(rel, st))
+    return entries
+
+
+def snapshot(folder, check=None):
+    """(D's own Entry, every Entry under it with its content hash): what the run must leave
+    unchanged. check(entries), when given, runs on the listing before any file is hashed."""
+    own = entry_of(".", os.lstat(folder))
+    entries = list_entries(folder)
+    if check is not None:
+        check(entries)
+    return own, [e if e.is_dir else e._replace(
+        digest=digest_of(os.path.join(folder, e.rel), e.ino, display(e.rel))) for e in entries]
+
+
+def folder_change(folder, before):
+    """None when D is as `before` recorded it, else a description of what changed."""
+    try:
+        after = snapshot(folder)
+    except (Refusal, OSError) as exc:
+        return str(exc) if isinstance(exc, Refusal) else "cannot walk it ({})".format(why(exc))
+    if after == before:
+        return None
+    old = {e.rel: e for e in before[1]}
+    new = {e.rel: e for e in after[1]}
+    parts = []
+    for label, names in (("added", sorted(set(new) - set(old))),
+                         ("removed", sorted(set(old) - set(new))),
+                         ("changed", sorted(r for r in old if r in new and old[r] != new[r]))):
+        if names:
+            parts.append("{} {}".format(label, ", ".join(display(n) for n in names)))
+    return "; ".join(parts) or "the folder itself"
+
+
+def is_project_config_rel(rel):
+    """True when relative path REL names a file or folder any CLI would load as project config."""
+    parts = rel.split(os.sep)
+    if parts[-1] in PROJECT_CONFIG:
+        return True
+    return len(parts) >= 2 and parts[-2] == ".github" and parts[-1] in GITHUB_CONFIG_SUBPATHS
+
+
+def check_no_project_config(entries):
+    """Refuse files and folders, at any depth, that any CLI would load as project config."""
+    found = [display(e.rel) for e in entries if is_project_config_rel(e.rel)]
+    if found:
+        raise Refusal("{}: project configuration a CLI would load; move it out of the folder"
+                      .format(", ".join(found)))
+
+
+def check_no_old_outputs(folder):
+    """Refuse review_* files at the top of D: outputs once written there would be read."""
+    old = sorted(n for n in os.listdir(folder) if n.startswith("review_"))
+    if old:
+        raise Refusal("{} holds earlier review output ({}); move it out first".format(
+            display(folder), ", ".join(display(n) for n in old)))
+
+
+def output_folder(folder):
+    """<D>.review beside D. Refuses one that exists as a symlink or as anything but a folder."""
+    out = folder + ".review"
+    if os.path.islink(out):
+        raise Refusal("output folder {} is a symlink".format(display(out)))
+    if os.path.lexists(out) and not os.path.isdir(out):
+        raise Refusal("output folder {} exists and is not a directory".format(display(out)))
+    return out
+
+
+def output_names(vendor):
+    return ["review_{}.{}".format(vendor, ext) for ext in ("json", "md", "raw.txt")]
+
+
+def check_real_dir(out_dir):
+    st = os.lstat(out_dir)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise Refusal("output folder {} is no longer a real directory".format(display(out_dir)))
+
+
+def clear_outputs(out_dir, vendor):
+    """Remove this vendor's earlier outputs, so a failure cannot leave an earlier pass behind.
+    Refuses an output path that is a symlink."""
+    if not os.path.lexists(out_dir):
+        return
+    check_real_dir(out_dir)
+    for name in output_names(vendor):
+        path = os.path.join(out_dir, name)
+        try:
+            mode = os.lstat(path).st_mode
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(mode):
+            raise Refusal("{} is a symlink".format(display(path)))
+        try:
+            os.unlink(path)
+        except OSError as exc:
+            raise Refusal("cannot remove the earlier {} ({})".format(display(path), why(exc)))
+
+
+def make_output_folder(out_dir):
+    try:
+        os.mkdir(out_dir)
+    except FileExistsError:
+        pass
+    check_real_dir(out_dir)
+
+
+# os.link errors meaning "no hard links here": write the file under its name instead.
+NO_LINK_ERRNOS = {errno.EPERM, errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP}
+
+
+def write_fd(fd, data):
+    """Write all of data to fd, sync it and close it, whatever happens."""
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def same_file(a, b):
+    try:
+        sa, sb = os.lstat(a), os.lstat(b)
+    except OSError:
+        return False
+    return (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino)
+
+
+def write_new(out_dir, name, data):
+    """Write a file that must not exist yet: the bytes go to a new temporary file in out_dir
+    (never through a symlink), which is then hard-linked to its name (failing if the name
+    exists) and removed. A link error after which both names are the same file (a link that
+    did happen) counts as success. Where hard links are refused (EPERM, EXDEV, ENOTSUP) the
+    name is created exclusively and written directly. On any failure no file is left under
+    either name."""
+    check_real_dir(out_dir)
+    path = os.path.join(out_dir, name)
+    tmp = os.path.join(out_dir, ".{}.{}.tmp".format(name, os.urandom(8).hex()))
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    fd = os.open(tmp, flags, 0o666)
+    try:
+        write_fd(fd, data)
+        try:
+            os.link(tmp, path)
+        except OSError as exc:
+            if same_file(tmp, path):
+                return path
+            if exc.errno not in NO_LINK_ERRNOS:
+                raise
+            fd = os.open(path, flags, 0o666)  # FileExistsError keeps an existing name
+            try:
+                write_fd(fd, data)
+            except BaseException:
+                try:
+                    os.unlink(path)  # created above by this call (O_EXCL)
+                except OSError:
+                    pass
+                raise
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    return path
+
+
+def read_prompt(path):
+    if not os.path.isfile(path):
+        raise Refusal("prompt file {} is missing".format(display(path)))
+    if os.path.getsize(path) > MAX_PROMPT_BYTES:
+        raise Refusal("prompt file {} is over {} bytes".format(display(path), MAX_PROMPT_BYTES))
+    # utf-8-sig: a leading byte order mark is dropped, so the "-" and "/" check sees the text.
+    text = read_bytes(path, "prompt file").decode("utf-8-sig", "replace")
+    if not text.strip():
+        raise Refusal("prompt file {} is empty".format(display(path)))
+    if "\x00" in text:
+        raise Refusal("prompt file {} holds a NUL byte".format(display(path)))
+    return text
+
+
+# ---- 2. forbidden content ---------------------------------------------------------------------
+
+def read_patterns(path):
+    """(line number, compiled pattern) per pattern line. A bad pattern is named by its line only:
+    the patterns are the owner's own strings. A forbid file with no pattern is refused."""
+    if not path:
+        raise Refusal("--forbid-file is empty")
+    if not os.path.isfile(path):
+        raise Refusal("forbid file {} is missing".format(display(path)))
+    text = read_bytes(path, "forbid file").decode("utf-8", "replace")
+    patterns = []
+    for number, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            patterns.append((number, re.compile(line, re.MULTILINE)))
+        except re.error:
+            raise Refusal("forbid file: line {} is not a valid regular expression".format(number))
+    if not patterns:
+        raise Refusal("forbid file {} has no patterns".format(display(path)))
+    return patterns
+
+
+def first_match(patterns, text):
+    for number, pattern in patterns:
+        if pattern.search(text):
+            return number
+    return None
+
+
+def read_entry(folder, entry, label):
+    """The bytes of a listed file, opened without following a symlink and checked to be the
+    same regular file the listing saw."""
+    fd, st = open_listed(os.path.join(folder, entry.rel), entry.ino, label)
+    try:
+        if st.st_size > MAX_SCAN_BYTES:
+            raise Refusal("{}: over {} bytes, too large to scan".format(label, MAX_SCAN_BYTES))
+        chunks = []
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+    except OSError as exc:
+        raise Refusal("{}: cannot read ({})".format(label, why(exc)))
+    finally:
+        os.close(fd)
+
+
+def validate_title(raw):
+    """Validate --title RAW as one plain non-empty line, never starting with '-' or '/'."""
+    text = display(raw)
+    if "\x00" in text:
+        raise Refusal("--title holds a NUL byte")
+    if any(ord(c) < 0x20 or ord(c) == 0x7f or c in LINE_SEPS for c in text):
+        raise Refusal("--title must be one plain line (no line breaks or control characters)")
+    title = text.strip(" \t")
+    if not title:
+        raise Refusal("--title is empty")
+    if len(title) > MAX_TITLE_CHARS:
+        raise Refusal("--title is over {} characters".format(MAX_TITLE_CHARS))
+    if title[0] in ("-", "/"):
+        raise Refusal("--title must not start with '-' or '/'")
+    return title
+
+
+def _bad_project_token(text):
+    if not isinstance(text, str):
+        return "must be text"
+    if any(ord(c) < 0x20 or ord(c) == 0x7f or c in LINE_SEPS for c in text):
+        return "holds a control character or line break"
+    trimmed = text.strip(" \t")
+    if not trimmed:
+        return "is empty"
+    if trimmed != text:
+        return "has leading or trailing whitespace"
+    if trimmed.startswith("-"):
+        return "must not start with '-'"
+    return None
+
+
+def validate_project_spec(raw, source="--project"):
+    text = display(raw)
+    if any(ord(c) < 0x20 or ord(c) == 0x7f or c in LINE_SEPS for c in text):
+        raise Refusal("{} holds a control character or line break".format(source))
+    spec = text.strip(" \t")
+    bad = _bad_project_token(spec)
+    if bad:
+        raise Refusal("{} {}".format(source, bad))
+    return spec
+
+
+def _is_empty_field(val):
+    return val is None or val == "" or val == [] or val == {}
+
+
+def _check_review_project_json(data, spec, pid):
+    """Refuse a project JSON holding workspace folders, permission grants or other non-empty
+    config: agy adds projectResources folders to the workspace and applies project grants."""
+    for k, v in data.items():
+        if k in PROJECT_META_KEYS:
+            continue
+        if k in PROJECT_RES_KEYS:
+            if v is None or v == {}:
+                continue
+            if isinstance(v, dict) and set(v.keys()) <= {"resources"} and (v.get("resources") in (None, [])):
+                continue
+            raise Refusal("agy project {} (id {}) holds projectResources (folders agy would add to the "
+                          "review workspace); use a project with empty projectResources ({{}})".format(
+                              json.dumps(spec), json.dumps(pid)))
+        if not _is_empty_field(v):
+            raise Refusal("agy project {} (id {}) holds {!r} (a review project may hold only id, name "
+                          "and empty projectResources)".format(json.dumps(spec), json.dumps(pid), k))
+
+
+def resolve_agy_project(raw, source="--project"):
+    """Resolve agy project RAW (id or case-insensitive name) read-only against
+    $BOARD_AGY_PROJECTS or ~/.gemini/config/projects. Returns (resolved_id, display_name).
+    Refuses missing, ambiguous, symlinked or non-empty-resource/grant projects."""
+    spec = validate_project_spec(raw, source=source)
+    folder = os.environ.get("BOARD_AGY_PROJECTS") or os.path.expanduser("~/.gemini/config/projects")
+    if os.path.islink(folder) or not os.path.isdir(folder):
+        raise Refusal("{} cannot be checked: {} is not a directory".format(source, display(folder)))
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError as exc:
+        raise Refusal("{} cannot be checked: {} ({})".format(source, display(folder), why(exc)))
+    by_id, by_name = [], []
+    for fn in names:
+        if not fn.endswith(".json"):
+            continue
+        full = os.path.join(folder, fn)
+        try:
+            fd = os.open(full, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_PROJECT_BYTES:
+                continue
+            chunks, total = [], 0
+            too_big = False
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_PROJECT_BYTES:
+                    too_big = True
+                    break
+                chunks.append(chunk)
+            if too_big:
+                continue
+            data = json.loads(b"".join(chunks).decode("utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            continue
+        finally:
+            os.close(fd)
+        if not isinstance(data, dict):
+            continue
+        pid = data.get("id")
+        pname = data.get("name")
+        if isinstance(pid, str) and pid == spec:
+            by_id.append((pid, pname if isinstance(pname, str) else pid, data))
+        if isinstance(pname, str) and pname.lower() == spec.lower():
+            by_name.append((pid, pname, data))
+    if by_id:
+        if len(by_id) > 1:
+            raise Refusal("agy project id {} appears in more than one file in {}".format(
+                json.dumps(spec), display(folder)))
+        pid, pname, data = by_id[0]
+    elif by_name:
+        if len(by_name) > 1:
+            ids = ", ".join(str(p[0]) for p in by_name)
+            raise Refusal("agy project {} matches more than one project in {} ({}); pass its id".format(
+                json.dumps(spec), display(folder), ids))
+        pid, pname, data = by_name[0]
+    else:
+        raise Refusal("agy project {} was not found in {} (agy would fall back to CLI Project)".format(
+            json.dumps(spec), display(folder)))
+    if not isinstance(pid, str) or _bad_project_token(pid):
+        raise Refusal("agy project {} in {} has an unusable id".format(json.dumps(spec), display(folder)))
+    _check_review_project_json(data, spec, pid)
+    return pid, pname
+
+
+def scan(folder, entries, patterns, prompt, extras=()):
+    def refuse(label, number):
+        raise Refusal("{}: matches forbidden pattern {}".format(label, number))
+
+    for label, text in extras:
+        number = first_match(patterns, text)
+        if number is not None:
+            refuse(label, number)
+    number = first_match(patterns, prompt)
+    if number is not None:
+        refuse("prompt", number)
+    # The agent sees its working folder's path.
+    number = first_match(patterns, display(folder))
+    if number is not None:
+        refuse("the folder's path", number)
+    for entry in entries:
+        label = display(entry.rel)
+        number = first_match(patterns, label)
+        if number is not None:
+            refuse(label, number)
+        if entry.is_dir:
+            continue
+        number = first_match(patterns, read_entry(folder, entry, label).decode("utf-8", "replace"))
+        if number is not None:
+            refuse(label, number)
+
+
+# ---- 3. the command -------------------------------------------------------------------------
+
+def tool(env_name, default):
+    return os.environ.get(env_name, default).split() or [default]
+
+
+def build_argv(args, prompt, project_id=None, copilot_log_dir=None, copilot_usage_file=None):
+    """The vendor's argv; the prompt is always the last element (agy and copilot want `-p` last)."""
+    if args.vendor == "agy":
+        argv = tool("BOARD_AGY", "agy") + [
+            "--mode", "plan",
+            "--model", args.model or AGY_DEFAULT_MODEL,
+            "--settings", json.dumps(AGY_SETTINGS, separators=(",", ":")),
+            "--output-format", "json",
+            "--print-timeout", "{}s".format(args.timeout)]
+        if args.effort:
+            argv += ["--effort", args.effort]
+        if project_id:
+            argv += ["--project", project_id]
+        return argv + ["-p", prompt]
+    if args.vendor == "copilot":
+        argv = tool("BOARD_COPILOT", "copilot") + [
+            "--model", args.model or COPILOT_DEFAULT_MODEL,
+            "--reasoning-effort", args.effort or COPILOT_DEFAULT_EFFORT,
+            "--context", getattr(args, "context", None) or COPILOT_DEFAULT_CONTEXT,
+            "--output-format", "json",
+            "--stream", "off",
+            "--available-tools"] + list(COPILOT_AVAILABLE_TOOLS) + [
+            "--excluded-tools"] + list(COPILOT_EXCLUDED_TOOLS) + [
+            "--deny-tool"] + list(COPILOT_DENY_TOOLS) + [
+            "--disable-builtin-mcps",
+            "--no-custom-instructions",
+            "--disallow-temp-dir",
+            "--no-ask-user",
+            "--no-auto-update",
+            "--sync-session=off",
+            "--log-level", "none"]
+        if copilot_log_dir is not None:
+            argv += ["--log-dir", copilot_log_dir]
+        if copilot_usage_file is not None:
+            argv += ["--usage-output-file", copilot_usage_file]
+        return argv + ["-p", prompt]
+    # Claude: this version runs under the account in force; it does not read an account.env
+    # to pick another account.
+    argv = tool("BOARD_CLAUDE", "claude") + ["-p"] + CLAUDE_LOCKDOWN + [
+        "--permission-mode", "plan", "--output-format", "json",
+        "--settings", json.dumps(CLAUDE_SETTINGS, separators=(",", ":")),
+        "--model", args.model or CLAUDE_DEFAULT_MODEL,
+        "--effort", args.effort or CLAUDE_DEFAULT_EFFORT]
+    return argv + ["--", prompt]
+
+
+def grace_seconds():
+    raw = os.environ.get("REVIEW_GRACE_SECONDS")
+    if raw is None:
+        return GRACE_SECONDS
+    try:
+        value = int(raw)
+    except ValueError:
+        value = -1
+    if value < 0:
+        raise Refusal("REVIEW_GRACE_SECONDS must be a whole number of seconds, 0 or more")
+    return value
+
+
+# ---- 4. the run -------------------------------------------------------------------------------
+
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
+
+
+def on_signal(signum, frame):
+    # Ignore a second signal while the agent's group is being killed.
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, signal.SIG_IGN)
+    raise Interrupted(signum)
+
+
+def drain(proc):
+    """The rest of the output after the group was killed, waiting a bounded time. A process that
+    left the group can hold a pipe open: then both are closed and what was read so far is kept.
+    (Python 3.6's second communicate() raises ValueError when one pipe already hit EOF.)"""
+    try:
+        return proc.communicate(timeout=DRAIN_SECONDS)
+    except (subprocess.TimeoutExpired, ValueError):
+        pass
+    for pipe in (proc.stdout, proc.stderr):
+        try:
+            pipe.close()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=DRAIN_SECONDS)
+    except subprocess.TimeoutExpired:
+        pass
+    # communicate() keeps what it read here (CPython 3.6 to 3.12); empty if that ever changes.
+    got = getattr(proc, "_fileobj2output", None) or {}
+    out = b"".join(got.get(proc.stdout, []))
+    err = b"".join(got.get(proc.stderr, []))
+    return out, err + b"\n(output may be incomplete: a pipe stayed open after the kill)"
+
+
+def agent_env(vendor=None):
+    """This script's environment without any GIT_* variable: GIT_DIR, GIT_WORK_TREE and the
+    like would point the agent's git at a repository the folder checks never saw. For copilot,
+    also strip ambient permission/model/plugin/instruction override variables and disable
+    automatic plugin discovery and startup plugin updates."""
+    env = {k: v for k, v in os.environb.items() if not k.startswith(b"GIT_")}
+    if vendor == "copilot":
+        for key in COPILOT_STRIP_ENV:
+            env.pop(key, None)
+        env[b"COPILOT_PLUGIN_DIR_ONLY"] = b"true"
+        env[b"COPILOT_AUTO_UPDATE"] = b"false"
+    return env
+
+
+def kill_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def run(argv, folder, seconds, vendor=None):
+    """(exit code or None on timeout, stdout bytes, stderr bytes). The agent runs in its own
+    process group, killed on a timeout, on a signal to this script, and after a normal exit
+    (whatever the agent left running). Arguments go as bytes (see as_bytes); the environment
+    is agent_env(vendor). The stop signals are blocked while Popen runs, so one cannot land after
+    the fork and before `proc` exists; the agent starts with this script's earlier mask."""
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+
+    def child_mask():
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+
+    try:
+        proc = subprocess.Popen([as_bytes(a) for a in argv], cwd=folder, env=agent_env(vendor),
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, start_new_session=True,
+                                preexec_fn=child_mask)
+    except BaseException as exc:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+        if isinstance(exc, (OSError, ValueError, subprocess.SubprocessError)):
+            raise Refusal("cannot start {} ({})".format(display(argv[0]), why(exc)))
+        raise
+    try:
+        # A signal that arrived during Popen is delivered here, inside the try.
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+        try:
+            out, err = proc.communicate(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            kill_group(proc)
+            out, err = drain(proc)
+            return None, out, err
+        kill_group(proc)
+        return proc.returncode, out, err
+    except BaseException:
+        kill_group(proc)
+        try:
+            proc.wait(timeout=DRAIN_SECONDS)
+        except BaseException:
+            pass
+        raise
+
+
+# ---- 5. and 6. the result ---------------------------------------------------------------------
+
+def verdict_of(text):
+    """The verdict, "approve" or "request changes", from the response's literal last non-empty
+    line. Lines are split on "\\n" only ("\\r\\n" and "\\r" first become "\\n"); str.splitlines
+    would also split on \\x0b, \\x0c, \\x1c-\\x1e, \\x85 and U+2028/2029. None when that line is
+    a fence line or inside a fenced block (fences are tracked over the whole text; one left
+    open fails), a `>` quote, indented 4 or more spaces or by a tab, or not exactly a verdict
+    (VERDICT_RE)."""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    last, last_fenced, fence = None, False, None
+    for line in lines:
+        mark = FENCE_RE.match(line)
+        if fence is not None:
+            fenced = True
+            # A closing fence: the opening character, at least as long, nothing after it.
+            if mark and mark.group(1)[0] == fence[0] and len(mark.group(1)) >= len(fence) \
+                    and not mark.group(2).strip(" \t"):
+                fence = None
+        elif mark and not (mark.group(1)[0] == "`" and "`" in mark.group(2)):
+            fenced = True
+            fence = mark.group(1)
+        else:
+            fenced = False
+        if line.strip(" \t"):
+            last, last_fenced = line, fenced
+    if fence is not None or last is None or last_fenced:
+        return None
+    if last.startswith("\t") or last.startswith("    "):
+        return None
+    body = last.lstrip(" ").rstrip(" \t")
+    if body.startswith(">"):
+        return None
+    found = VERDICT_RE.fullmatch(body)
+    if not found:
+        return None
+    return "approve" if found.group("word").lower() == "approve" else "request changes"
+
+
+def _finite_nonneg(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        val = float(value)
+    except OverflowError:
+        return None
+    if not (math.isfinite(val) and val >= 0):
+        return None
+    return 0.0 if val == 0 else val
+
+
+def read_copilot_usage(path):
+    """Read optional JSON written by copilot --usage-output-file without following symlinks."""
+    if not path:
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_SCAN_BYTES:
+            return None
+        chunks, total = [], 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_SCAN_BYTES:
+                return None
+            chunks.append(chunk)
+        data = json.loads(b"".join(chunks).decode("utf-8", "replace"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+    finally:
+        os.close(fd)
+
+
+def parse_copilot_jsonl(raw_text):
+    """Parse copilot --output-format json stdout into a list of JSON event objects.
+    Splits on '\\n' only (stripping a single trailing '\\r') so literal U+2028/U+2029/U+0085
+    inside JSON strings emitted by Node.js stay intact, and non-ASCII whitespace lines are not
+    silently skipped."""
+    events = []
+    for lineno, line in enumerate(raw_text.split("\n"), 1):
+        if line.endswith("\r"):
+            line = line[:-1]
+        stripped = line.strip(" \t")
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except ValueError:
+            raise Refusal("stdout is not JSON (line {})".format(lineno))
+        if not isinstance(obj, dict):
+            raise Refusal("stdout line {} is JSON but not an object".format(lineno))
+        events.append(obj)
+    if not events:
+        raise Refusal("stdout is not JSON")
+    return events
+
+
+def _is_copilot_subagent_event(ev, data):
+    return bool(ev.get("agentId") or data.get("agentId")
+                or ev.get("parentToolCallId") or data.get("parentToolCallId"))
+
+
+def copilot_response_of(events, usage_data=None):
+    """Validate copilot JSONL events and return (response text, structured output dict, ai_credits)."""
+    result_events = []
+    session_errors = []
+    aborts = []
+    perm_denials = []
+    pending_perms = collections.OrderedDict()
+    unkeyed_perms = []
+    tool_denials = []
+    disallowed_tools = []
+    tool_names = {}
+    perm_names = {}
+    last_message = None
+    checkpoint_nano = None
+
+    for ev in events:
+        etype = ev.get("type")
+        data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+        if etype == "result":
+            result_events.append(ev)
+        elif etype == "session.error":
+            msg = data.get("message") or data.get("errorCode") or data.get("errorType") or "unknown"
+            session_errors.append(str(msg))
+        elif etype == "abort":
+            reason = data.get("reason") or data.get("message") or "aborted"
+            aborts.append(str(reason))
+        elif etype == "tool.execution_start":
+            cid = data.get("toolCallId")
+            tname = data.get("toolName")
+            if isinstance(cid, str) and isinstance(tname, str) and tname:
+                tool_names[cid] = tname
+            is_disallowed = (
+                (isinstance(tname, str) and tname in COPILOT_EXCLUDED_TOOLS)
+                or bool(data.get("mcpServerName") or data.get("mcpConfigServerName")
+                        or data.get("mcpToolName") or data.get("shellToolInfo"))
+                or data.get("readOnly") is False
+            )
+            if is_disallowed:
+                label = tname if isinstance(tname, str) and tname else (
+                    data.get("mcpToolName") or data.get("mcpServerName") or "tool")
+                disallowed_tools.append(str(label))
+        elif etype == "permission.requested":
+            rid = data.get("requestId")
+            req = data.get("permissionRequest") if isinstance(data.get("permissionRequest"), dict) else {}
+            kind = req.get("kind") or req.get("toolName")
+            label = str(kind) if isinstance(kind, str) and kind else "?"
+            if isinstance(rid, str) and rid:
+                perm_names[rid] = label
+                pending_perms[rid] = label
+            else:
+                unkeyed_perms.append(label)
+        elif etype == "permission.completed":
+            rid = data.get("requestId")
+            if isinstance(rid, str) and rid:
+                pending_perms.pop(rid, None)
+            res = data.get("result") if isinstance(data.get("result"), dict) else {}
+            kind = res.get("kind")
+            if not (isinstance(kind, str) and kind in COPILOT_APPROVED_PERMISSIONS):
+                label = perm_names.get(rid) if isinstance(rid, str) else None
+                if label and isinstance(kind, str) and kind:
+                    perm_denials.append("{} ({})".format(label, kind))
+                else:
+                    perm_denials.append(str(label or kind or "?"))
+        elif etype == "tool.execution_complete":
+            if data.get("success") is False:
+                err = data.get("error") if isinstance(data.get("error"), dict) else {}
+                code = err.get("code")
+                if isinstance(code, str) and "denied" in code.lower():
+                    cid = data.get("toolCallId")
+                    label = tool_names.get(cid) if isinstance(cid, str) else None
+                    tool_denials.append(label or "tool")
+        elif etype == "assistant.message" and not _is_copilot_subagent_event(ev, data):
+            last_message = data
+        elif etype == "session.usage_checkpoint":
+            val = _finite_nonneg(data.get("totalNanoAiu"))
+            if val is not None:
+                checkpoint_nano = val
+
+    for label in list(pending_perms.values()) + unkeyed_perms:
+        perm_denials.append("{} (incomplete)".format(label))
+
+    if session_errors:
+        raise Refusal("copilot session error: {}".format("; ".join(session_errors)))
+    if aborts:
+        raise Refusal("copilot aborted: {}".format("; ".join(aborts)))
+    if not result_events:
+        raise Refusal('copilot output has no "result" event')
+    if len(result_events) > 1:
+        raise Refusal('copilot output has {} "result" events, expected 1'.format(len(result_events)))
+    result_event = result_events[0]
+    if events[-1] is not result_event:
+        raise Refusal('copilot output has events after "result"')
+    exit_code = result_event.get("exitCode")
+    if type(exit_code) is not int or exit_code != 0:
+        raise Refusal("copilot result exitCode is {}, not 0".format(json.dumps(exit_code)))
+    outcome = result_event.get("outcome")
+    if outcome is not None and outcome != "success":
+        raise Refusal("copilot outcome is {}".format(json.dumps(outcome)))
+    if perm_denials:
+        raise Refusal("copilot permission denials: {}".format(", ".join(perm_denials)))
+    if disallowed_tools:
+        raise Refusal("copilot ran disallowed tools: {}".format(", ".join(disallowed_tools)))
+    if tool_denials:
+        raise Refusal("copilot denied tools: {}".format(", ".join(tool_denials)))
+    if isinstance(last_message, dict) and last_message.get("toolRequests"):
+        raise Refusal("copilot ended with pending tool requests")
+    text = last_message.get("content") if isinstance(last_message, dict) else None
+    if not isinstance(text, str) or not text.strip():
+        raise Refusal("empty response")
+
+    nano = _finite_nonneg(usage_data.get("totalNanoAiu")) if isinstance(usage_data, dict) else None
+    if nano is None:
+        nano = checkpoint_nano
+    ai_credits = round(nano / 1e9, 6) if nano is not None else None
+
+    output = collections.OrderedDict([("result", result_event)])
+    if isinstance(usage_data, dict):
+        output["usage_file"] = usage_data
+    output["events"] = events
+    return text, output, ai_credits
+
+
+def response_of(vendor, data):
+    """The response text, or a Refusal naming what is wrong with the envelope."""
+    if not isinstance(data, dict):
+        raise Refusal("stdout is JSON but not an object")
+    if vendor == "agy":
+        if data.get("status") != "SUCCESS":
+            raise Refusal("agy status is {}, not SUCCESS".format(json.dumps(data.get("status"))))
+        denied = data.get("denied_actions")
+        if denied:
+            names = [d.get("action", "?") if isinstance(d, dict) else str(d) for d in denied] \
+                if isinstance(denied, list) else [str(denied)]
+            raise Refusal("agy denied actions: {}".format(", ".join(map(str, names))))
+        text = data.get("response")
+    else:
+        if data.get("type") != "result":
+            raise Refusal("claude output type is {}, not \"result\"".format(
+                json.dumps(data.get("type"))))
+        if data.get("is_error") is True:
+            raise Refusal("claude reported an error (subtype {})".format(
+                json.dumps(data.get("subtype"))))
+        if data.get("is_error") is not False:
+            raise Refusal("claude is_error is {}, not false".format(
+                json.dumps(data.get("is_error"))))
+        if data.get("subtype") != "success":
+            raise Refusal("claude subtype is {}, not \"success\"".format(
+                json.dumps(data.get("subtype"))))
+        denials = data.get("permission_denials")
+        if denials:
+            names = [d.get("tool_name", "?") if isinstance(d, dict) else str(d) for d in denials] \
+                if isinstance(denials, list) else [str(denials)]
+            raise Refusal("claude permission denials: {}".format(", ".join(map(str, names))))
+        text = data.get("result")
+    if not isinstance(text, str) or not text.strip():
+        raise Refusal("empty response")
+    return text
+
+
+def raw_bytes(code, out, err):
+    head = "exit: {}\n--- stdout ---\n".format("timeout" if code is None else code)
+    return head.encode("utf-8") + (out or b"") + b"\n--- stderr ---\n" + (err or b"")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="review", description="One-shot read-only review by a fresh agent, from a run folder.")
+    ap.add_argument("--vendor", required=True, choices=["claude", "agy", "copilot"])
+    ap.add_argument("--folder", required=True, help="the run folder: only the files to review")
+    ap.add_argument("--prompt-file", required=True, help="the prompt (may live outside the folder)")
+    ap.add_argument("--model")
+    ap.add_argument("--effort")
+    ap.add_argument("--context", choices=list(COPILOT_CONTEXT_CHOICES),
+                    help="copilot context window tier (copilot only; default {})".format(COPILOT_DEFAULT_CONTEXT))
+    ap.add_argument("--project",
+                    help="agy project id or name (agy only; falls back to ${})".format(REVIEW_PROJECT_ENV))
+    ap.add_argument("--title", help="one-line review title prepended to the prompt")
+    ap.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT,
+                    help="seconds the agent may take (default %(default)s; the run is killed "
+                         "$REVIEW_GRACE_SECONDS, default {}, seconds after)".format(GRACE_SECONDS))
+    ap.add_argument("--forbid-file", help="one regular expression per line; any match refuses")
+    ap.add_argument("--dry-run", action="store_true", help="print the command as JSON, run nothing")
+    args = ap.parse_args(argv)
+    if args.timeout < 1:
+        fail("--timeout must be at least 1 second")
+    if not args.folder:
+        # An unset variable in a wrapper must not make the current folder the run folder.
+        fail("--folder is empty")
+    if args.project is not None and args.vendor != "agy":
+        fail("--project is for --vendor agy only")
+    if args.context is not None and args.vendor != "copilot":
+        fail("--context is for --vendor copilot only")
+    project_spec, project_source = None, "--project"
+    if args.vendor == "agy":
+        if args.project is not None:
+            try:
+                project_spec = validate_project_spec(args.project, source="--project")
+            except Refusal as exc:
+                fail(str(exc))
+        else:
+            env_proj = os.environ.get(REVIEW_PROJECT_ENV)
+            if env_proj is not None and env_proj != "":
+                try:
+                    project_spec = validate_project_spec(env_proj, source=REVIEW_PROJECT_ENV)
+                except Refusal as exc:
+                    fail(str(exc))
+                project_source = REVIEW_PROJECT_ENV
+    title = None
+    if args.title is not None:
+        try:
+            title = validate_title(args.title)
+        except Refusal as exc:
+            fail(str(exc))
+
+    project_id = None
+    try:
+        grace = grace_seconds()
+        folder = os.path.realpath(args.folder)
+        if folder == os.path.dirname(folder):
+            # Before any output folder is touched: <D>.review would sit at the top of the disk.
+            raise Refusal("{} is the root folder".format(display(folder)))
+        if not os.path.isdir(folder):
+            raise Refusal("{} is not a directory".format(display(folder)))
+        out_dir = output_folder(folder)
+        if not args.dry_run:
+            clear_outputs(out_dir, args.vendor)
+        check_not_in_git(folder)
+        # The cheap refusals (config names, old outputs, and in the walk symlinks, special files
+        # and hard links) come before any file is hashed.
+        before = snapshot(folder, check=lambda entries: (check_no_project_config(entries),
+                                                         check_no_old_outputs(folder)))
+        entries = before[1]
+        prompt = read_prompt(args.prompt_file)
+        extras = []
+        if title is not None:
+            extras.append(("--title", title))
+        if project_spec is not None:
+            project_id, project_name = resolve_agy_project(project_spec, source=project_source)
+            extras.append((project_source, project_spec))
+            extras.append(("project id", project_id))
+            extras.append(("project name", project_name))
+        if args.forbid_file is not None:
+            scan(folder, entries, read_patterns(args.forbid_file), prompt, extras=extras)
+    except Refusal as exc:
+        fail(str(exc))
+    except OSError as exc:
+        fail("cannot read {} ({})".format(display(exc.filename or "a file"), why(exc)))
+    except (ValueError, UnicodeError) as exc:
+        fail("bad input ({})".format(exc))
+
+    body = (title + "\n\n" + prompt) if title is not None else prompt
+    full_prompt = body.rstrip() + VERDICT_SUFFIX
+    if full_prompt.lstrip()[:1] in ("-", "/"):
+        full_prompt = PROMPT_LEAD + full_prompt
+    if args.dry_run:
+        argv = build_argv(
+            args, full_prompt, project_id=project_id,
+            copilot_log_dir="<temp log dir>" if args.vendor == "copilot" else None,
+            copilot_usage_file="<temp usage file>" if args.vendor == "copilot" else None,
+        )
+        # display(): arguments decoded under a C locale hold surrogate escapes, which would
+        # come out as unpaired \udcXX escapes, not valid JSON text.
+        shown = [display(a) for a in argv[:-1]] + ["<prompt: {} chars>".format(len(full_prompt))]
+        emit(sys.stdout, json.dumps(shown, indent=2) + "\n")
+        return 0
+
+    try:
+        make_output_folder(out_dir)
+    except Refusal as exc:
+        fail(str(exc))
+    except OSError as exc:
+        fail("cannot create the output folder {} ({})".format(display(out_dir), why(exc)))
+    raw_name = output_names(args.vendor)[2]
+    raw_path = os.path.join(out_dir, raw_name)
+    copilot_tmp = None
+    copilot_usage_data = None
+    old_handlers = {}
+    try:
+        for sig in STOP_SIGNALS:
+            # A signal inherited as ignored (SIGHUP under nohup, SIGINT or SIGQUIT in a
+            # background job) stays ignored: the caller chose not to be stopped by it.
+            if signal.getsignal(sig) is not signal.SIG_IGN:
+                old_handlers[sig] = signal.signal(sig, on_signal)
+        copilot_log_dir = copilot_usage_file = None
+        if args.vendor == "copilot":
+            copilot_tmp = tempfile.TemporaryDirectory(prefix="review_copilot_")
+            copilot_log_dir = os.path.join(copilot_tmp.name, "logs")
+            os.mkdir(copilot_log_dir)
+            copilot_usage_file = os.path.join(copilot_tmp.name, "usage.json")
+        argv = build_argv(
+            args, full_prompt, project_id=project_id,
+            copilot_log_dir=copilot_log_dir, copilot_usage_file=copilot_usage_file,
+        )
+        if args.vendor == "copilot":
+            code, out, err = run(argv, folder, args.timeout + grace, vendor="copilot")
+        else:
+            code, out, err = run(argv, folder, args.timeout + grace)
+        if copilot_usage_file is not None:
+            copilot_usage_data = read_copilot_usage(copilot_usage_file)
+    except Refusal as exc:
+        fail(str(exc))
+    except Interrupted as exc:
+        fail("interrupted by signal {}; the agent's process group was killed".format(exc.args[0]))
+    except (OSError, ValueError, UnicodeError) as exc:
+        fail("the run failed ({})".format(why(exc)))
+    finally:
+        if copilot_tmp is not None:
+            mask = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+            try:
+                copilot_tmp.cleanup()
+            except OSError:
+                pass
+            finally:
+                for sig, handler in old_handlers.items():
+                    signal.signal(sig, handler)
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        else:
+            for sig, handler in old_handlers.items():
+                signal.signal(sig, handler)
+
+    ai_credits = None
+    try:
+        change = folder_change(folder, before)
+        if change:
+            raise Refusal("the run folder changed during the run ({})".format(change))
+        if code is None:
+            raise Refusal("timed out after {} seconds".format(args.timeout + grace))
+        if code != 0:
+            raise Refusal("{} exited with {}".format(args.vendor, code))
+        if args.vendor == "copilot":
+            events = parse_copilot_jsonl(out.decode("utf-8", "replace"))
+            text, data, ai_credits = copilot_response_of(events, usage_data=copilot_usage_data)
+        else:
+            try:
+                data = json.loads(out.decode("utf-8", "replace").strip())
+            except ValueError:
+                raise Refusal("stdout is not JSON")
+            text = response_of(args.vendor, data)
+        verdict = verdict_of(text)
+        if verdict is None:
+            raise Refusal("the response's last non-empty line is not exactly `Verdict: approve` "
+                          "or `Verdict: request changes` (outside code blocks and quotes)")
+        # Encoded before any file is opened: a lone surrogate from the JSON becomes "?".
+        record_items = [("vendor", args.vendor), ("verdict", verdict)]
+        if ai_credits is not None:
+            record_items.append(("ai_credits", ai_credits))
+        record_items.append(("output", data))
+        record = collections.OrderedDict(record_items)
+        json_bytes = (json.dumps(record, indent=2, ensure_ascii=False) + "\n").encode(
+            "utf-8", "replace")
+        md_bytes = (text if text.endswith("\n") else text + "\n").encode("utf-8", "replace")
+    except Refusal as exc:
+        try:
+            write_new(out_dir, raw_name, raw_bytes(code, out, err))
+        except (OSError, Refusal) as werr:
+            fail("{} (and the raw output could not be saved in {}: {})".format(
+                exc, display(out_dir), why(werr)))
+        fail("{} (raw output: {}; output folder: {})".format(
+            exc, display(raw_path), display(out_dir)))
+    except (ValueError, UnicodeError) as exc:
+        fail("cannot read the output ({})".format(exc))
+
+    names = output_names(args.vendor)
+    written = []
+    try:
+        # The .md first: the .json marks a finished review.
+        written.append(write_new(out_dir, names[1], md_bytes))
+        written.append(write_new(out_dir, names[0], json_bytes))
+    except (OSError, Refusal) as exc:
+        for path in written:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        fail("cannot write the review files ({})".format(why(exc)))
+    summary = "Verdict: {}\nOutput folder: {}\n".format(verdict, display(out_dir))
+    if ai_credits is not None:
+        summary += "AI credits: {:.4f}\n".format(ai_credits)
+    emit(sys.stdout, summary)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
