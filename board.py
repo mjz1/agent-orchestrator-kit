@@ -616,10 +616,17 @@ def row_checkout(board, row, encoding=None, strict=False):
     return os.path.normpath(found.checkout)
 
 
-def ensure_worker_excludes(target_dir, include_worktrees_dir=False, extra_probes=()):
+def _escape_gitignore_rel(rel):
+    """Escape gitignore glob metacharacters in a literal relative folder path."""
+    return re.sub(r"([\\*?\[\]])", r"\\\1", rel)
+
+
+def ensure_worker_excludes(target_dir, include_worktrees_dir=False, worker_names=(),
+                           extra_patterns=(), extra_probes=()):
     """Ensure worker private files (and `.claude/worktrees/` when INCLUDE_WORKTREES_DIR) are
-    excluded in TARGET_DIR's git common `info/exclude`, and verify with `git check-ignore` that
-    they are effectively ignored before launching a worker or writing private files."""
+    excluded in TARGET_DIR's git common `info/exclude`, reject tracked private worker paths, and
+    verify with `git check-ignore -z --stdin` that actual worker files are effectively ignored
+    before launching a worker or writing private files."""
     if not target_dir or not os.path.isdir(target_dir):
         return
     git_env = dict(os.environ, LC_ALL="C")
@@ -645,42 +652,88 @@ def ensure_worker_excludes(target_dir, include_worktrees_dir=False, extra_probes
     info_dir = os.path.join(common, "info")
     excl_path = os.path.join(info_dir, "exclude")
 
+    names = []
+    for w in tuple(worker_names) + ("orc-probe",):
+        if isinstance(w, str) and w and "/" not in w and "\0" not in w and w not in names:
+            names.append(w)
+
     patterns = []
     probes = []
+    tracked_checks = []
     if include_worktrees_dir:
         patterns.append(".claude/worktrees/")
-        probes.append(".claude/worktrees/orc-probe")
-    for pat, prb in (("/INBOX_*.md", "INBOX_orc-probe.md"),
-                     ("/DECISIONS_*.md", "DECISIONS_orc-probe.md"),
-                     ("/HANDOFF*.md", "HANDOFF_orc-probe.md")):
+        for w in names:
+            probes.append(f".claude/worktrees/{w}")
+    for pat in ("/INBOX_*.md", "/DECISIONS_*.md", "/HANDOFF*.md"):
         patterns.append(pat)
-        probes.append(prb)
+    for w in names:
+        for fn in (f"INBOX_{w}.md", f"DECISIONS_{w}.md", f"HANDOFF_{w}.md"):
+            probes.append(fn)
+            if w != "orc-probe":
+                tracked_checks.append(fn)
+
     real_target = os.path.realpath(target_dir)
+    rel = ""
+    esc_rel = ""
     if real_target != top:
-        rel = os.path.relpath(real_target, top).replace(os.sep, "/")
-        if rel and not rel.startswith(".."):
+        cand_rel = os.path.relpath(real_target, top).replace(os.sep, "/")
+        if cand_rel and not cand_rel.startswith(".."):
+            rel = cand_rel
+            esc_rel = _escape_gitignore_rel(rel)
             if rel == ".claude/worktrees" or rel.startswith(".claude/worktrees/"):
                 if ".claude/worktrees/" not in patterns:
                     patterns.insert(0, ".claude/worktrees/")
-                probes.append(f"{rel}/INBOX_orc-probe.md")
+                for w in names:
+                    for fn in (f"{rel}/INBOX_{w}.md", f"{rel}/DECISIONS_{w}.md", f"{rel}/HANDOFF_{w}.md"):
+                        probes.append(fn)
+                        if w != "orc-probe":
+                            tracked_checks.append(fn)
             else:
-                for pat, prb in ((f"/{rel}/INBOX_*.md", f"{rel}/INBOX_orc-probe.md"),
-                                 (f"/{rel}/DECISIONS_*.md", f"{rel}/DECISIONS_orc-probe.md"),
-                                 (f"/{rel}/HANDOFF*.md", f"{rel}/HANDOFF_orc-probe.md")):
+                for pat in (f"/{esc_rel}/INBOX_*.md", f"/{esc_rel}/DECISIONS_*.md", f"/{esc_rel}/HANDOFF*.md"):
                     patterns.append(pat)
-                    probes.append(prb)
+                for w in names:
+                    for fn in (f"{rel}/INBOX_{w}.md", f"{rel}/DECISIONS_{w}.md", f"{rel}/HANDOFF_{w}.md"):
+                        probes.append(fn)
+                        if w != "orc-probe":
+                            tracked_checks.append(fn)
+
+    for epat in extra_patterns:
+        adj_pat = (f"/{esc_rel}{epat}" if (rel and epat.startswith("/")) else
+                   f"/{esc_rel}/{epat}" if rel else epat)
+        if adj_pat not in patterns:
+            patterns.append(adj_pat)
+        raw_dir = epat.strip("/")
+        if raw_dir:
+            chk_dir = f"{rel}/{raw_dir}" if rel else raw_dir
+            if chk_dir not in tracked_checks:
+                tracked_checks.append(chk_dir)
+
     for ep in extra_probes:
-        if ep not in probes:
-            probes.append(ep)
+        adj_prb = f"{rel}/{ep}" if rel else ep
+        if adj_prb not in probes:
+            probes.append(adj_prb)
+        if adj_prb not in tracked_checks and "probe" not in os.path.basename(ep):
+            tracked_checks.append(adj_prb)
+
+    if tracked_checks:
+        ls_res = subprocess.run(["git", "-C", top, "ls-files", "-z", "--"] + tracked_checks,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env)
+        if ls_res.returncode != 0:
+            err = os.fsdecode(ls_res.stderr or b"").strip()
+            sys.exit(f"Could not verify tracked files in {target_dir}: {err or f'git ls-files exited {ls_res.returncode}'}.")
+        tracked = [os.fsdecode(p) for p in ls_res.stdout.split(b"\0") if p]
+        if tracked:
+            sys.exit(f"Private worker path(s) are tracked by git in {target_dir} "
+                     f"({', '.join(tracked[:5])}); refusing to launch or write private worker files.")
 
     def _unignored():
-        chk = subprocess.run(["git", "-C", top, "check-ignore", "--stdin"],
-                             input="\n".join(probes) + "\n", stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             universal_newlines=True, env=git_env)
+        payload = b"\0".join(os.fsencode(p) for p in probes) + b"\0"
+        chk = subprocess.run(["git", "-C", top, "check-ignore", "-z", "--stdin"],
+                             input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env)
         if chk.returncode not in (0, 1):
-            err = (chk.stderr or "").strip()
+            err = os.fsdecode(chk.stderr or b"").strip()
             sys.exit(f"Could not verify git exclusions in {target_dir}: {err or f'git check-ignore exited {chk.returncode}'}.")
-        ignored = set(chk.stdout.splitlines())
+        ignored = {os.fsdecode(p) for p in chk.stdout.split(b"\0") if p}
         return [p for p in probes if p not in ignored]
 
     missing = _unignored()
@@ -694,10 +747,13 @@ def ensure_worker_excludes(target_dir, include_worktrees_dir=False, extra_probes
                 existing = {l.rstrip("\r\n") for l in fh}
         extra_pats = []
         for ep in extra_probes:
-            if ep in missing:
+            adj_prb = f"{rel}/{ep}" if rel else ep
+            if adj_prb in missing:
                 head = ep.split("/", 1)[0]
-                if head and f"/{head}/" not in patterns and f"/{head}/" not in extra_pats:
-                    extra_pats.append(f"/{head}/")
+                if head:
+                    cand = f"/{esc_rel}/{_escape_gitignore_rel(head)}/" if rel else f"/{_escape_gitignore_rel(head)}/"
+                    if cand not in patterns and cand not in extra_pats:
+                        extra_pats.append(cand)
         to_add = [pat for pat in patterns + extra_pats if pat not in existing]
         if to_add:
             with open(excl_path, "a", encoding="utf-8") as fh:
@@ -2516,9 +2572,10 @@ def launch(board, lines, git, args):
         print(f"message: {message}")
         return
 
-    ensure_worker_excludes(checkout, include_worktrees_dir=("-w" in opts or bool(wt)))
+    wnames = tuple(dict.fromkeys(w for w in (row, name) if w))
+    ensure_worker_excludes(checkout, include_worktrees_dir=("-w" in opts or bool(wt)), worker_names=wnames)
     if os.path.realpath(start_in) != os.path.realpath(checkout):
-        ensure_worker_excludes(start_in)
+        ensure_worker_excludes(start_in, worker_names=wnames)
     pids_before = set(socket_pids())
     res = subprocess.run(first, cwd=start_in, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          universal_newlines=True, env=claude_env())
@@ -2904,7 +2961,7 @@ def agy_shell_line(wt, name, token="ATTEMPT", review_project=None, unset_review_
         exports = [copilot.NO_AUTO_UPDATE, copilot.COMPACT]
         if allow_all:
             exports.append(copilot.ALLOW_ALL_ENV)
-        elif unset_allow_all:
+        else:
             parts.append("unset COPILOT_ALLOW_ALL")
         parts.append("export " + " ".join(exports))
     else:
@@ -3210,10 +3267,11 @@ def launch_agy(board, lines, git, name, row, at, cell, agent, opts):
         print(f"  herdr agent prompt {name} {shlex.quote(agy.first_prompt(name))}")
         print(f"  record the conversation id (its status file, {agy.status_path(name)}) in {row}'s Session id cell")
         return
-    ensure_worker_excludes(checkout, include_worktrees_dir=("-w" in opts))
+    wnames = tuple(dict.fromkeys(w for w in (row, name) if w))
+    ensure_worker_excludes(checkout, include_worktrees_dir=("-w" in opts), worker_names=wnames)
     made = make_worktree(checkout, wt, name)
     wt = os.path.realpath(wt)
-    ensure_worker_excludes(wt)
+    ensure_worker_excludes(wt, worker_names=wnames)
     common = agy.git_common_dir(wt)
     if not common:
         sys.exit(f"git cannot read {wt}: look at it; nothing started.")
@@ -3350,10 +3408,11 @@ def _launch_copilot(board, lines, git, name, row, wt, checkout, label, model, ef
         print(f"  record the session id in {row}'s Session id cell")
         return
 
-    ensure_worker_excludes(checkout, include_worktrees_dir=("-w" in opts))
+    wnames = tuple(dict.fromkeys(w for w in (row, name) if w))
+    ensure_worker_excludes(checkout, include_worktrees_dir=("-w" in opts), worker_names=wnames)
     made = make_worktree(checkout, wt, name)
     wt = os.path.realpath(wt)
-    ensure_worker_excludes(wt)
+    ensure_worker_excludes(wt, worker_names=wnames)
     common = copilot.git_common_dir(wt)
     if not common:
         sys.exit(f"git cannot read {wt}: look at it; nothing started.")
@@ -3577,19 +3636,25 @@ def agy_stage(board, lines, wt, brief_file, name, kit, left="Nothing started.", 
     stage_fn = copilot.stage if vendor == "copilot" else agy.stage
     stage_dir = vendor_stage(vendor)
     stage_path = os.path.join(wt, stage_dir)
-    had_stage = os.path.lexists(stage_path)
-    ensure_worker_excludes(wt)
+    if os.path.islink(stage_path):
+        sys.exit(f"The worker's files could not be staged in {wt}/{stage_dir}: "
+                 f"{stage_path} is a symlink: the kit writes only into a folder of the worktree. {left}")
+    wnames = tuple(dict.fromkeys(w for w in (rowkey, name) if w))
+    try:
+        ensure_worker_excludes(
+            wt,
+            worker_names=wnames,
+            extra_patterns=(f"/{stage_dir}/",),
+            extra_probes=(f"{stage_dir}/BRIEF.md", f"{stage_dir}/WORKER.md", f"{stage_dir}/RULES.md",
+                          f"{stage_dir}/report", f"{stage_dir}/report.json", f"{stage_dir}/messages/probe.md"),
+        )
+    except SystemExit as e:
+        sys.exit(f"{e.code} {left}")
     try:
         stage_fn(wt, brief_file, name, kit, agy_inbox(board, lines, name, wt, rowkey),
                  board.parent.resolve() / "ADDRESS")
     except (OSError, UnicodeError) as e:
         sys.exit(f"The worker's files could not be staged in {wt}/{stage_dir}: {e}. {left}")
-    try:
-        ensure_worker_excludes(wt, extra_probes=(f"{stage_dir}/BRIEF.md", f"{stage_dir}/WORKER.md"))
-    except SystemExit as e:
-        if not had_stage:
-            shutil.rmtree(stage_path, ignore_errors=True)
-        sys.exit(f"{e.code} {left}")
 
 
 def agy_worker(row):
@@ -3964,7 +4029,15 @@ def _open_kit_messages_dir(msg_dir, create=False):
     When CREATE is True, creates MSG_DIR (racing safely on FileExistsError) and `.gitignore`.
     Returns (pathlib.Path(msg_dir), dir_fd); caller must close dir_fd."""
     msg_dir = pathlib.Path(msg_dir)
+    if os.path.islink(str(msg_dir)):
+        raise OSError(f"{msg_dir} is not a real folder (symlink)")
     if create:
+        try:
+            ensure_worker_excludes(str(msg_dir.parent),
+                                   extra_patterns=(f"/{msg_dir.name}/",),
+                                   extra_probes=(f"{msg_dir.name}/probe.md",))
+        except SystemExit as e:
+            raise OSError(str(e.code))
         try:
             os.mkdir(str(msg_dir), 0o755)
         except FileExistsError:
@@ -3987,10 +4060,6 @@ def _open_kit_messages_dir(msg_dir, create=False):
             else:
                 with os.fdopen(gfd, "wb") as fh:
                     fh.write(b"*\n")
-            try:
-                ensure_worker_excludes(str(msg_dir.parent), extra_probes=(f"{msg_dir.name}/probe.md",))
-            except SystemExit as e:
-                raise OSError(str(e.code))
         return msg_dir, dfd
     except BaseException:
         os.close(dfd)
@@ -4417,6 +4486,12 @@ def claude_stop(board, lines, git, row, wait):
     if np:
         sys.exit("Not stopped: " + np)
     name = key(row["session"])
+    try:
+        r_co = row_checkout(board, row, strict=True)
+    except SystemExit as e:
+        sys.exit(f"Not sent: {e.code}")
+    if not r_co:
+        sys.exit("Not sent: " + NO_CHECKOUT)
     sid = full_id(row)
     if not sid:
         sys.exit(f"Not stopped: {name} has no session id in its row.")
@@ -4491,6 +4566,12 @@ def claude_send(board, lines, git, row, body, wait, via_wake=False):
     if np:
         sys.exit("Not sent: " + np)
     name = key(row["session"])
+    try:
+        r_co = row_checkout(board, row, strict=True)
+    except SystemExit as e:
+        sys.exit(f"Not sent: {e.code}")
+    if not r_co:
+        sys.exit("Not sent: " + NO_CHECKOUT)
     sid = full_id(row)
     if not sid:
         sys.exit(f"Not sent: {name} has no session id in its row.")
@@ -5467,8 +5548,9 @@ def agy_wake(board, lines, git, args):
         print(f"  herdr agent prompt {name} {shlex.quote(text)}")
         return
     agy_clean(board, git)  # before the worker starts, as launch does
-    ensure_worker_excludes(checkout)
-    ensure_worker_excludes(wt)
+    wnames = tuple(dict.fromkeys(w for w in (rowkey, name) if w))
+    ensure_worker_excludes(checkout, worker_names=wnames)
+    ensure_worker_excludes(wt, worker_names=wnames)
     if vendor == "copilot":
         try:
             copilot.ensure_plugin(name, kit)
@@ -5839,6 +5921,9 @@ def wake(board, lines, git, args):
         sock = f"{socket_dir()}/{pid}.sock" if pid and socket_dir() else None
         addr = f"uds:{sock}" if sock and os.path.exists(sock) else None
     else:
+        ensure_worker_excludes(checkout, include_worktrees_dir=bool(wt), worker_names=(name,))
+        if os.path.realpath(folder) != os.path.realpath(checkout):
+            ensure_worker_excludes(folder, worker_names=(name,))
         if forecast:
             print(name + ":" + forecast)
         seen = {d.get("uuid") for _, d in transcript_entries(sid, OUTCOME)}

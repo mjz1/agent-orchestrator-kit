@@ -1163,6 +1163,29 @@ class TestCopilotPeerMessaging(CopilotBoardCase):
                                                started_at=t_start, require_settled=True)
             self.assertIn("before events.jsonl settled", str(cm2.exception))
 
+    def test_unset_allow_all_and_refuse_tracked_staging_before_writing(self):
+        self.run_board("row", "alpha-clean-cop", "kind=issue-bound", "model=copilot gpt-6.2-sol high",
+                       "worktree=`.claude/worktrees/alpha-clean-cop`; `worktree-alpha-clean-cop`", "state=running")
+        dry = self.launch_cop("alpha-clean-cop", "--dry-run").stdout
+        self.assertIn("unset COPILOT_ALLOW_ALL", dry)
+        self.assertNotIn("COPILOT_ALLOW_ALL=true", dry)
+
+        # If `.copilot-kit/report.json` is tracked in git, launch refuses before overwriting it.
+        wt_tr = self.checkout / ".claude" / "worktrees" / "alpha-tr-cop"
+        git(self.checkout, "worktree", "add", "-q", "-b", "worktree-alpha-tr-cop", str(wt_tr))
+        tracked_cfg = wt_tr / ".copilot-kit" / "report.json"
+        tracked_cfg.parent.mkdir(parents=True, exist_ok=True)
+        tracked_cfg.write_text('{"tracked": true}\n', encoding="utf-8")
+        git(wt_tr, "add", "-f", ".copilot-kit/report.json")
+        git(wt_tr, "commit", "-qm", "track report.json")
+        self.run_board("row", "alpha-tr-cop", "kind=issue-bound", "model=copilot gpt-6.2-sol high",
+                       "worktree=`.claude/worktrees/alpha-tr-cop`; `worktree-alpha-tr-cop`", "state=running")
+        r = self.run_board("launch", "alpha-tr-cop", "--agent", "copilot", "--in", str(wt_tr),
+                           "--brief", str(self.brief), "--wait", "2", ok=False)
+        self.assertIn("tracked by git", r.stderr)
+        self.assertEqual(tracked_cfg.read_text(encoding="utf-8"), '{"tracked": true}\n')
+        self.assertFalse((wt_tr / ".copilot-kit" / "BRIEF.md").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

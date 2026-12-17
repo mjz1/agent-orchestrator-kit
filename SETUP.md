@@ -69,7 +69,8 @@ the start lines for step 7. It creates, all untracked:
 It adds those folders, and the files workers leave at their worktree's root (`/INBOX_*.md`,
 `/DECISIONS_*.md`, `/HANDOFF*.md`), to `.git/info/exclude`, so they never show in `git status`.
 `--state DIR` and `--handoffs DIR` put the folders elsewhere; `--orchestrator-dir DIR` puts the
-start skills in a separate folder (such as a folder holding several repositories' checkouts). A rerun keeps an existing board, `LOCAL.md` and handoff index, commits any uncommitted edits to the
+start skills in a separate folder (such as a folder holding several repositories' checkouts). A
+rerun keeps an existing board, `LOCAL.md` and handoff index, commits any uncommitted edits to the
 board, `LOCAL.md`, `BRIEF_RULES.md` and `account.env`, refreshes the skills, and adds worker-file
 exclusions to every checkout in `LOCAL.md`'s `## Repos` table.
 

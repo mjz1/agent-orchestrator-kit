@@ -597,6 +597,43 @@ class TestMultiRepoLifecycle(ReposCase):
         started = [c for c in json.loads(st.read_text())["calls"] if c["args"][0] != "agents"]
         self.assertEqual(started, [])
 
+        # Worker-specific negation (`!INBOX_tools-in.md`) is also caught on actual worker names
+        # (both `launch` and `wake`), while a non-ASCII / bracketed subfolder succeeds via `-z`.
+        (wt_tools / ".gitignore").write_text("!INBOX_tools-in.md\n")
+        git(wt_tools, "add", ".gitignore")
+        git(wt_tools, "commit", "-qm", "negate specific worker inbox")
+        ref_spec = self.run_board("launch", "tools-in", "--in", str(wt_tools), "--brief", str(brief_file),
+                                  "--wait", "1", ok=False, env=launch_env)
+        self.assertIn("INBOX_tools-in.md", ref_spec.stderr)
+        import socket
+        local_p = self.state / "LOCAL.md"
+        local_p.write_text(local_p.read_text().replace("- Node: nodeA", f"- Node: {socket.gethostname().split('.')[0]}"))
+        git(self.state, "commit", "-qam", "node")
+        self.board_("row", "tools-in", f"id={SID_T}", "state=stopped")
+        ref_wake = self.run_board("wake", "tools-in", "--wait", "1", ok=False, env=launch_env)
+        self.assertIn("INBOX_tools-in.md", ref_wake.stderr)
+
+        unicode_sub = alpha / "données_[1]"
+        unicode_sub.mkdir()
+        self.board_("row", "alpha-sub", "repo=alpha", "worktree=none", "state=running")
+        st.write_text(json.dumps({"mode": "ok", "calls": [], "agents": []}))
+        self.run_board("launch", "alpha-sub", "--in", str(unicode_sub), "--brief", str(brief_file),
+                       "--wait", "1", env=launch_env)
+        chk_sub = subprocess.run(["git", "-C", str(alpha), "check-ignore", "-q",
+                                  "données_[1]/INBOX_alpha-sub.md"])
+        self.assertEqual(chk_sub.returncode, 0)
+
+        # `send --via-wake` to a Claude row whose repo mapping was removed fails closed before stopping it.
+        local_p.write_text("\n".join(l for l in local_p.read_text().splitlines() if "| alpha |" not in l) + "\n")
+        git(self.state, "commit", "-qam", "drop alpha for send")
+        st.write_text(json.dumps({"mode": "ok", "calls": [], "agents": [
+            {"id": SID_T[:8], "sessionId": SID_T, "name": "alpha-in", "cwd": str(wt_in), "state": "done"}
+        ]}))
+        ref_send = self.run_board("send", "alpha-in", "Hello.", "--via-wake", "--wait", "1", ok=False, env=launch_env)
+        self.assertIn("No repo named 'alpha'", ref_send.stderr)
+        stop_calls = [c for c in json.loads(st.read_text())["calls"] if c["args"][:1] == ["stop"]]
+        self.assertEqual(stop_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

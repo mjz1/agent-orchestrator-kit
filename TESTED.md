@@ -172,7 +172,7 @@ differently; check `--version` first.
     invisible to `claude agents`, `stop`, `rm` and `retire`; `retire --close-workspace` safely
     closes shell-only linked-worktree workspaces on Herdr 0.9.5.
 - **Workers in `copilot` (`copilot` 1.0.128, Herdr 0.9.5, Python 3.6)**:
-  - Worker-scoped `--plugin-dir <state>/copilot-plugins/<name>` loads `bin/copilot-guard` on
+  - Worker-scoped `--plugin-dir <agy-state>/copilot-plugins/<name>` loads `bin/copilot-guard` on
     `preToolUse` without touching `~/.copilot` or `.github/`, blocking `herdr`, force pushes,
     pushes to protected branches (`main`, `master`, `origin/HEAD`), branch deletes and
     `gh pr merge` while allowing feature-branch pushes.
