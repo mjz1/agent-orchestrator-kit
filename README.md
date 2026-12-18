@@ -1,42 +1,46 @@
 # Agent orchestrator kit
 
-Run several coding agents on your GitHub repositories at once from one manager session that tracks
-their progress and asks you before anything is pushed, commented, or merged.
+Run several coding agents on your GitHub repositories at once from one manager session (the
+*orchestrator*) that coordinates their work and keeps every outward action behind your approval.
 
 - **One conversation for parallel work.** Assign several issues or PRs across one or more
   repositories without juggling terminal tabs or losing track of which agent is waiting on you.
 - **Control over every outward action.** Nothing is pushed, posted to GitHub, merged, or deleted
-  without your go-ahead (or explicit pre-approval when you assign a task).
+  without your go-ahead — pushes and posts can be pre-approved when you assign a task; merges and
+  deletions are always asked for.
 - **Fresh review before code leaves your machine.** A separate, read-only agent checks every diff
-  before it is pushed — across vendors if you have more than one CLI installed.
-- **Work survives restarts and quota limits.** Task state and handoff notes stay on disk, so you can
-  restart, switch accounts, or move machines without losing what is in flight.
+  before it is pushed — using a second coding-agent tool (such as Claude Code, `agy`, or Copilot)
+  if you have one installed.
+- **Work survives restarts and account limits.** Task state and handoff notes stay on disk, so you
+  can restart or switch accounts without losing what is in flight.
 
 ## What gets installed
 
 - **The kit** (outside your repository, default `~/agent-orchestrator-kit`): scripts and rule
   templates, kept separate so you can update with `git pull`.
 - **Private state and handoffs** (default `.orchestrator/` in your repository): your settings
-  (`LOCAL.md`), task board (`BOARD.md`), and handoff notes in a local-only git repository that is
-  never pushed.
-- **The `/orchestrator` start skill** (`.claude/skills/orchestrator/` and
-  `.agents/skills/orchestrator/`): starts or resumes the manager session in Claude Code or
-  Antigravity (`agy`).
-- **Never touched:** your repository's tracked files, branches, `.gitignore`, or GitHub settings.
-  Everything written inside your checkout is hidden via `.git/info/exclude` so `git status` stays
-  clean.
+  (`LOCAL.md`) and task board (`BOARD.md`) in `.orchestrator/state/` (a local-only git repository,
+  never pushed), and handoff notes in `.orchestrator/handoffs/`.
+- **The `/orchestrator` command** (skill files in `.claude/skills/orchestrator/` and
+  `.agents/skills/orchestrator/`): starts or resumes the orchestrator in Claude Code or Antigravity
+  (`agy`).
+- **Setup never touches** your repository's tracked files, branches, `.gitignore`, or GitHub
+  settings. Everything setup writes inside your checkout is hidden via `.git/info/exclude` so
+  `git status` stays clean. Once running, workers create their own branches and git worktrees and
+  push only with your go-ahead.
 
 ## Install
 
-Requires Linux, `git`, Python 3, signed-in `gh`, and Claude Code (or `agy` with Herdr); see
-[Requirements](#requirements). Open Claude Code or `agy` inside your repository and paste:
+Requires Linux, `git` (with global `user.name` and `user.email`), Python 3.7+, signed-in `gh`, and
+Claude Code (or `agy` inside Herdr, a terminal multiplexer); see [Requirements](#requirements). Open
+Claude Code or `agy` inside your repository and paste:
 
 ```text
 Install the agent orchestrator kit (https://github.com/mjz1/agent-orchestrator-kit.git) for this repository. Clone it outside this repo (default ~/agent-orchestrator-kit) if it is not already there, read its SETUP.md, and walk me through the guided install and configuration.
 ```
 
 Your agent checks what is installed, walks you through each choice (your name, repositories, agent
-vendors, reviews, and accounts), runs `setup.sh`, and stops with the terminal command to start your
+tools, reviews, and accounts), runs `setup.sh`, and stops with the terminal command to start your
 orchestrator.
 
 Prefer manual setup or want the full reference? Follow [SETUP.md](SETUP.md), or read on below:
@@ -50,21 +54,18 @@ Prefer manual setup or want the full reference? Follow [SETUP.md](SETUP.md), or 
   optional `agy` and GitHub Copilot `copilot` workers in Herdr panes, each in its own git
   worktree), and hears back through tagged reports (`DECISION` when you must answer, `BLOCKED`,
   `UPDATE`, `DONE`) and a background watcher (`board.py wait-notice`).
-- **The board is the state.** `BOARD.md`, in the private state folder, holds every worker in flight,
+- **The board is the state.** `BOARD.md`, in `.orchestrator/state/`, holds every worker in flight,
   every open decision and everything to check later. Only `board.py` edits it, and every edit is a
   commit, so a fresh orchestrator picks up where the last one stopped.
 - **Work is tied to GitHub.** Workers are named after their issue (`orc-12`), open PRs from their
   own branches, and draft PR text that `check_post.py` holds to a short, plain form. An optional
   `## Repos` table in `LOCAL.md` lets one board track several repositories (`alpha#45`).
-- **Every outward action is approved.** Workers ask before each push, PR, comment, merge, deletion
-  or compute job unless you pre-approved that step at dispatch. Merges and deletions are always
-  asked for per action.
-- **Every push is reviewed first.** Fresh, read-only agents run through `bin/review`
-  (`--vendor claude|agy|copilot`) from a clean folder outside git before each push, logging
-  per-run usage to `<state>/review-usage.jsonl` (`RULES.md`, Pre-push reviews).
-- **Work survives restarts and account limits.** Workers write handoffs before going idle and
-  append every report to an inbox file. With multiple Claude accounts, `orc switch` moves the
-  setup cleanly when one account runs out of usage, and `usage.py` populates an optional multi-vendor
+- **Pre-push review plumbing.** Reviews run via `bin/review` (`--vendor claude|agy|copilot`) from a
+  clean folder outside git, logging per-run usage to `<state>/review-usage.jsonl` (`RULES.md`,
+  Pre-push reviews).
+- **Handoffs, account switching, and usage tracking.** Workers write handoffs before going idle and
+  append reports to an inbox file. With multiple Claude accounts, `orc switch` moves the setup
+  cleanly when one account runs out of usage, and `usage.py` populates an optional multi-vendor
   usage footer in `board_view.py`.
 - **Updating and adding repositories.** Clone this repository once (`git clone`, not a copied
   template; fork on GitHub if you maintain your own kit changes). To update later, or after adding
@@ -141,11 +142,13 @@ kit stays shareable.
 
 ## Requirements
 
-Linux, git 2.31+, Python 3.7+ (or 3.6 under a UTF-8 locale), the GitHub CLI signed in, and either
-Claude Code with background sessions (`claude --bg`, `claude agents`) and Remote Control (default;
-tested with Claude Code 2.1.325 to 2.1.351) or Antigravity CLI (`agy` 1.5.24 to 1.5.32) inside
-Herdr 0.9.5+. Optional: Herdr 0.9.5+, `agy`, and GitHub Copilot CLI (`copilot` 1.0.127 to 1.0.128)
-for multi-vendor workers and cross-vendor reviews.
+Linux, git 2.31+ (with global `user.name` and `user.email`), Python 3.7+ (or 3.6 under a UTF-8
+locale), the GitHub CLI (`gh`) signed in, and either Claude Code with background sessions
+(`claude --bg`, `claude agents`) and Remote Control (default; tested with Claude Code 2.1.325 to
+2.1.351) or Antigravity CLI (`agy` 1.5.24 to 1.5.32) inside Herdr 0.9.5+ (a terminal multiplexer).
+Adding Herdr 0.9.5+ (required for `agy` and `copilot` workers, optional for Claude), `agy`, or
+GitHub Copilot CLI (`copilot` 1.0.127 to 1.0.128) alongside Claude Code enables multi-vendor
+workers and cross-vendor reviews.
 
 ## Licence
 

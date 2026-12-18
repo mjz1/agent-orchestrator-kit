@@ -43,17 +43,24 @@ sequence rather than guessing settings or running commands unasked:
        `HERDR_ENV=1` automatically), is optional for Claude workers, and is required for `agy` and
        `copilot` workers.
      - **Pre-push review vendors:** explain the default (`RULES.md`, Pre-push reviews: two reviews
-       across vendors when a second CLI is installed, else one fresh `--vendor claude` review). Ask
-       whether to keep the default or write a custom vendor/model/effort policy into
-       `BRIEF_RULES.md` (plus optional `- agy review project:` in `LOCAL.md` for `agy` reviews).
+       across vendors when a second CLI is installed, else one fresh `--vendor claude` review on a
+       Claude-only setup). Ask whether to keep the default or write a custom vendor/model/effort
+       policy into `<state>/BRIEF_RULES.md` (plus optional `- agy review project:` in `LOCAL.md`
+       for `agy` reviews). On an `agy`-only setup (no `claude` or `copilot` installed), `RULES.md`'s
+       single-CLI fallback is `--vendor claude`, so write an explicit rule into
+       `<state>/BRIEF_RULES.md` (for example, `- Pre-push reviews: run one fresh bin/review
+       --vendor agy review before each push.`).
    - **Optional add-ons (off by default — ask only which ones they want configured now):**
      - **Multiple Claude accounts, `orc`, and usage footer:** for one Claude account, leave
        `- Claude config folder:` and `- Claude accounts:` unset. For multiple accounts, ask for the
-       active config folder (`--claude-config DIR`) and `NAME=FOLDER` pairs for `setup.sh
-       --install-bin DIR --state <state> --account NAME=FOLDER ...` (e.g. `DIR=~/.local/bin` or
-       `~/bin` on `PATH`), and note the one-time interactive `/login`, workspace trust, and
+       active config folder (`--claude-config DIR`, must exist), an existing directory on `PATH` for
+       `orc` (e.g. `~/.local/bin` or `~/bin`), and `NAME=FOLDER` pairs for a separate `--install-bin`
+       call using repeatable `--account` flags (`setup.sh --install-bin DIR --state <state>
+       [--account NAME=FOLDER]...`); note the one-time interactive `/login`, workspace trust, and
        `projects/` symlink steps (`COMMANDS.md`, Switch the account). Also mention optional `orc`
-       installation (`--install-bin DIR`) and the `board_view.py` quota footer (`usage.py install`).
+       installation with one account (`setup.sh --install-bin DIR --state <state>`) and the optional
+       `board_view.py` quota footer (ask for `--config-dir <dir>`, `--name <label>`, and `--vendor
+       claude|agy|copilot` for `usage.py install`).
      - **Project extras and worker rules:** `- Review bot:`, `- Keep Warm:`, `- strict MCP config:
        on`, `- Report list:`, a non-`main` default-branch rule if needed, and any repository-specific
        worker rules (write worker rules to `<state>/BRIEF_RULES.md` rather than `- Briefs also
@@ -62,16 +69,33 @@ sequence rather than guessing settings or running commands unasked:
    repository if not already present. Run the fast setup/doc check (`python3 -m unittest
    tests/test_setup.py tests/test_docs.py < /dev/null`, a few seconds) and offer to run the full
    offline suite (`python3 -m unittest discover tests < /dev/null`, about ten minutes).
-4. **Run `setup.sh` and apply settings (steps 3–6).** Run `<kit>/setup.sh` with the agreed flags,
-   update `<state>/LOCAL.md` (and `<state>/BRIEF_RULES.md` if needed), and if you added extra
-   checkouts to `## Repos`, rerun `<kit>/setup.sh --state <state>` so every checkout receives
-   `.git/info/exclude` worker exclusions. Commit the state folder changes, then verify with
-   `python3 <kit>/board.py show` and `python3 <kit>/board.py check` from `<state>`.
+4. **Run `setup.sh` and apply settings (steps 3–6).** If your agent runs inside a sandbox, run
+   `setup.sh`, `board.py check`, and `board.py show` outside the sandbox (with permission) so global
+   `~/.gitconfig` and the real host name are visible, and verify `- Node:` in `<state>/LOCAL.md`
+   afterward.
+   - First run `<kit>/setup.sh --owner "<name>"` with any initial setup flags (`--state`,
+     `--handoffs`, `--reports`, `--claude-config`, `--orchestrator-dir`) — do **not** combine
+     `--install-bin` with initial setup (`--install-bin` is an exclusive second mode).
+   - Apply the agreed edits to `<state>/LOCAL.md` (and `<state>/BRIEF_RULES.md` if needed). If you
+     added extra checkouts to `## Repos`, rerun `<kit>/setup.sh --state <state>` so every checkout
+     receives `.git/info/exclude` worker exclusions.
+   - Commit the state folder changes (`git -C <state> add -A && git -C <state> commit -m "LOCAL.md:
+     initial settings"`).
+   - If the user opted into `orc` or multiple Claude accounts, now run the separate command (after
+     committing `<state>`, with `DIR` and each account folder already existing):
+     `<kit>/setup.sh --install-bin DIR --state <state> [--account NAME=FOLDER]...` (repeat
+     `--account` once per account).
+   - If the user opted into the `board_view.py` quota footer, run for each account:
+     `python3 <kit>/usage.py install --state <state> --config-dir <dir> --name <label> --vendor
+     claude|agy|copilot`.
+   - Verify with `python3 <kit>/board.py check` and `python3 <kit>/board.py show` from `<state>`.
 5. **Hand over and stop.** Summarize the safety contract in two sentences (workers run in isolated
    worktrees and ask before pushing, commenting, merging, or deleting unless pre-approved at
-   dispatch; full rules are in `CHARTER.md` and `RULES.md`), then stop and print the exact
-   plain-terminal command from step 7 to start the orchestrator (plus the `board_view.py` command
-   from step 9). Do not run `board.py start` inside your own agent session.
+   dispatch — merges and deletions always ask; full rules are in `CHARTER.md` and `RULES.md`), then
+   stop and print the exact start command from step 7 with the real `<kit>` and `<state>` paths
+   substituted (plus the `board_view.py` command from step 9). Tell the user to run it in a terminal
+   outside any agent session — and **inside Herdr** (`HERDR_ENV=1`) if `agy` or `copilot` workers
+   are enabled. Do not run `board.py start` inside your own agent session.
 
 ## What you need
 
@@ -234,14 +258,16 @@ exclusions.
 **Pre-push review vendors and `BRIEF_RULES.md`.** Pre-push review vendor choices have no separate
 key in `LOCAL.md`: by default (`RULES.md`, Pre-push reviews), workers run two reviews across vendors
 when a second CLI (`agy` or `copilot`) is installed, or one fresh `--vendor claude` review on a
-Claude-only setup. To customize review vendors, models, effort, or cadence — or add any other rule
-for every worker — create `<state>/BRIEF_RULES.md` beside `LOCAL.md` (every top-level `- ` bullet is
-copied into every brief and stays out of the orchestrator's start context; `## Default repo only`
-sections apply only to the default repository). Alternatively, add `- Briefs also carry: ...`
-bullets under `## Notes` in `LOCAL.md` (do not keep `- Briefs also carry:` bullets in `LOCAL.md`
-beside `BRIEF_RULES.md`, which `board.py check` warns about). For `agy` reviews, `- agy review
-project:` in `LOCAL.md` sets an optional isolated `agy` project. If your default branch is not
-`main`, add a bullet to `BRIEF_RULES.md`:
+Claude-only setup. On an `agy`-only setup (no `claude` or `copilot` installed), add an explicit
+single-vendor review rule to `<state>/BRIEF_RULES.md` (for example, `- Pre-push reviews: run one
+fresh bin/review --vendor agy review before each push.`). To customize review vendors, models,
+effort, or cadence — or add any other rule for every worker — create `<state>/BRIEF_RULES.md`
+beside `LOCAL.md` (every top-level `- ` bullet is copied into every brief and stays out of the
+orchestrator's start context; `## Default repo only` sections apply only to the default repository).
+Alternatively, add `- Briefs also carry: ...` bullets under `## Notes` in `LOCAL.md` (do not keep
+`- Briefs also carry:` bullets in `LOCAL.md` beside `BRIEF_RULES.md`, which `board.py check` warns
+about). For `agy` reviews, `- agy review project:` in `LOCAL.md` sets an optional isolated `agy`
+project. If your default branch is not `main`, add a bullet to `BRIEF_RULES.md`:
 
     - The default branch is <yours>; read origin/main as origin/<yours>.
 
@@ -257,7 +283,8 @@ An agent following this guide stops here and hands over to the owner.
 
 ## 7. Start the orchestrator
 
-In a terminal (not inside an agent session):
+In a terminal outside any agent session (and inside Herdr, with `HERDR_ENV=1`, if `- agy workers:
+on` or `- copilot workers: on` is enabled):
 
     python3 <kit>/board.py --board <checkout>/.orchestrator/state/BOARD.md start
 
