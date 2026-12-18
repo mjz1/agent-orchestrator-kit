@@ -146,10 +146,22 @@ class TestAgyWorker(unittest.TestCase):
 
 
 class TestAgyDocs(unittest.TestCase):
-    def test_the_readme_names_the_agy_files(self):
-        files = read("README.md").split("## Files")[1]
+    def test_the_reference_names_the_agy_files(self):
+        files = read("REFERENCE.md").split("## Files")[1]
         for name in ("`agy.py`", "`AGY_WORKER.md`", "`bin/agy-status`", "`bin/agy-report`", "`bin/agy-here`"):
             self.assertIn(name, files)
+
+    def test_readme_stays_short_and_links_setup_and_reference(self):
+        readme = read("README.md")
+        assert_no_machine_paths(self, readme, "README.md")
+        self.assertIn("[SETUP.md](SETUP.md)", readme)
+        self.assertIn("[REFERENCE.md](REFERENCE.md)", readme)
+        self.assertLessEqual(len(readme.split()), 400)
+        blocks = re.findall(r"```[^\n]*\n(.*?)```", readme, re.S)
+        self.assertTrue(blocks)
+        for block in blocks:
+            for line in block.splitlines():
+                self.assertLessEqual(len(line), 72, line)
 
     def test_tested_md_records_herdrs_error_answers_and_the_dash(self):
         tested = flat("TESTED.md")
@@ -166,7 +178,8 @@ class TestAgyDocs(unittest.TestCase):
 
     def test_no_kit_file_cites_notes_kept_outside_the_kit(self):
         names = ["agy.py", "board.py", "vendors.py", "bin/agy-status", "bin/agy-report", "bin/agy-here",
-                 "COMMANDS.md", "TESTED.md", "CHARTER.md", "AGY_WORKER.md", "README.md", "SETUP.md", "REVIEW.md"]
+                 "COMMANDS.md", "TESTED.md", "CHARTER.md", "AGY_WORKER.md", "README.md", "REFERENCE.md",
+                 "SETUP.md", "REVIEW.md"]
         for name in names:
             self.assertIsNone(re.search(r"TESTS_20\d\d|night tests?\b", read(name)), name)
 
@@ -246,10 +259,10 @@ class TestPrePushReviews(unittest.TestCase):
         self.assertIn("`RULES.md`, Pre-push reviews", flat("COMMANDS.md"))
 
     def test_review_docs_have_no_machine_paths(self):
-        for name in ("bin/review", "RULES.md", "REVIEW.md", "COMMANDS.md", "README.md", "SETUP.md", "TESTED.md"):
+        for name in ("bin/review", "RULES.md", "REVIEW.md", "COMMANDS.md", "README.md", "REFERENCE.md", "SETUP.md", "TESTED.md"):
             assert_no_machine_paths(self, read(name), name)
         self.assertIn("`bin/review --vendor copilot`", flat("COMMANDS.md"))
-        self.assertIn("`--vendor claude|agy|copilot`", flat("README.md"))
+        self.assertIn("`--vendor claude|agy|copilot`", flat("REFERENCE.md"))
         self.assertIn("`bin/review --vendor copilot`", flat("TESTED.md"))
         self.assertIn("COPILOT_ALLOW_PROCESS_SPAWN=0", flat("TESTED.md"))
 
@@ -279,12 +292,12 @@ class TestStartContext(unittest.TestCase):
         self.assertIn("`BRIEF_RULES.md`", charter)
         self.assertIn("Read `COMMANDS.md` by section on demand, not at a start.", charter)
 
-    def test_readme_and_commands_document_brief_rules_show_and_strict_mcp(self):
-        readme = flat("README.md")
+    def test_reference_and_commands_document_brief_rules_show_and_strict_mcp(self):
+        ref = flat("REFERENCE.md")
         commands = flat("COMMANDS.md")
-        self.assertIn("`BRIEF_RULES.md`", readme)
-        self.assertIn("`## Default repo only`", readme)
-        self.assertIn("`- strict MCP config: on`", readme)
+        self.assertIn("`BRIEF_RULES.md`", ref)
+        self.assertIn("`## Default repo only`", ref)
+        self.assertIn("`- strict MCP config: on`", ref)
         self.assertIn("`board.py show --start`", commands)
         self.assertIn("`board.py show <name>`", commands)
         self.assertIn("`- strict MCP config: on`", commands)
@@ -301,25 +314,25 @@ class TestAgyOrchestratorDocs(unittest.TestCase):
                       "here --notify", "sweep", "wait-notice",
                       "BypassSandbox: true", "`gh pr merge` pauses for the owner's approval"):
             self.assertIn(token, tpl_flat)
-        for doc in ("CHARTER.md", "COMMANDS.md", "README.md", "SETUP.md"):
+        for doc in ("CHARTER.md", "COMMANDS.md", "REFERENCE.md", "SETUP.md"):
             self.assertIn("start --agent agy", read(doc), doc)
         self.assertIn("board.py wait-message", read("RULES.md"))
         self.assertIn("--close-workspace", read("COMMANDS.md"))
         self.assertIn("Orchestrator in `agy`", read("TESTED.md"))
-        self.assertIn("`skill/SKILL.agy.template.md`", read("README.md"))
+        self.assertIn("`skill/SKILL.agy.template.md`", read("REFERENCE.md"))
 
 
 class TestCopilotUsageDocs(unittest.TestCase):
     def test_copilot_usage_docs_agree_and_have_no_machine_paths(self):
-        for name in ("usage.py", "board_view.py", "bin/usage-status", "README.md", "COMMANDS.md", "TESTED.md"):
+        for name in ("usage.py", "board_view.py", "bin/usage-status", "README.md", "REFERENCE.md", "COMMANDS.md", "TESTED.md"):
             assert_no_machine_paths(self, read(name), name)
-        readme = flat("README.md")
+        ref = flat("REFERENCE.md")
         commands = flat("COMMANDS.md")
         tested = flat("TESTED.md")
-        self.assertIn("claude|agy|copilot", readme)
-        self.assertIn("account.getQuota", readme)
-        self.assertIn("events.jsonl", readme)
-        self.assertIn("`mo`", readme)
+        self.assertIn("claude|agy|copilot", ref)
+        self.assertIn("account.getQuota", ref)
+        self.assertIn("events.jsonl", ref)
+        self.assertIn("`mo`", ref)
         self.assertIn("account.getQuota", commands)
         self.assertIn("`TESTED.md`, Edit the board", commands)
         self.assertIn("## Edit the board", read("TESTED.md"))
@@ -343,9 +356,9 @@ class TestCopilotWorkerDocs(unittest.TestCase):
         self.assertIn(".copilot-kit/messages/", flat_w)
         for name in ("COPILOT_WORKER.md", "copilot.py", "herdr_workers.py", "bin/copilot-guard"):
             assert_no_machine_paths(self, read(name), name)
-        readme = read("README.md").split("## Files")[1]
+        ref = read("REFERENCE.md").split("## Files")[1]
         for token in ("`herdr_workers.py`", "`copilot.py`", "`COPILOT_WORKER.md`", "`bin/copilot-guard`"):
-            self.assertIn(token, readme)
+            self.assertIn(token, ref)
         commands = flat("COMMANDS.md")
         self.assertIn("Workers in `copilot`", commands)
         self.assertIn("board.py launch <name> --agent copilot", commands)
@@ -384,14 +397,14 @@ class TestUsageLeakDocs(unittest.TestCase):
     """Quiet watcher default, silent empty wakes, and persistent bin/review usage log agree."""
 
     def test_watcher_and_review_usage_docs_agree(self):
-        for name in ("CHARTER.md", "COMMANDS.md", "TESTED.md", "RULES.md", "README.md", "SETUP.md",
+        for name in ("CHARTER.md", "COMMANDS.md", "TESTED.md", "RULES.md", "README.md", "REFERENCE.md", "SETUP.md",
                      "skill/SKILL.template.md", "skill/SKILL.agy.template.md"):
             assert_no_machine_paths(self, read(name), name)
         charter = flat("CHARTER.md")
         commands = flat("COMMANDS.md")
         tested = flat("TESTED.md")
         rules = flat("RULES.md")
-        readme = flat("README.md")
+        ref = flat("REFERENCE.md")
         skill = flat("skill/SKILL.template.md")
         agy_skill = flat("skill/SKILL.agy.template.md")
         for text in (charter, commands, skill, agy_skill):
@@ -400,7 +413,7 @@ class TestUsageLeakDocs(unittest.TestCase):
             self.assertIn("send no report", text)
         self.assertIn("30 min, then 1 h, 2 h, 4 h", commands)
         self.assertIn("No quiet exit by default", tested)
-        for text in (commands, rules, readme, tested):
+        for text in (commands, rules, ref, tested):
             self.assertIn("review-usage.jsonl", text)
 
 
@@ -409,19 +422,19 @@ class TestMailboxDocs(unittest.TestCase):
 
     def test_mailbox_docs_agree_and_have_no_machine_paths(self):
         for name in ("mailbox_hook.py", "bin/kit-mailbox-hook", "AGY_WORKER.md", "COPILOT_WORKER.md",
-                     "RULES.md", "COMMANDS.md", "README.md", "TESTED.md"):
+                     "RULES.md", "COMMANDS.md", "README.md", "REFERENCE.md", "TESTED.md"):
             assert_no_machine_paths(self, read(name), name)
         for doc in ("AGY_WORKER.md", "COPILOT_WORKER.md", "RULES.md", "COMMANDS.md"):
             text = flat(doc)
             self.assertIn("[ORCHESTRATOR MAILBOX |", text, doc)
             self.assertIn("[PEER WORKER NOTICE", text, doc)
-        readme = read("README.md").split("## Files")[1]
+        ref = read("REFERENCE.md").split("## Files")[1]
         for token in ("`bin/kit-mailbox-hook`", "`mailbox_hook.py`", "`tests/test_mailbox.py`"):
-            self.assertIn(token, readme)
+            self.assertIn(token, ref)
         self.assertIn("Hook-backed mailbox", read("COMMANDS.md"))
         self.assertIn("claude-hooks", read("COMMANDS.md"))
         self.assertIn("SendMessage", read("COMMANDS.md"))
-        self.assertIn("claude-hooks", read("README.md"))
+        self.assertIn("claude-hooks", read("REFERENCE.md"))
         self.assertIn("Hook-backed mailbox — Phase 2", read("TESTED.md"))
         self.assertIn("agentStop", read("TESTED.md"))
 
@@ -430,19 +443,19 @@ class TestBoardPaneDocs(unittest.TestCase):
     """Board pane messages block and row-click docs agree and hold no machine paths."""
 
     def test_board_pane_messages_and_click_docs_agree(self):
-        for name in ("board_view.py", "herdr_workers.py", "COMMANDS.md", "README.md", "TESTED.md"):
+        for name in ("board_view.py", "herdr_workers.py", "COMMANDS.md", "README.md", "REFERENCE.md", "TESTED.md"):
             assert_no_machine_paths(self, read(name), name)
         bv = flat("board_view.py")
         commands = flat("COMMANDS.md")
-        readme = flat("README.md")
+        ref = flat("REFERENCE.md")
         tested = flat("TESTED.md")
-        for text in (commands, readme, tested):
+        for text in (commands, ref, tested):
             self.assertIn("MESSAGES", text)
             self.assertIn("queued (unread)", text)
             self.assertIn("herdr_workers.read_sends", text)
         self.assertIn("Click any row", bv)
         self.assertIn("clicking any row", commands)
-        self.assertIn("click any row", readme)
+        self.assertIn("click any row", ref)
         self.assertIn("Messages block and row clicking in `board_view.py`", tested)
 
 

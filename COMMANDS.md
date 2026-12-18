@@ -422,7 +422,7 @@ links (`Esc`/`q`/`Enter` or clicking outside closes it); scrolls and reloads aut
 `BOARD.md`, `DONE.md`, `LOCAL.md`, `watcher.json`, `sends/`, mailbox `acks/`/`orch/`, or usage
 files change (prints once under `watch` or a pipe). Populate its optional `usage.json` footer (one
 account per line in aligned columns: % used and reset countdowns on `5h`, `wk`, and `mo` for
-Copilot; `LOW` at `>= 85%`) via `usage.py install` / `undo` (`README.md`); interactive mode refreshes
+Copilot; `LOW` at `>= 85%`) via `usage.py install` / `undo` (`REFERENCE.md`); interactive mode refreshes
 stale Claude and Copilot accounts in the background via zero-spend `usage.py poll` (Claude
 `/usage`, Copilot `account.getQuota`; disabled with `--no-poll` or `"poll": false` in
 `usage-accounts.json`). What was seen: `TESTED.md`, Edit the board.
