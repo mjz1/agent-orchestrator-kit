@@ -1,10 +1,77 @@
 # Setup guide
 
 From an empty machine to an orchestrator with its first worker, in nine steps. Each step gives the
-exact command and what you should see. A person can read it top to bottom. An agent can carry out
-steps 1 to 6 literally and then stops: steps 7 to 9 happen in an interactive orchestrator session
-that the owner opens and talks to. Placeholders are in angle brackets: `<checkout>` is the
+exact command and what you should see. A person can follow steps 1 to 9 by hand, or an agent started
+inside your repository can run the guided install below (carrying out steps 1 to 6 while asking you
+each choice) and stop before step 7: steps 7 to 9 happen in an interactive orchestrator session
+that you open from a plain terminal. Placeholders are in angle brackets: `<checkout>` is the
 absolute path of your repository's main checkout, `<kit>` the absolute path of this kit.
+
+## Guided install (with an agent)
+
+When a person asks you to install the kit for the repository you were opened in, follow this
+sequence rather than guessing settings or running commands unasked:
+
+1. **Check prerequisites and tools first (read-only).** Run the checks in **What you need** below
+   (including the Python 3.6 `locale` check and the Claude Code sub-checks when `claude` is
+   installed), plus the default branch (`git symbolic-ref --short refs/remotes/origin/HEAD`, falling
+   back to `git branch --show-current` and asking the user to confirm if `origin/HEAD` is unset).
+   Also check which agent CLIs and optional tools are installed (`claude --version`, `agy --version`,
+   `copilot --version`, `herdr --version`, `squeue --version`). If your agent runs inside a sandbox
+   where host tools (`gh`, `claude`), auth state, or the real hostname are hidden, run host checks
+   outside the sandbox (with permission) or ask the user to verify them and confirm the real host
+   name before writing `- Node:`. If a required prerequisite is missing, report it before writing
+   anything.
+2. **Ask the person through their setup choices**, showing detected defaults so they can accept
+   them in one reply or override any item. Keep the first message compact by splitting **Core
+   choices** from **Optional add-ons** (all off by default):
+   - **Core choices:**
+     - **Kit path, owner, state paths, and node:** confirm the kit path (already cloned at `<kit>`,
+       or clone outside the repo — default `~/agent-orchestrator-kit` — if not yet present), the
+       owner name for `--owner`, default state/handoffs folders (`.orchestrator/state` and
+       `.orchestrator/handoffs`), and confirmation that the host's `- Node:` (`hostname | cut -d.
+       -f1`) is where sessions will run.
+     - **Repositories:** this repository only (default), or several repositories via a `## Repos`
+       table in `LOCAL.md` (with optional `- GitHub organization:` and `--orchestrator-dir <folder>`
+       if the orchestrator starts in a parent folder above those checkouts).
+     - **Agent vendors and Herdr:** frame defaults around the CLIs detected on the machine —
+       orchestrator vendor (`claude` default, or `agy` via `- Orchestrator vendor: agy`), worker
+       vendors (`claude` default, plus optional `- agy workers: on` and/or `- copilot workers: on`),
+       optional `- vendor in names: on` when mixing vendors, and any model, effort, or
+       permission-mode overrides (keep `- Permission mode: none` for Claude workers so they run
+       unattended in `auto`). Note that Herdr has no `LOCAL.md` toggle (`board.py` detects
+       `HERDR_ENV=1` automatically), is optional for Claude workers, and is required for `agy` and
+       `copilot` workers.
+     - **Pre-push review vendors:** explain the default (`RULES.md`, Pre-push reviews: two reviews
+       across vendors when a second CLI is installed, else one fresh `--vendor claude` review). Ask
+       whether to keep the default or write a custom vendor/model/effort policy into
+       `BRIEF_RULES.md` (plus optional `- agy review project:` in `LOCAL.md` for `agy` reviews).
+   - **Optional add-ons (off by default — ask only which ones they want configured now):**
+     - **Multiple Claude accounts, `orc`, and usage footer:** for one Claude account, leave
+       `- Claude config folder:` and `- Claude accounts:` unset. For multiple accounts, ask for the
+       active config folder (`--claude-config DIR`) and `NAME=FOLDER` pairs for `setup.sh
+       --install-bin DIR --state <state> --account NAME=FOLDER ...` (e.g. `DIR=~/.local/bin` or
+       `~/bin` on `PATH`), and note the one-time interactive `/login`, workspace trust, and
+       `projects/` symlink steps (`COMMANDS.md`, Switch the account). Also mention optional `orc`
+       installation (`--install-bin DIR`) and the `board_view.py` quota footer (`usage.py install`).
+     - **Project extras and worker rules:** `- Review bot:`, `- Keep Warm:`, `- strict MCP config:
+       on`, `- Report list:`, a non-`main` default-branch rule if needed, and any repository-specific
+       worker rules (write worker rules to `<state>/BRIEF_RULES.md` rather than `- Briefs also
+       carry:` in `LOCAL.md`).
+3. **Clone (if needed) and test (steps 1–2).** Clone the kit to the agreed folder outside the
+   repository if not already present. Run the fast setup/doc check (`python3 -m unittest
+   tests/test_setup.py tests/test_docs.py < /dev/null`, a few seconds) and offer to run the full
+   offline suite (`python3 -m unittest discover tests < /dev/null`, about ten minutes).
+4. **Run `setup.sh` and apply settings (steps 3–6).** Run `<kit>/setup.sh` with the agreed flags,
+   update `<state>/LOCAL.md` (and `<state>/BRIEF_RULES.md` if needed), and if you added extra
+   checkouts to `## Repos`, rerun `<kit>/setup.sh --state <state>` so every checkout receives
+   `.git/info/exclude` worker exclusions. Commit the state folder changes, then verify with
+   `python3 <kit>/board.py show` and `python3 <kit>/board.py check` from `<state>`.
+5. **Hand over and stop.** Summarize the safety contract in two sentences (workers run in isolated
+   worktrees and ask before pushing, commenting, merging, or deleting unless pre-approved at
+   dispatch; full rules are in `CHARTER.md` and `RULES.md`), then stop and print the exact
+   plain-terminal command from step 7 to start the orchestrator (plus the `board_view.py` command
+   from step 9). Do not run `board.py start` inside your own agent session.
 
 ## What you need
 
@@ -14,7 +81,7 @@ absolute path of your repository's main checkout, `<kit>` the absolute path of t
 | git 2.31 or later, with a global identity | `git --version`; `git config --global user.name` and `git config --global user.email` each print a value | the state folder is a local git repository, and every board change is a commit. Set the identity with `git config --global`: one set only inside the checkout does not reach the state folder. |
 | Python 3.7 or later, or 3.6 under a UTF-8 locale | `python3 --version`; for 3.6, `locale` shows a UTF-8 `LANG` (such as `C.UTF-8`) | standard library only, nothing to install |
 | GitHub CLI, signed in | `gh auth status` | every GitHub read and write goes through `gh`. With two GitHub remotes, run `gh repo set-default` once in the checkout. |
-| Claude Code with background sessions and Remote Control, signed in | `claude agents --help` prints help; `claude --help` lists `--bg` and `--remote-control`; `claude auth status` shows `"loggedIn": true` | tested on 2.1.325 to 2.1.351 |
+| Claude Code with background sessions and Remote Control, signed in (default), or `agy` + Herdr | Claude: `claude agents --help`, `claude --help` (`--bg`, `--remote-control`), `claude auth status` (`"loggedIn": true`). `agy` + Herdr: `agy --version`, `herdr --version` (plus `copilot --version` if using Copilot) | tested on Claude Code 2.1.325 to 2.1.351, Herdr 0.9.5+, `agy` 1.5.24 to 1.5.32, `copilot` 1.0.127 to 1.0.128. Claude Code is required for the default Claude orchestrator and Claude workers; an `agy`-only setup uses `agy` + Herdr instead (`- Orchestrator vendor: agy`, `- agy workers: on`). |
 | A clone of your GitHub repository | `git -C <checkout> remote -v` lists `github.com` | its main checkout, not a worktree. The texts assume the default branch is `main`; if yours is another, read `origin/main` as `origin/<yours>`, and tell the workers in step 6. |
 
 Optional parts, each skippable without breaking anything:
@@ -43,12 +110,14 @@ Anywhere outside your repository:
 ## 2. Run the kit's tests
 
     cd <kit>
-    python3 -m unittest discover tests
+    python3 -m unittest discover tests < /dev/null
 
-(Or per file: `for t in tests/test_*.py; do python3 -I "$t" || echo "FAILED: $t"; done`.) They
-need no network and no live agent CLIs, and take about ten minutes across the full cross-vendor
-suite: give the command a timeout of fifteen minutes or more. The run ends with `OK`. A failure
-here means the machine lacks something from the table above: fix that before going on.
+(Or a quick check of setup and docs first: `python3 -m unittest tests/test_setup.py
+tests/test_docs.py < /dev/null`, or per file: `for t in tests/test_*.py; do python3 -I "$t" || echo
+"FAILED: $t"; done`.) They need no network and no live agent CLIs, and take about ten minutes across
+the full cross-vendor suite: give the full command a timeout of fifteen minutes or more. The run
+ends with `OK`. A failure here means the machine lacks something from the table above: fix that
+before going on.
 
 ## 3. Run setup
 
@@ -137,17 +206,52 @@ action (such as `manual` or `acceptEdits`) stops a Claude worker at its first pr
 attach to it. Hence `none` gives Claude workers `auto`. Set the line to another mode only if you
 will answer workers' prompts.
 
-Under `## Notes` in `LOCAL.md`, `- Briefs also carry: ...` bullets are copied into every brief (or
-put worker rules in a separate `BRIEF_RULES.md` file beside `LOCAL.md`, where any top-level `- `
-bullet is copied and kept out of the orchestrator's start context; `## Default repo only` sections
-in `BRIEF_RULES.md` apply only to the default repository). If your default branch is not `main`,
-add one:
+**Herdr and multiple Claude accounts.** Herdr needs no `LOCAL.md` line: `board.py` detects
+`HERDR_ENV=1` when the orchestrator runs inside Herdr (optional for Claude workers, required for
+`agy` and `copilot` workers). With multiple Claude accounts, each account folder also needs a
+one-time interactive login and workspace trust (`CLAUDE_CONFIG_DIR=<folder> claude`), plus a
+`projects/` symlink if you want workers to resume transcripts across switches (`COMMANDS.md`,
+Switch the account).
 
-    - Briefs also carry: the default branch is <yours>; read origin/main as origin/<yours>.
+**Multiple repositories (`## Repos`).** To track several repositories from one board, add a
+`## Repos` section to `LOCAL.md` (first row is the default repository that bare `#N` references):
 
-If you changed or added anything, stage and commit it:
+```markdown
+## Repos
+
+| Name | Checkout | GitHub | Notes |
+|---|---|---|---|
+| alpha | `/abs/path/to/alpha` | `org/alpha` | default repo |
+| beta | `/abs/path/to/beta` | `org/beta` | optional notes |
+```
+
+If `- GitHub organization: <org>` is set, empty `GitHub` cells default to `<org>/<Name>`. When
+managing several repositories from a parent folder, pass `--orchestrator-dir <parent>` to
+`setup.sh` (which sets `- Orchestrator folder:`). After adding rows to `## Repos`, rerun
+`<kit>/setup.sh --state <state>` so every listed checkout gets `.git/info/exclude` worker
+exclusions.
+
+**Pre-push review vendors and `BRIEF_RULES.md`.** Pre-push review vendor choices have no separate
+key in `LOCAL.md`: by default (`RULES.md`, Pre-push reviews), workers run two reviews across vendors
+when a second CLI (`agy` or `copilot`) is installed, or one fresh `--vendor claude` review on a
+Claude-only setup. To customize review vendors, models, effort, or cadence — or add any other rule
+for every worker — create `<state>/BRIEF_RULES.md` beside `LOCAL.md` (every top-level `- ` bullet is
+copied into every brief and stays out of the orchestrator's start context; `## Default repo only`
+sections apply only to the default repository). Alternatively, add `- Briefs also carry: ...`
+bullets under `## Notes` in `LOCAL.md` (do not keep `- Briefs also carry:` bullets in `LOCAL.md`
+beside `BRIEF_RULES.md`, which `board.py check` warns about). For `agy` reviews, `- agy review
+project:` in `LOCAL.md` sets an optional isolated `agy` project. If your default branch is not
+`main`, add a bullet to `BRIEF_RULES.md`:
+
+    - The default branch is <yours>; read origin/main as origin/<yours>.
+
+(Or, if you keep worker rules under `## Notes` in `LOCAL.md` instead of `BRIEF_RULES.md`, prefix it
+with `- Briefs also carry: the default branch is <yours>; read origin/main as origin/<yours>.`.)
+
+If you changed or added anything, stage and commit it, then check the state folder:
 
     git -C <checkout>/.orchestrator/state add -A && git -C <checkout>/.orchestrator/state commit -m "LOCAL.md: my settings"
+    cd <checkout>/.orchestrator/state && python3 <kit>/board.py check && python3 <kit>/board.py show
 
 An agent following this guide stops here and hands over to the owner.
 

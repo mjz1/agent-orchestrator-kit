@@ -1,21 +1,58 @@
 # Agent orchestrator kit
 
-A setup for running several coding-agent sessions on one or more GitHub repositories at once. One
-session, the orchestrator (Claude Code by default, or Antigravity `agy`), starts worker sessions
-(Claude Code background sessions, plus optional `agy` and GitHub Copilot `copilot` workers in Herdr
-panes — one per issue, PR stack or task, each in its own git worktree), tracks them on a board,
-and routes every outward action (a push, a PR, a merge, a comment, a compute job) back to you for
-a go-ahead. To set it up, follow [SETUP.md](SETUP.md).
+Run several coding agents on your GitHub repositories at once from one manager session that tracks
+their progress and asks you before anything is pushed, commented, or merged.
+
+- **One conversation for parallel work.** Assign several issues or PRs across one or more
+  repositories without juggling terminal tabs or losing track of which agent is waiting on you.
+- **Control over every outward action.** Nothing is pushed, posted to GitHub, merged, or deleted
+  without your go-ahead (or explicit pre-approval when you assign a task).
+- **Fresh review before code leaves your machine.** A separate, read-only agent checks every diff
+  before it is pushed — across vendors if you have more than one CLI installed.
+- **Work survives restarts and quota limits.** Task state and handoff notes stay on disk, so you can
+  restart, switch accounts, or move machines without losing what is in flight.
+
+## What gets installed
+
+- **The kit** (outside your repository, default `~/agent-orchestrator-kit`): scripts and rule
+  templates, kept separate so you can update with `git pull`.
+- **Private state and handoffs** (default `.orchestrator/` in your repository): your settings
+  (`LOCAL.md`), task board (`BOARD.md`), and handoff notes in a local-only git repository that is
+  never pushed.
+- **The `/orchestrator` start skill** (`.claude/skills/orchestrator/` and
+  `.agents/skills/orchestrator/`): starts or resumes the manager session in Claude Code or
+  Antigravity (`agy`).
+- **Never touched:** your repository's tracked files, branches, `.gitignore`, or GitHub settings.
+  Everything written inside your checkout is hidden via `.git/info/exclude` so `git status` stays
+  clean.
+
+## Install
+
+Requires Linux, `git`, Python 3, signed-in `gh`, and Claude Code (or `agy` with Herdr); see
+[Requirements](#requirements). Open Claude Code or `agy` inside your repository and paste:
+
+```text
+Install the agent orchestrator kit (https://github.com/mjz1/agent-orchestrator-kit.git) for this repository. Clone it outside this repo (default ~/agent-orchestrator-kit) if it is not already there, read its SETUP.md, and walk me through the guided install and configuration.
+```
+
+Your agent checks what is installed, walks you through each choice (your name, repositories, agent
+vendors, reviews, and accounts), runs `setup.sh`, and stops with the terminal command to start your
+orchestrator.
+
+Prefer manual setup or want the full reference? Follow [SETUP.md](SETUP.md), or read on below:
+[How it works](#how-it-works), [When it is worth it](#when-it-is-worth-it),
+[Optional features](#optional-features), [Files](#files), and [Requirements](#requirements).
 
 ## How it works
 
-- **You talk to one session.** You tell the orchestrator what to do; it writes a brief, starts a
-  worker (`board.py launch`), and hears back through tagged reports (`DECISION` when you must
-  answer, `BLOCKED`, `UPDATE`, `DONE`) and a background watcher (`board.py wait-notice`).
-- **The board is the state.** `BOARD.md`, in a private state folder that is a local git
-  repository, holds every worker in flight, every open decision and everything to check later.
-  Only `board.py` edits it, and every edit is a commit, so a fresh orchestrator picks up where the
-  last one stopped.
+- **You talk to one session.** The orchestrator (Claude Code by default, or Antigravity `agy`)
+  writes a brief, starts each worker (`board.py launch` — Claude Code background sessions, plus
+  optional `agy` and GitHub Copilot `copilot` workers in Herdr panes, each in its own git
+  worktree), and hears back through tagged reports (`DECISION` when you must answer, `BLOCKED`,
+  `UPDATE`, `DONE`) and a background watcher (`board.py wait-notice`).
+- **The board is the state.** `BOARD.md`, in the private state folder, holds every worker in flight,
+  every open decision and everything to check later. Only `board.py` edits it, and every edit is a
+  commit, so a fresh orchestrator picks up where the last one stopped.
 - **Work is tied to GitHub.** Workers are named after their issue (`orc-12`), open PRs from their
   own branches, and draft PR text that `check_post.py` holds to a short, plain form. An optional
   `## Repos` table in `LOCAL.md` lets one board track several repositories (`alpha#45`).
@@ -29,15 +66,12 @@ a go-ahead. To set it up, follow [SETUP.md](SETUP.md).
   append every report to an inbox file. With multiple Claude accounts, `orc switch` moves the
   setup cleanly when one account runs out of usage, and `usage.py` populates an optional multi-vendor
   usage footer in `board_view.py`.
-- **One kit clone, one or more repositories.** Clone this repository once on your machine, outside
-  your code checkouts (`git clone`, not a copied template: personal settings and board state live in
-  `.orchestrator/state/`, never in the kit). Run `setup.sh` inside one repository's checkout to
-  manage that repository, or add a `## Repos` table to `LOCAL.md` (and optional `setup.sh
-  --orchestrator-dir <folder>`) to manage several repositories from the same board. To update later
-  (or after adding repositories to `## Repos`), run `git -C <kit> pull` and rerun `<kit>/setup.sh
-  --state <state folder>` from any folder: it reads `LOCAL.md`'s checkout and `## Repos` table,
-  refreshes the `/orchestrator` start skills and `.git/info/exclude` entries, and leaves `LOCAL.md`,
-  `BOARD.md` and your handoffs untouched (fork on GitHub if you maintain your own kit changes).
+- **Updating and adding repositories.** Clone this repository once (`git clone`, not a copied
+  template; fork on GitHub if you maintain your own kit changes). To update later, or after adding
+  repositories to `LOCAL.md`'s `## Repos` table, run `git -C <kit> pull` and rerun `<kit>/setup.sh
+  --state <state folder>` from any folder: it refreshes the `/orchestrator` start skills and
+  `.git/info/exclude` entries across every listed checkout while leaving `LOCAL.md`, `BOARD.md`,
+  and your handoffs untouched.
 
 ## When it is worth it
 
@@ -80,7 +114,7 @@ your agent CLI directly.
 
 | File | What it is | Read by |
 |---|---|---|
-| [SETUP.md](SETUP.md) | step-by-step setup, every `LOCAL.md` setting, what is left to you, what is not included | you, once |
+| [SETUP.md](SETUP.md) | guided agent install, step-by-step setup, every `LOCAL.md` setting, what is left to you, what is not included | you or your agent, once |
 | [CHARTER.md](CHARTER.md) | the orchestrator's rules: roles, approvals, the board, the sweep, clean-up | the orchestrator, at every start |
 | [RULES.md](RULES.md) | the rules every worker follows, including the `bin/review` pre-push recipe | every worker, first |
 | [BRIEF_TEMPLATE.md](BRIEF_TEMPLATE.md) | the brief each worker starts from | the orchestrator |
@@ -107,10 +141,11 @@ kit stays shareable.
 
 ## Requirements
 
-Linux, git 2.31+, Python 3.7+ (or 3.6 under a UTF-8 locale), the GitHub CLI signed in, and Claude
-Code with background sessions (`claude --bg`, `claude agents`) and Remote Control (tested with
-Claude Code 2.1.325 to 2.1.351). Optional: Herdr 0.9.5+, Antigravity CLI (`agy` 1.5.24 to 1.5.32),
-and GitHub Copilot CLI (`copilot` 1.0.127 to 1.0.128).
+Linux, git 2.31+, Python 3.7+ (or 3.6 under a UTF-8 locale), the GitHub CLI signed in, and either
+Claude Code with background sessions (`claude --bg`, `claude agents`) and Remote Control (default;
+tested with Claude Code 2.1.325 to 2.1.351) or Antigravity CLI (`agy` 1.5.24 to 1.5.32) inside
+Herdr 0.9.5+. Optional: Herdr 0.9.5+, `agy`, and GitHub Copilot CLI (`copilot` 1.0.127 to 1.0.128)
+for multi-vendor workers and cross-vendor reviews.
 
 ## Licence
 
