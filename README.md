@@ -92,7 +92,7 @@ your agent CLI directly.
 | `board.py` | edits and commits the board, writes briefs, starts/wakes/messages/stops/retires workers, runs the sweep and `wait-notice` watcher | the orchestrator |
 | `board_view.py` | live 16-colour terminal board viewer (`PROMPTS OPEN`, `MESSAGES` via `herdr_workers.read_sends` for pending / `queued (unread)` / unacked failed sends, clickable section folding, click any row for detail + URLs, multi-repo links, `copilot` filter, `usage.json` footer) | you |
 | `vendors.py`, `herdr_workers.py`, `agy.py`, `copilot.py` | model-cell vendor parser, shared Herdr-pane worker plumbing, and `agy`/`copilot` adapters | `board.py` |
-| `bin/kit-mailbox-hook`, `mailbox_hook.py` | hook-backed mid-turn mailbox (`orch/` + `acks/` and peer channel; `agy`, `copilot`, and Claude via `<state>/claude-hooks/<name>.json`) | workers |
+| `bin/kit-mailbox-hook`, `mailbox_hook.py` | hook-backed mid-turn mailbox (`orch/` + `acks/` and peer channel; `agy`, `copilot`, and Claude via `<runtime_state>/claude-hooks/<name>.json`) | workers |
 | `usage.py`, `bin/usage-status` | passive `statusLine`/`events.jsonl` usage writers, zero-spend `poll`, `install`, `undo` and `status` | `statusLine`, `board_view.py`, you |
 | `check_post.py` | checks a PR body, issue or comment before it is posted | workers, the orchestrator |
 | `setup.sh`, `BOARD.template.md`, `skill/SKILL.template.md`, `skill/SKILL.agy.template.md` | creates the state folder, `LOCAL.md`, the board and the Claude/`agy` `/orchestrator` skills | you, once |

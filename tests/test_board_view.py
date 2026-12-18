@@ -55,26 +55,26 @@ Next decision number: D3
 
 | # | Session | Question | Asked |
 |---|---|---|---|
-| D1 | `orc-10-cld` | Merge PR #412 now or wait? | 2026-12-10 07:00 |
+| D1 | `orc-10-cld` | Merge PR #101 now or wait? | 2026-12-10 07:00 |
 | D2 | `orc-20-agy` | Run array \\| or smoke test? | 2026-12-09 10:00 |
 
 ## Active
 
 | Session | Kind | Model / effort | Worktree / branch | Issues / PRs | Handoff | State | Waits on | In contact with | Jobs (ID, output) | Next action | Session id | PRs owned |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `orc-10-cld` | issue-bound | Opus / high | `.claude/worktrees/10`; `fix/a` | #10, PR #412 | active/a.md | waiting-merge since 2026-12-10 07:00 | owner: D1 | — | — | Merge #412 | id-10 | #412 open head abc1234 approved bot1 |
-| `orc-20-agy` | issue-bound | agy gemini-4-neon xhigh | `.claude/worktrees/20`; `feat/b` | #20, PR #419 | active/b.md | blocked since 2026-12-09 10:00; past 400k | owner: D2 | — | — | Relay D2 (435k tokens) | id-20 | #419 draft head def5678 |
-| `orc-30-cld` | issue-bound | Opus / medium | `.claude/worktrees/30`; `fix/c` | #30, PR #421 | none | blocked since 2026-12-09 16:00 | upstream #408 | — | — | Rebase after #408 | id-30 | #421 open head 111222a failing |
-| `orc-40-agy` | issue-bound | agy gemini-4-neon high | `.claude/worktrees/40`; `fix/d` | #40, PR #415 | none | waiting-review since 2026-12-09 18:00 | reviewer1 | — | — | Address comments | id-40 | #415 open head 333444b changes requested reviewer1 |
-| `orc-50` | issue-bound | Opus / medium | `.claude/worktrees/50`; `feat/e` | #50, PR #434 | none | running since 2026-12-10 09:20; 418k ctx | Slurm job 9181990 | — | slurm 9181990 -> out.log | Inspect peak mem | id-50 | #434 open head 555666c |
-| `orc-60-cld` | issue-bound | Opus / medium | `.claude/worktrees/60`; `old/f` | #60, PR #399 | active/f.md | stopped (node a; 2026-12-07 10:00) | reviewer2 | — | — | Wake later | id-60 | #399 open head 777888d |
-| `orc-70-agy` | issue-bound | agy gemini-4-neon xhigh | `.claude/worktrees/70`; `old/g` | #70, PR #408 | active/g.md | stopped (2026-12-08 10:00) | owner merge of #408 | — | — | Retire after merge | id-70 | #407 merged; #408 open head 999000e approved bot1 |
+| `orc-10-cld` | issue-bound | Opus / high | `.claude/worktrees/10`; `fix/a` | #10, PR #101 | active/a.md | waiting-merge since 2026-12-10 07:00 | owner: D1 | — | — | Merge #101 | id-10 | #101 open head abc1234 approved bot1 |
+| `orc-20-agy` | issue-bound | agy gemini-4-neon xhigh | `.claude/worktrees/20`; `feat/b` | #20, PR #102 | active/b.md | blocked since 2026-12-09 10:00; past 400k | owner: D2 | — | — | Relay D2 (435k tokens) | id-20 | #102 draft head def5678 |
+| `orc-30-cld` | issue-bound | Opus / medium | `.claude/worktrees/30`; `fix/c` | #30, PR #103 | none | blocked since 2026-12-09 16:00 | upstream #107 | — | — | Rebase after #107 | id-30 | #103 open head 111222a failing |
+| `orc-40-agy` | issue-bound | agy gemini-4-neon high | `.claude/worktrees/40`; `fix/d` | #40, PR #104 | none | waiting-review since 2026-12-09 18:00 | reviewer1 | — | — | Address comments | id-40 | #104 open head 333444b changes requested reviewer1 |
+| `orc-50` | issue-bound | Opus / medium | `.claude/worktrees/50`; `feat/e` | #50, PR #105 | none | running since 2026-12-10 09:20; 418k ctx | Slurm job 12345 | — | slurm 12345 -> out.log | Inspect peak mem | id-50 | #105 open head 555666c |
+| `orc-60-cld` | issue-bound | Opus / medium | `.claude/worktrees/60`; `old/f` | #60, PR #106 | active/f.md | stopped (node a; 2026-12-07 10:00) | reviewer2 | — | — | Wake later | id-60 | #106 open head 777888d |
+| `orc-70-agy` | issue-bound | agy gemini-4-neon xhigh | `.claude/worktrees/70`; `old/g` | #70, PR #107 | active/g.md | stopped (2026-12-08 10:00) | owner merge of #107 | — | — | Retire after merge | id-70 | #108 merged; #107 open head 999000e approved bot1 |
 
 ## Watching
 
 | Item | Condition | Action when met | Added |
 |---|---|---|---|
-| PR #408 merge | PR #408 merges | wake 30-cld | 2026-12-08 |
+| PR #107 merge | PR #107 merges | wake 30-cld | 2026-12-08 |
 """
 
 
@@ -131,10 +131,10 @@ class TestRender(unittest.TestCase):
             self.assertNotIn(noisy, text)
         self.assertIn("[435k]", text)
         self.assertIn("[418k]", text)
-        self.assertIn("#412 approved", text)
-        self.assertIn("#421 failing", text)
-        self.assertIn("#415 changes req", text)
-        self.assertNotIn("job 9181990  Slurm job 9181990", text)
+        self.assertIn("#101 approved", text)
+        self.assertIn("#103 failing", text)
+        self.assertIn("#104 changes req", text)
+        self.assertNotIn("job 12345  Slurm job 12345", text)
 
     def test_ages_advance_when_clock_advances(self):
         t0 = datetime.datetime(2026, 12, 10, 10, 0)
@@ -228,6 +228,36 @@ class TestRender(unittest.TestCase):
             text = "\n".join(board_view.spans_plain(e["spans"]) for e in entries)
             self.assertIn(must_have, text, flt)
             self.assertNotIn(must_not, text, flt)
+        cop_board = (
+            "# Board\n\n## Waiting on owner\n\n| # | Session | Question | Asked |\n|---|---|---|---|\n"
+            "| D1 | `orc-99-agy` | Unlinked decision? | 2026-12-10 09:00 |\n\n"
+            "## Active\n\n| Session | Model / effort | State |\n|---|---|---|\n"
+            "| `orc-80-cop` | copilot gpt-6.2-sol high | running |\n"
+            "| `orc-81` | copilot gpt-6.2-sol | running |\n"
+            "| `orc-12` | — | running |\n"
+            "| `orc-13-agy` | — | running |\n"
+            "| `orc-9-agy` | Opus / medium | running |\n"
+            "| `orc-10-cld` | Opus / high | running |\n\n"
+            "## Watching\n\n| Item | Condition |\n|---|---|\n"
+        )
+        cop_txt = "\n".join(board_view.spans_plain(e["spans"])
+                             for e in board_view.render_entries(cop_board, 80, flt="copilot", now=self.now))
+        self.assertIn("80-cop", cop_txt)
+        self.assertIn("81 (copilot)", cop_txt)
+        self.assertNotIn("10-cld", cop_txt)
+        self.assertNotIn("12", cop_txt)
+        agy_txt = "\n".join(board_view.spans_plain(e["spans"])
+                             for e in board_view.render_entries(cop_board, 80, flt="agy", now=self.now))
+        self.assertIn("99-agy", agy_txt)
+        self.assertNotIn("13-agy", agy_txt)
+        cld_txt = "\n".join(board_view.spans_plain(e["spans"])
+                             for e in board_view.render_entries(cop_board, 80, flt="claude", now=self.now))
+        self.assertIn("10-cld", cld_txt)
+        self.assertIn("12", cld_txt)
+        self.assertIn("13-agy", cld_txt)
+        self.assertIn("9-agy", cld_txt)
+        self.assertNotIn("80-cop", cld_txt)
+        self.assertNotIn("81", cld_txt)
         folded = board_view.render_entries(
             RICH_BOARD, 80, folds={"decisions", "stopped", "watching"}, now=self.now
         )
@@ -251,19 +281,19 @@ class TestRender(unittest.TestCase):
         kprs = data["known_prs"]
         d_text = "\n".join(board_view.spans_plain(s) for s in board_view.build_detail_lines(
             data["decisions"][0], 80, repo_url=data["default_repo_url"], known_prs=kprs))
-        self.assertIn("Merge PR #412 now or wait?", d_text)
+        self.assertIn("Merge PR #101 now or wait?", d_text)
         self.assertIn("fix/a", d_text)
-        self.assertIn("https://github.com/example/project/pull/412", d_text)
+        self.assertIn("https://github.com/example/project/pull/101", d_text)
         a_text = "\n".join(board_view.spans_plain(s) for s in board_view.build_detail_lines(
             data["active"][4], 80, repo_url=data["default_repo_url"], known_prs=kprs))
-        self.assertIn("slurm 9181990", a_text)
+        self.assertIn("slurm 12345", a_text)
         self.assertIn("[418k]", a_text)
         self.assertIn("https://github.com/example/project/issues/50", a_text)
-        self.assertIn("https://github.com/example/project/pull/434", a_text)
+        self.assertIn("https://github.com/example/project/pull/105", a_text)
         w_text = "\n".join(board_view.spans_plain(s) for s in board_view.build_detail_lines(
             data["watching"][0], 80, repo_url=data["default_repo_url"], known_prs=kprs))
         self.assertIn("wake 30-cld", w_text)
-        self.assertIn("https://github.com/example/project/pull/408", w_text)
+        self.assertIn("https://github.com/example/project/pull/107", w_text)
 
     def test_repo_url_normalization_credentials_ports_and_worktree_gitdir(self):
         self.assertEqual(board_view.normalize_repo_url("git@github.com:org/repo.git"),
@@ -301,27 +331,34 @@ class TestRender(unittest.TestCase):
             self.assertEqual(board_view.detect_repo_url(str(state / "BOARD.md")),
                              "https://github.com/acme/atlas")
 
-    def test_per_row_worktree_repo_prefix_and_blue_links(self):
+    def test_repos_table_bare_refs_stay_default_and_named_refs_link_per_repo(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             main_co = root / "atlas"
             (main_co / ".git").mkdir(parents=True)
-            (main_co / ".git" / "config").write_text('[remote "origin"]\n\turl = git@github.com:acme/atlas.git\n')
+            (main_co / ".git" / "config").write_text('[remote "origin"]\n\turl = git@github.com:forkuser/atlas.git\n')
             other_co = root / "toolkit"
             (other_co / ".git").mkdir(parents=True)
             (other_co / ".git" / "config").write_text('[remote "origin"]\n\turl = git@github.com:acme/toolkit.git\n')
             state = root / "state"
             state.mkdir()
-            (state / "LOCAL.md").write_text("- Main checkout: `%s`\n" % main_co)
+            (state / "LOCAL.md").write_text(
+                "- GitHub organization: acme\n\n"
+                "## Repos\n\n"
+                "| Name | Checkout | GitHub | Notes |\n"
+                "|---|---|---|---|\n"
+                "| atlas | `%s` | acme/atlas | default |\n"
+                "| toolkit | `%s` | | from organization |\n" % (main_co, other_co)
+            )
             btxt = (
                 "# Board\n\n## Waiting on owner\n\n"
                 "| # | Session | Question | Asked |\n|---|---|---|---|\n"
-                "| D1 | `orc-2-agy` | Merge PR #99 (see ext/lib#5)? | 2026-12-10 09:00 |\n\n"
+                "| D1 | `orc-2-agy` | Merge PR toolkit#99 after #99 (see ext/lib#5)? | 2026-12-10 09:00 |\n\n"
                 "## Active\n\n"
-                "| Session | Worktree / branch | State | Waits on | Next action | PRs owned |\n"
-                "|---|---|---|---|---|---|\n"
-                "| `orc-1-cld` | `%s`; `main` | running | — | Fix #99 | #412 open head aaa approved |\n"
-                "| `orc-2-agy` | `%s`; `fix/tk` | waiting-merge | owner: D1 (#99) | Merge #99 | #99 open head bbb approved |\n\n"
+                "| Session | Worktree / branch | State | Waits on | Next action | PRs owned | Repo |\n"
+                "|---|---|---|---|---|---|---|\n"
+                "| `orc-1-cld` | `%s`; `main` | running | — | Fix #99 | #101 open head aaa approved | — |\n"
+                "| `orc-2-agy` | `%s`; `fix/tk` | waiting-merge | owner: D1 (#99) | Merge toolkit#99 | toolkit#99 open head bbb approved | toolkit |\n\n"
                 "## Watching\n\n"
                 "| Item | Condition | Action when met | Added |\n|---|---|---|---|\n"
                 "| ext/lib#5 release | tagged | bump | 2026-12-09 |\n"
@@ -335,21 +372,24 @@ class TestRender(unittest.TestCase):
                  "--board", str(bpath), "--color", "--links", "--width", "90"],
                 env=env,
             ).decode("utf-8")
-            self.assertIn("\033[94m#412\033[0m", colored)
-            self.assertNotIn("acme/atlas#412", colored)
-            self.assertIn("\033[94macme/toolkit#99\033[0m", colored)
+            self.assertIn("\033[94m#101\033[0m", colored)
+            self.assertNotIn("acme/atlas#101", colored)
+            self.assertIn("\033[94mtoolkit#99\033[0m", colored)
             self.assertIn("\033[94mext/lib#5\033[0m", colored)
-            self.assertNotIn("acme/toolkitext/lib#5", colored)
-            # Cross-repo collision check: #99 in atlas stays /issues/99, #99 in toolkit is /pull/99
+            # Bare #99 (even on orc-2-agy's row and D1!) always links to default repo atlas/issues/99;
+            # toolkit#99 links to acme/toolkit/pull/99.
             self.assertIn("\033]8;;https://github.com/acme/atlas/issues/99\033\\", colored)
+            self.assertNotIn("forkuser/atlas", colored)
+            self.assertNotIn("https://github.com/acme/toolkit/issues/99", colored)
             self.assertIn("\033]8;;https://github.com/acme/toolkit/pull/99\033\\", colored)
-            self.assertIn("\033]8;;https://github.com/acme/atlas/pull/412\033\\", colored)
+            self.assertIn("\033]8;;https://github.com/acme/atlas/pull/101\033\\", colored)
             self.assertIn("\033]8;;https://github.com/ext/lib/issues/5\033\\", colored)
             parsed = board_view.annotate_row_repos(board_view.parse_board(btxt), board_path=str(bpath))
             det = "\n".join(board_view.spans_plain(s) for s in board_view.build_detail_lines(
                 parsed["active"][1], 90, repo_url=parsed["default_repo_url"],
-                known_prs=parsed["known_prs"]))
+                known_prs=parsed["known_prs"], repo_urls=parsed["repo_urls"]))
             self.assertIn("https://github.com/acme/toolkit/pull/99", det)
+            self.assertIn("https://github.com/acme/atlas/issues/99", det)
             self.assertIn("https://github.com/ext/lib/issues/5", det)
             nl = subprocess.check_output(
                 [sys.executable, "-I", str(KIT / "board_view.py"),
@@ -968,8 +1008,8 @@ class TestRender(unittest.TestCase):
                 env=env,
             ).decode("utf-8")
             self.assertIn("\033[1;33m", linked)
-            self.assertIn("\033[94m#412\033[0m", linked)
-            self.assertIn("\033]8;;https://github.com/acme/atlas/pull/412\033\\", linked)
+            self.assertIn("\033[94m#101\033[0m", linked)
+            self.assertIn("\033]8;;https://github.com/acme/atlas/pull/101\033\\", linked)
             plain = subprocess.check_output(
                 [sys.executable, "-I", str(KIT / "board_view.py"),
                  "--board", str(bpath), "--plain",
@@ -986,7 +1026,7 @@ class TestRender(unittest.TestCase):
                 env=dict(env, NO_COLOR="1"),
             ).decode("utf-8")
             self.assertNotIn("\033[", nc)
-            self.assertIn("\033]8;;https://github.com/acme/atlas/pull/412\033\\", nc)
+            self.assertIn("\033]8;;https://github.com/acme/atlas/pull/101\033\\", nc)
             for bad_args in (["--filter", "bogus"], ["--width", "0"], ["--repo-url", "not-a-url"]):
                 res = subprocess.run(
                     [sys.executable, "-I", str(KIT / "board_view.py"), "--board", str(bpath)] + bad_args,
@@ -1244,7 +1284,7 @@ class TestRender(unittest.TestCase):
              "sender": "orchestrator", "recipient": "orc-20-agy",
              "written_at": "2026-12-10 09:56", "written_epoch": now_ep - 240,
              "delivery_mode": "mailbox_hook", "reason_kind": "dialog",
-             "reason": "dialog open", "preview": "Rebase #419 and run tests\x1b[31m",
+             "reason": "dialog open", "preview": "Rebase #102 and run tests\x1b[31m",
              "acknowledged": False},
             {"id": "q-old", "kind": "peer", "status": "queued", "vendor": "claude",
              "sender": "orc-20-agy", "recipient": "orc-10-cld",
@@ -1254,7 +1294,7 @@ class TestRender(unittest.TestCase):
             {"id": "p-live", "kind": "send", "status": "pending", "vendor": "claude",
              "sender": "orchestrator", "recipient": "orc-10-cld",
              "written_at": "2026-12-10 09:59", "written_epoch": now_ep - 20,
-             "preview": "Go ahead on PR #412", "acknowledged": False},
+             "preview": "Go ahead on PR #101", "acknowledged": False},
             {"id": "u-1", "kind": "send", "status": "unsure", "vendor": "copilot",
              "sender": "orchestrator", "recipient": "orc-88-cop",
              "written_at": "2026-12-08 09:00", "written_epoch": now_ep - 90000,
@@ -1264,7 +1304,7 @@ class TestRender(unittest.TestCase):
              "sender": "orchestrator", "recipient": "orc-40-agy",
              "written_at": "2026-12-10 09:48", "written_epoch": float("nan"),
              "finished_at": "2026-12-10 09:48", "reason_kind": "stopped",
-             "reason": "worker is stopped", "preview": "Address review on #415",
+             "reason": "worker is stopped", "preview": "Address review on #104",
              "acknowledged": False},
             {"id": "bad-types", "kind": 123, "status": "queued", "recipient": ["bad"],
              "worker": "orc-50", "written_epoch": "bad", "waited_seconds": 600,
@@ -1387,12 +1427,12 @@ class TestRender(unittest.TestCase):
         pl90 = [board_view.spans_plain(e["spans"]) for e in entries90]
         self.assertEqual(pl90[0], "▾ MESSAGES (8)")
         self.assertEqual(entries90[0]["spans"][0][1], "blocked")
-        self.assertEqual(pl90[1], "  40-agy  failed  12m  Address review on #415")
+        self.assertEqual(pl90[1], "  40-agy  failed  12m  Address review on #104")
         self.assertEqual(pl90[2], "  88-cop  unsure  1d1h  Check status")
-        self.assertEqual(pl90[3], "  10-cld  pending  <1m  Go ahead on PR #412")
+        self.assertEqual(pl90[3], "  10-cld  pending  <1m  Go ahead on PR #101")
         self.assertEqual(pl90[4], "  10-cld  queued (unread)  1h05m  from 20-agy: .kit-messages/peer.md")
         self.assertEqual(pl90[5], "  50  queued (unread)  10m  fallback reason")
-        self.assertEqual(pl90[6], "  20-agy  queued (unread)  4m  Rebase #419 and run tests[31m")
+        self.assertEqual(pl90[6], "  20-agy  queued (unread)  4m  Rebase #102 and run tests[31m")
         self.assertEqual(pl90[7], "  10-cld  queued (unread)  1m  nul ack safe")
         self.assertEqual(pl90[8], "  10-cld  queued (unread)  huge int timestamp")
         self.assertEqual(pl90[10], "▾ WAITING ON YOU (2)")
@@ -1442,12 +1482,12 @@ class TestRender(unittest.TestCase):
         self.assertIn("To:      orc-20-agy", mdet)
         self.assertIn("From:    orchestrator", mdet)
         self.assertIn("Kind:    send [mailbox_hook]", mdet)
-        self.assertIn("Message: Rebase #419 and run tests[31m", mdet)
+        self.assertIn("Message: Rebase #102 and run tests[31m", mdet)
         self.assertIn("Reason:  dialog open", mdet)
         self.assertIn("Send id: q-new", mdet)
         self.assertIn("Remove:  board.py sends --ack q-new (withdraws unread)", mdet)
         self.assertIn("Handoff: active/b.md", mdet)
-        self.assertIn("https://github.com/acme/atlas/pull/419", mdet)
+        self.assertIn("https://github.com/acme/atlas/pull/102", mdet)
         fdet = "\n".join(board_view.spans_plain(s) for s in board_view.build_detail_lines(
             entries90[1]["item"], 80, repo_url="https://github.com/acme/atlas", known_prs={"415"}
         ))
@@ -1475,7 +1515,7 @@ class TestRender(unittest.TestCase):
         self.assertIn("Waited:  4m", pdet)
         self.assertIn("Where:   Herdr pane w1:p2", pdet)
         self.assertIn("Handoff: active/b.md", pdet)
-        self.assertIn("https://github.com/acme/atlas/pull/419", pdet)
+        self.assertIn("https://github.com/acme/atlas/pull/102", pdet)
 
         help_text = " ".join(
             " ".join(board_view.spans_plain(s) for s in board_view.build_help_lines(90)).split()
@@ -1827,10 +1867,6 @@ class TestRender(unittest.TestCase):
             kit_wt = kit_co / ".claude" / "worktrees" / "w-kit"
             kit_wt.mkdir(parents=True)
             (kit_wt / ".git").write_text("gitdir: %s\n" % (kit_co / ".git"))
-            # External linked worktree OUTSIDE kit_co with real gitdir + commondir -> exercises _git_common_parent.
-            ext_kit_wt = root / "outside_worktree"
-            ext_kit_wt.mkdir()
-            (ext_kit_wt / ".git").write_text("gitdir: %s\n" % (kit_co / ".git" / "worktrees" / "ext-wt"))
 
             state = root / "state"
             state.mkdir()
@@ -1854,15 +1890,13 @@ class TestRender(unittest.TestCase):
                 "## Active\n\n"
                 "| Session | Repo | Worktree / branch | State | Waits on | Next action | PRs owned |\n"
                 "|---|---|---|---|---|---|---|\n"
-                "| `orc-1-cld` | — | `%s`; `main` | running | — | Fix #10, #77, #88, my-pr#88 and PR#42 | #11 open head aaa approved |\n"
-                "| `orc-2-agy` | kit | `%s`; `feat/k` | waiting-merge | owner: D1 | Merge kit#10 and PR#42 | #10 open head bbb approved; kit#10 open; issue#77 |\n"
-                "| `orc-3-cld` | — | `%s`; `feat/k2` | running | — | Check #10 | — |\n"
-                "| `orc-4-cld` | unmapped | `%s`; `x` | running | — | Check #77 | #77 open head ccc |\n"
+                "| `orc-1-cld` | — | `%s`; `main` | running | — | Fix #10, #88, my-pr#88 and PR#42 | #11 open head aaa approved |\n"
+                "| `orc-2-agy` | kit | `%s`; `feat/k` | waiting-merge | owner: D1 | Merge kit#10 and #10 | kit#10 open head bbb approved; issue#77 |\n"
                 "| `orc-5-cld` | atlas | `%s`; `main` | running | — | Check #11 | — |\n\n"
                 "## Watching\n\n"
                 "| Item | Condition | Action when met | Added |\n|---|---|---|---|\n"
                 "| kit#10 merge | kit#10 merges | update ext#5 | 2026-12-09 |\n"
-            ) % (atlas_co, kit_wt, ext_kit_wt, atlas_co, atlas_co)
+            ) % (atlas_co, kit_wt, atlas_co)
             bpath = state / "BOARD.md"
             bpath.write_text(btxt, encoding="utf-8")
 
@@ -1879,64 +1913,20 @@ class TestRender(unittest.TestCase):
             self.assertEqual(parsed["default_repo_url"], "https://github.com/upstream/atlas")
             self.assertEqual(parsed["repo_urls"]["kit"], "https://github.com/upstream/kit")
             self.assertEqual(parsed["repo_urls"]["ext"], "https://github.com/other/ext")
-            # Row 1 -> default upstream/atlas; Row 2 (Repo=kit) & Row 3 (external linked worktree of kit_co)
-            # -> upstream/kit; Row 4 (unmapped non-default Repo even with relative .claude/worktrees/w-atlas)
-            # -> None (must not inherit main_checkout or pollute known_prs for upstream/atlas#77!).
+            # Bare #N on every row resolves to default repo (consistent with board.py and BOARD.template.md).
             self.assertEqual(parsed["active"][0]["repo_url"], "https://github.com/upstream/atlas")
-            self.assertEqual(parsed["active"][1]["repo_url"], "https://github.com/upstream/kit")
-            self.assertEqual(parsed["active"][2]["repo_url"], "https://github.com/upstream/kit")
-            self.assertIsNone(parsed["active"][3]["repo_url"])
-            self.assertTrue(parsed["active"][3]["repo_unresolved"])
-            # Duplicate PR #10 + kit#10 on Row 2 deduplicates to 1 PR entry.
-            self.assertEqual(len(parsed["active"][1]["prs"]), 1)
-            # Unmapped row owning #77 must NOT mark upstream/atlas #77 as a PR, issue#10 / issue#77 must NOT
-            # register as PRs, and my-pr#88 must NOT trigger PR#88 on the default repo!
-            self.assertNotIn(("upstream/atlas", "77"), parsed["known_prs"])
-            self.assertNotIn(("upstream/kit", "77"), parsed["known_prs"])
+            self.assertEqual(parsed["active"][1]["repo_url"], "https://github.com/upstream/atlas")
             self.assertNotIn(("upstream/atlas", "10"), parsed["known_prs"])
             self.assertNotIn(("upstream/atlas", "88"), parsed["known_prs"])
             self.assertIn(("upstream/kit", "10"), parsed["known_prs"])
 
-            # Named non-default ## Repos entry with NO URL (no GitHub cell, no org, no checkout origin)
-            # must NOT resolve to default repo even if its absolute worktree points at atlas_co or shares
-            # the default repo's git origin!
-            nourl_dir = root / "nourl_state"
-            nourl_dir.mkdir()
-            (nourl_dir / "LOCAL.md").write_text(
-                "## Repos\n\n"
-                "| Name | Checkout | GitHub | Notes |\n"
-                "|---|---|---|---|\n"
-                "| atlas | `%s` | `upstream/atlas` | default |\n"
-                "| orphan | | | no github, no checkout |\n"
-                % atlas_co,
-                encoding="utf-8",
-            )
-            same_origin_co = root / "same_origin"
-            (same_origin_co / ".git").mkdir(parents=True)
-            (same_origin_co / ".git" / "config").write_text(
-                '[remote "origin"]\n\turl = git@github.com:upstream/atlas.git\n'
-            )
-            nu_btxt = (
-                "# Board\n\n## Waiting on owner\n\n## Active\n\n"
-                "| Session | Repo | Worktree / branch | State |\n|---|---|---|---|\n"
-                "| `orc-a` | orphan | `%s`; `x` | running |\n"
-                "| `orc-b` | orphan | `%s`; `y` | running |\n"
-            ) % (atlas_co, same_origin_co)
-            nu_bpath = nourl_dir / "BOARD.md"
-            nu_bpath.write_text(nu_btxt, encoding="utf-8")
-            nu_parsed = board_view.annotate_row_repos(board_view.parse_board(nu_btxt, now=self.now), board_path=str(nu_bpath))
-            self.assertIsNone(nu_parsed["active"][0]["repo_url"])
-            self.assertTrue(nu_parsed["active"][0]["repo_unresolved"])
-            self.assertIsNone(nu_parsed["active"][1]["repo_url"])
-            self.assertTrue(nu_parsed["active"][1]["repo_unresolved"])
-
-            # --repo-url override applies consistently to both unnamed default row and explicit Repo=atlas row.
+            # --repo-url override applies consistently to default repo and atlas alias.
             overridden = board_view.annotate_row_repos(
                 board_view.parse_board(btxt, now=self.now),
                 board_path=str(bpath), default_repo_url="https://github.com/custom/atlas",
             )
             self.assertEqual(overridden["active"][0]["repo_url"], "https://github.com/custom/atlas")
-            self.assertEqual(overridden["active"][4]["repo_url"], "https://github.com/custom/atlas")
+            self.assertEqual(overridden["active"][2]["repo_url"], "https://github.com/custom/atlas")
 
             env = dict(os.environ, BOARD_NOW="2026-12-10 10:00")
             env.pop("NO_COLOR", None)
@@ -1948,21 +1938,12 @@ class TestRender(unittest.TestCase):
             # Fork origins must NEVER appear!
             self.assertNotIn("alice/atlas-fork", colored)
             self.assertNotIn("alice/kit-fork", colored)
-            # Same number #10 separates cleanly: issue in upstream/atlas, PR in upstream/kit.
+            # Same number #10 separates cleanly: bare #10 is issue in upstream/atlas, kit#10 is PR in upstream/kit.
             self.assertIn("\033]8;;https://github.com/upstream/atlas/issues/10\033\\", colored)
             self.assertNotIn("\033]8;;https://github.com/upstream/atlas/pull/10\033\\", colored)
             self.assertIn("\033]8;;https://github.com/upstream/kit/pull/10\033\\", colored)
             self.assertIn("\033]8;;https://github.com/other/ext/issues/5\033\\", colored)
             self.assertIn("\033]8;;https://github.com/upstream/atlas/pull/42\033\\", colored)
-            # PR#42 on non-default kit row keeps space separator ("PR upstream/kit#42") and links to kit/pull/42.
-            self.assertIn("\033]8;;https://github.com/upstream/kit/pull/42\033\\", colored)
-            plain_colored = re.sub(r"\x1b\][^\x1b]*\x1b\\|\x1b\[[0-9;?]*[A-Za-z]", "", colored)
-            self.assertIn("PR upstream/kit#42", plain_colored)
-            self.assertNotIn("PRupstream/kit#42", plain_colored)
-            # Row 1's #77 stays /issues/77 (NOT polluted to /pull/77 by unmapped Row 4's PR #77!).
-            self.assertIn("\033]8;;https://github.com/upstream/atlas/issues/77\033\\", colored)
-            self.assertNotIn("\033]8;;https://github.com/upstream/atlas/pull/77\033\\", colored)
-            # Unknown nope#9 must NOT link.
             self.assertNotIn("nope/issues/9", colored)
 
             # Detail overlay receives repo_urls and resolves named refs kit#10 and ext#5 in Links: + inline.
@@ -1979,57 +1960,20 @@ class TestRender(unittest.TestCase):
             ))
             self.assertIn("Repo:    kit", a_det)
             self.assertIn("https://github.com/upstream/kit/pull/10", a_det)
+            self.assertIn("https://github.com/upstream/atlas/issues/10", a_det)
             self.assertNotIn("alice/kit-fork", a_det)
-            # Unmapped Repo row detail (Active, Prompt, AND Message) must NEVER fall back to default_repo_url!
-            u_det = "\n".join(board_view.spans_plain(s) for s in board_view.build_detail_lines(
-                parsed["active"][3], 90, repo_url=parsed["default_repo_url"],
-                known_prs=parsed["known_prs"], repo_urls=parsed["repo_urls"],
-            ))
-            self.assertIn("Repo:    unmapped", u_det)
-            self.assertNotIn("upstream/atlas/issues/77", u_det)
-            self.assertNotIn("upstream/atlas/pull/77", u_det)
-
-            now_ep = time.mktime(self.now.timetuple())
-            p_unmap = board_view.parse_watcher_prompts(
-                {"pid": os.getpid(), "beat": now_ep - 2,
-                 "open": {"orc-4-cld": [now_ep - 60, None, "Herdr pane w9:p1"]}},
-                now=self.now, check_pid=False,
-            )
-            m_unmap = board_view.parse_sends_messages([
-                {"id": "m-u4", "status": "queued", "recipient": "orc-4-cld",
-                 "written_epoch": now_ep - 60, "preview": "Check #77 and kit#10"},
-            ], now=self.now)
-            um_entries = board_view.build_view(
-                parsed, 90, prompts=p_unmap, messages=m_unmap, blue_links=True,
-            )
-            p_u_item = next(e["item"] for e in um_entries if (e.get("item") or {}).get("kind") == "prompt")
-            m_u_item = next(e["item"] for e in um_entries if (e.get("item") or {}).get("kind") == "message")
-            self.assertTrue(p_u_item["repo_unresolved"])
-            self.assertTrue(m_u_item["repo_unresolved"])
-            p_u_det = "\n".join(board_view.spans_plain(s) for s in board_view.build_detail_lines(
-                p_u_item, 90, repo_url=parsed["default_repo_url"],
-                known_prs=parsed["known_prs"], repo_urls=parsed["repo_urls"],
-            ))
-            m_u_det = "\n".join(board_view.spans_plain(s) for s in board_view.build_detail_lines(
-                m_u_item, 90, repo_url=parsed["default_repo_url"],
-                known_prs=parsed["known_prs"], repo_urls=parsed["repo_urls"],
-            ))
-            for det_txt in (p_u_det, m_u_det):
-                self.assertNotIn("upstream/atlas/issues/77", det_txt)
-                self.assertNotIn("upstream/atlas/pull/77", det_txt)
-            # Explicit named kit#10 on the unmapped row's message STILL resolves cleanly via repo_urls.
-            self.assertIn("https://github.com/upstream/kit/pull/10", m_u_det)
 
     def test_copilot_vendor_classification_and_filter(self):
         self.assertIn("copilot", board_view.FILTERS)
-        self.assertEqual(board_view.parse_vendor("orc-88-cop", ""), ("copilot", "88", "-cop"))
-        self.assertEqual(board_view.parse_vendor("orc-88-cop-2", ""), ("copilot", "88", "-cop-2"))
+        self.assertEqual(board_view.parse_vendor("orc-88-cop", ""), ("claude", "88-cop", ""))
+        self.assertEqual(board_view.parse_vendor("orc-88-cop", "", allow_suffix_fallback=True), ("copilot", "88", "-cop"))
+        self.assertEqual(board_view.parse_vendor("orc-88-cop-2", "", allow_suffix_fallback=True), ("copilot", "88", "-cop-2"))
         self.assertEqual(
             board_view.parse_vendor("orc-99", "copilot gpt-6.3-astra high"),
             ("copilot", "99", ""),
         )
-        self.assertEqual(board_view.parse_vendor("orc-10-cld", ""), ("claude", "10", "-cld"))
-        self.assertEqual(board_view.parse_vendor("orc-20-agy", ""), ("agy", "20", "-agy"))
+        self.assertEqual(board_view.parse_vendor("orc-10-cld", "", allow_suffix_fallback=True), ("claude", "10", "-cld"))
+        self.assertEqual(board_view.parse_vendor("orc-20-agy", "", allow_suffix_fallback=True), ("agy", "20", "-agy"))
 
         cop_board = (
             "# Board\n\n## Waiting on owner\n\n"
@@ -2269,7 +2213,7 @@ class TestRun(unittest.TestCase):
             self.assertIn(b"2-14/", out)
             self.assertIn(b"INSPECT", out)
             self.assertIn(b"Links:", out)
-            self.assertIn(b"https://github.com/acme/atlas/pull/412", out)
+            self.assertIn(b"https://github.com/acme/atlas/pull/101", out)
             self.assertIn(b"click or s", out)
             self.assertIn(b"click or w", out)
             self.assertIn(b"BOARD VIEW KEYS", out)
@@ -2737,7 +2681,7 @@ class TestRun(unittest.TestCase):
             "worker": "orc-10-cld", "delivery_mode": "mailbox_hook",
             "written_at": "2026-12-10 09:55", "written_epoch": now_ep - 300,
             "reason_kind": "busy", "reason": "worker busy",
-            "preview": "Go ahead and merge PR #412", "acknowledged": False,
+            "preview": "Continue work on PR #101", "acknowledged": False,
         }), encoding="utf-8")
 
         # Compute exact 1-based screen row positions for lines=24, cols=80 (usable_w=79, body_h=23).
@@ -2806,7 +2750,7 @@ class TestRun(unittest.TestCase):
             os.write(fd, ("\x1b[<0;5;%dM" % prompt_row).encode("ascii"))
             wait_for(fd, seen, b"DETAIL")
             self.assertIn(b"Herdr pane w1:p2", seen[0])
-            self.assertIn(b"\x1b]8;;https://github.com/acme/atlas/pull/419\x1b\\", seen[0])
+            self.assertIn(b"\x1b]8;;https://github.com/acme/atlas/pull/102\x1b\\", seen[0])
             # Click inside detail content (row 2) -> stays open (no redraw).
             seen[0] = b""
             os.write(fd, b"\x1b[<0;5;2M")
@@ -2823,7 +2767,7 @@ class TestRun(unittest.TestCase):
             self.assertIn(b"msg-click-1", seen[0])
             self.assertIn(b"Remove:", seen[0])
             self.assertIn(b"board.py sends --ack msg-click-1 (withdraws unread)", seen[0])
-            self.assertIn(b"\x1b]8;;https://github.com/acme/atlas/pull/412\x1b\\", seen[0])
+            self.assertIn(b"\x1b]8;;https://github.com/acme/atlas/pull/101\x1b\\", seen[0])
             seen[0] = b""
             os.write(fd, b"\x1b")
             wait_for(fd, seen, b"MESSAGES (1)")
@@ -2832,9 +2776,9 @@ class TestRun(unittest.TestCase):
             seen[0] = b""
             os.write(fd, ("\x1b[<0;5;%dM" % dec_row).encode("ascii"))
             wait_for(fd, seen, b"Question:")
-            self.assertIn(b"\x1b]8;;https://github.com/acme/atlas/pull/412\x1b\\", seen[0])
+            self.assertIn(b"\x1b]8;;https://github.com/acme/atlas/pull/101\x1b\\", seen[0])
             plain_dec = re.sub(rb"\x1b\][^\x1b]*\x1b\\|\x1b\[[0-9;?]*[A-Za-z]", b"", seen[0])
-            self.assertIn(b"Merge PR #412 now or wait?", plain_dec)
+            self.assertIn(b"Merge PR #101 now or wait?", plain_dec)
             seen[0] = b""
             os.write(fd, b"\x1b[<0;5;24M")
             wait_for(fd, seen, b"WAITING ON YOU (2)")
@@ -2844,7 +2788,7 @@ class TestRun(unittest.TestCase):
             os.write(fd, ("\x1b[<0;5;%dM" % act_next_row).encode("ascii"))
             wait_for(fd, seen, b"active/b.md")
             self.assertIn(b"id-20", seen[0])
-            self.assertIn(b"\x1b]8;;https://github.com/acme/atlas/pull/419\x1b\\", seen[0])
+            self.assertIn(b"\x1b]8;;https://github.com/acme/atlas/pull/102\x1b\\", seen[0])
             seen[0] = b""
             os.write(fd, b"\x1b[<0;5;24M")
             wait_for(fd, seen, b"Blocked (2)")
@@ -2860,7 +2804,7 @@ class TestRun(unittest.TestCase):
             os.write(fd, ("\x1b[<0;5;%dM" % watch_row_at_bottom).encode("ascii"))
             wait_for(fd, seen, b"wake 30-cld")
             plain_wtc = re.sub(rb"\x1b\][^\x1b]*\x1b\\|\x1b\[[0-9;?]*[A-Za-z]", b"", seen[0])
-            self.assertIn(b"PR #408 merges", plain_wtc)
+            self.assertIn(b"PR #107 merges", plain_wtc)
             seen[0] = b""
             os.write(fd, b"\x1b")
             wait_for(fd, seen, b"WATCHING (1)")
@@ -3039,8 +2983,8 @@ class TestRun(unittest.TestCase):
             "# Board\n\n## Waiting on owner\n\n## Active\n\n## Watching\n\n"
             "| Item | Condition | Action when met | Added |\n"
             "|---|---|---|---|\n"
-            "| PR #408 | cond-alpha | act-alpha | 2026-12-08 |\n"
-            "| PR #408 | cond-beta | act-beta | 2026-12-09 |\n"
+            "| PR #107 | cond-alpha | act-alpha | 2026-12-08 |\n"
+            "| PR #107 | cond-beta | act-beta | 2026-12-09 |\n"
         )
         self.board.write_text(dup_board, encoding="utf-8")
         wdir = self._write_armed_empty_watcher()
@@ -3073,7 +3017,7 @@ class TestRun(unittest.TestCase):
                 "# Board\n\n## Waiting on owner\n\n## Active\n\n## Watching\n\n"
                 "| Item | Condition | Action when met | Added |\n"
                 "|---|---|---|---|\n"
-                "| PR #408 | cond-alpha | act-alpha | 2026-12-08 |\n",
+                "| PR #107 | cond-alpha | act-alpha | 2026-12-08 |\n",
                 encoding="utf-8",
             )
             dl = time.monotonic() + 4.0
@@ -3105,7 +3049,7 @@ class TestRun(unittest.TestCase):
         mboard = (
             "# Board\n\n## Waiting on owner\n\n## Active\n\n"
             "| Session | Repo | State | PRs owned |\n|---|---|---|---|\n"
-            "| `orc-2-agy` | kit | running | #10 open head bbb |\n\n"
+            "| `orc-2-agy` | kit | running | kit#10 open head bbb |\n\n"
             "## Watching\n\n"
             "| Item | Condition | Action when met | Added |\n|---|---|---|---|\n"
             "| kit#10 merge | kit#10 merges | wake orc-2-agy | 2026-12-09 |\n"

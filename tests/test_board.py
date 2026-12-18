@@ -1525,6 +1525,28 @@ class TestRetire(BoardCase):
         r = self.retire("--dry-run", ok=False)
         self.assertIn(f"LOCAL.md names the report list {reports}, which is not a file", r.stderr)
 
+    def test_retire_ignores_quoted_started_note_and_other_active_session_ids(self):
+        # A free-form note mentioning another sibling session and the word "started" must NOT
+        # cause retire to rm that unrelated stopped session.
+        self.run_board("row", "orc-review-276", "worktree=none", "state=stopped",
+                       "id=11111111-1111-4111-8111-111111111111")
+        self.run_board("note", "orc-review-276",
+                       "Asked orc-review-279 (66660000) whether testing started on its branch")
+        listed = [
+            {"id": "11111111", "sessionId": "11111111-1111-4111-8111-111111111111",
+             "name": "orc-review-276", "cwd": str(self.checkout), "state": "stopped"},
+            {"id": "66660000", "sessionId": "66660000-2222-4222-8222-222222222222",
+             "name": "orc-review-279", "cwd": str(self.checkout), "state": "stopped"},
+        ]
+        cl = self.root / "fake_ret_log.py"
+        cl.write_text(FAKE_RM)
+        st = self.root / "ret_log.json"
+        st.write_text(json.dumps(listed))
+        env = {**NO_PROC(self.root), "BOARD_CLAUDE": f"{sys.executable} {cl} {st}"}
+        r = self.run_board("retire", "orc-review-276", "--to", str(self.root / "keep_276"), env=env)
+        left_ids = [a["id"] for a in json.loads(st.read_text())]
+        self.assertEqual(left_ids, ["66660000"], r.stdout + r.stderr)
+
 
 class TestDecisions(BoardCase):
     def ask(self, when, question="Q?"):

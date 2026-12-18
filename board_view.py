@@ -22,9 +22,10 @@ In a terminal:
 Reloads automatically when BOARD.md, DONE.md, LOCAL.md, watcher.json, sends/, mailbox acks/ or
 orch/, usage.json, or usage-accounts.json changes on disk, and refreshes ages and reset countdowns
 as minutes pass.
-Clickable #N / repo#N / org/repo#N links render in blue (and emit OSC 8 when repo URLs are
-detected from LOCAL.md's Repos table, checkout .git/config, or --repo-url); rows belonging to a
-non-default repo prefix bare #N with org/repo#N automatically.
+Clickable #N, repo#N, and org/repo#N links render in blue (and emit OSC 8 when repo URLs are
+detected from LOCAL.md's Repos table, checkout .git/config, or --repo-url); consistent with
+board.py and BOARD.template.md, bare #N always refers to the default repository, while repo#N
+and org/repo#N resolve to the named repository.
 
 One-shot output: --plain, --color, --links, --width N, or non-terminal output (a pipe,
 `watch`) prints the view once and exits (strictly read-only, never polls). --plain and NO_COLOR
@@ -358,9 +359,11 @@ def short_session(session):
     return name[len("orc-"):] if name.startswith("orc-") else name
 
 
-def parse_vendor(session, model_cell):
+def parse_vendor(session, model_cell, allow_suffix_fallback=False):
     """Return ('agy'|'claude'|'copilot'|'', base_name, suffix_text)."""
     short = short_session(session)
+    if not short:
+        return "", short, ""
     m = _VENDOR_SUFFIX_RE.search(short)
     suffix = m.group(0) if m else ""
     base = short[:m.start()] if m else short
@@ -375,9 +378,9 @@ def parse_vendor(session, model_cell):
         if m and suf_vend == vend:
             return vend, base, suffix
         return vend, short, ""
-    if suf_vend:
-        return suf_vend, base, suffix
-    return "", base, ""
+    if allow_suffix_fallback:
+        return (suf_vend, base, suffix) if suf_vend else ("", base, "")
+    return "claude", short, ""
 
 
 def context_warning(row):
@@ -556,7 +559,8 @@ def parse_board(text, now=None, error=None):
         sess = plain(r.get("Session", ""))
         linked = active_by_sess.get(sess)
         vendor, base, suffix = parse_vendor(
-            sess, linked["raw"].get("Model / effort", "") if linked else ""
+            sess, linked["raw"].get("Model / effort", "") if linked else "",
+            allow_suffix_fallback=(linked is None),
         )
         q_text = plain(r.get("Question", ""))
         asked_text = plain(r.get("Asked", ""))
@@ -1059,7 +1063,12 @@ def collect_known_prs(data):
 
 
 def annotate_row_repos(data, board_path=None, default_repo_url=None, main_checkout=None):
-    """Attach repo_url, repo_prefix ('org/repo' when non-default), repo_urls, and known_prs."""
+    """Attach default repo_url, LOCAL.md repo_urls map, and known_prs to DATA.
+
+    Consistent with board.py and BOARD.template.md, a bare '#N' always refers to the default
+    repository; 'repo#N' (from LOCAL.md's ## Repos table, taking configured GitHub names ahead
+    of fork worktree origins) or 'org/repo#N' names another repository.
+    """
     lr = read_local_repos(board_path) if board_path else read_local_repos(None)
     main_co = main_checkout if main_checkout is not None else lr["default_checkout"]
     has_override = bool(default_repo_url)
@@ -1071,37 +1080,25 @@ def annotate_row_repos(data, board_path=None, default_repo_url=None, main_checko
     if has_override and lr["default_name"] and def_url:
         repo_urls[lr["default_name"]] = def_url
         repo_urls[lr["default_name"].lower()] = def_url
-    cache = {}
+    if def_url and def_slug:
+        repo_urls.setdefault(def_slug.lower(), def_url)
     for a in data["active"]:
-        rc = _strip_local_cell(a["raw"].get("Repo", ""))
-        r_url = detect_row_repo(
-            a["raw"].get("Worktree / branch", ""), main_co, def_url, cache,
-            repo_cell=rc, local_repos=lr, default_override=has_override,
-        )
-        r_slug = repo_slug(r_url)
-        a["repo_url"] = r_url
-        a["repo_unresolved"] = bool(rc and r_url is None)
-        a["repo_prefix"] = r_slug if (r_slug and def_slug and r_slug.lower() != def_slug.lower()) else ""
-        if a["prs"] and (r_slug or repo_urls):
-            row_slug = "" if a["repo_unresolved"] else (r_slug.lower() or def_slug.lower())
+        a["repo_url"] = def_url
+        a["repo_unresolved"] = False
+        a["repo_prefix"] = ""
+        if a["prs"] and (def_slug or repo_urls):
             deduped, seen_prs = [], set()
             for p in a["prs"]:
-                sk = _ref_slug_for_prefix(p.get("repo") or "", row_slug, repo_urls)
+                sk = _ref_slug_for_prefix(p.get("repo") or "", def_slug.lower(), repo_urls)
                 pk = (sk or (p.get("repo") or "").lower(), p["num"])
                 if pk not in seen_prs:
                     seen_prs.add(pk)
                     deduped.append(p)
             a["prs"] = deduped
     for d in data["decisions"]:
-        linked = d.get("linked")
-        if linked:
-            d["repo_url"] = linked.get("repo_url")
-            d["repo_unresolved"] = bool(linked.get("repo_unresolved"))
-            d["repo_prefix"] = linked.get("repo_prefix", "")
-        else:
-            d["repo_url"] = def_url
-            d["repo_unresolved"] = False
-            d["repo_prefix"] = ""
+        d["repo_url"] = def_url
+        d["repo_unresolved"] = False
+        d["repo_prefix"] = ""
     for w in data["watching"]:
         w["repo_url"] = def_url
         w["repo_unresolved"] = False
@@ -1345,9 +1342,9 @@ def _pr_spans(prs, dimmed=False):
     return out
 
 
-def _prompt_vendor(session, model_cell):
+def _prompt_vendor(session, model_cell, allow_suffix_fallback=False):
     """Return ('agy'|'claude'|'copilot'|'', base_name, suffix_text) for a worker row."""
-    return parse_vendor(session, model_cell)
+    return parse_vendor(session, model_cell, allow_suffix_fallback=allow_suffix_fallback)
 
 
 def build_view(data, width, done_n=None, flt="all", folds=None, blue_links=True, prompts=None,
@@ -1386,10 +1383,13 @@ def build_view(data, width, done_n=None, flt="all", folds=None, blue_links=True,
             active_models = {a["session"]: a["raw"].get("Model / effort", "") for a in data["active"]}
             shown_prompts = []
             for p in prompts.get("prompts", ()):
-                vend, base, suffix = _prompt_vendor(p["session"], active_models.get(p["session"], ""))
+                linked = active_by_sess.get(p["session"])
+                vend, base, suffix = _prompt_vendor(
+                    p["session"], active_models.get(p["session"], ""),
+                    allow_suffix_fallback=(linked is None),
+                )
                 if flt in VENDOR_FILTERS and vend != flt:
                     continue
-                linked = active_by_sess.get(p["session"])
                 shown_prompts.append({
                     "kind": "prompt",
                     "key": ("prompt", p["session"]),
@@ -1408,7 +1408,7 @@ def build_view(data, width, done_n=None, flt="all", folds=None, blue_links=True,
             unread_names = [
                 u for u in (prompts.get("unread") or ())
                 if flt not in VENDOR_FILTERS
-                or _prompt_vendor(u, active_models.get(u, ""))[0] == flt
+                or _prompt_vendor(u, active_models.get(u, ""), allow_suffix_fallback=(u not in active_by_sess))[0] == flt
             ]
             if shown_prompts:
                 p_folded = "prompts" in folds
@@ -1458,7 +1458,7 @@ def build_view(data, width, done_n=None, flt="all", folds=None, blue_links=True,
                 or active_by_sess.get(m["worker"])
             )
             model_cell = linked["raw"].get("Model / effort", "") if linked else ""
-            pv, base, suffix = _prompt_vendor(recip, model_cell)
+            pv, base, suffix = _prompt_vendor(recip, model_cell, allow_suffix_fallback=(linked is None))
             vend = m["vendor"] or pv
             if flt in VENDOR_FILTERS and vend != flt:
                 continue

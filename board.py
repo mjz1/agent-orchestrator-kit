@@ -182,19 +182,21 @@
                                        when it was gone already: "already stopped"). From an agy
                                        orchestrator, also stops an idle Claude worker
   board.py send NAME (--file FILE | TEXT) [--wait SECONDS] [--via-wake]
-                                       an agy or copilot worker: stamp the message with sender,
-                                       recipient, written and delivered times and type it once idle
-                                       or done (default --wait 3600, run in the background so it
-                                       never holds the orchestrator's turn; refused at once
-                                       while a dialog is open). Records pending/delivered/failed
-                                       outcome in the worker state folder (`board.py sweep`,
-                                       `board.py sends`) and logs to log/ROW.md. For a Claude
-                                       row from an agy orchestrator (or --via-wake): delivers via
-                                       the mailbox hook (`orch/` + `acks/`), queues on open
-                                       dialogs, wakes idle `wait-message` with a non-peer nudge,
-                                       or stops once idle and resumes via `wake` (pre-hook Claude
-                                       workers keep `.kit-messages/` or stop-and-wake; Claude
-                                       seats keep `SendMessage`)
+                                       an agy or copilot worker: deliver via the hook-backed
+                                       mailbox (`orch/` + `acks/`, typing only a fixed idle wake
+                                       nudge when settled and queueing with exit 0 when busy or
+                                       at a permission dialog; default --wait 3600, run in the
+                                       background so it never holds the orchestrator's turn;
+                                       pre-hook workers fall back to legacy PTY typing, refused
+                                       while a dialog is open). Records pending/queued/delivered/
+                                       failed outcome in the runtime worker-state folder
+                                       (`board.py sweep`, `board.py sends`) and logs to
+                                       log/ROW.md. For a Claude row from an agy orchestrator (or
+                                       --via-wake): delivers via the mailbox hook (`orch/` +
+                                       `acks/`), queues on open dialogs, wakes idle `wait-message`
+                                       with a non-peer nudge, or stops once idle and resumes via
+                                       `wake` (pre-hook Claude workers keep `.kit-messages/` or
+                                       stop-and-wake; Claude seats keep `SendMessage`)
   board.py sends [--ack (ID | WORKER | --all)]
                                        list unread notices, pending and unacknowledged failed/unsure
                                        sends and recent deliveries; --ack acknowledges them
@@ -3486,128 +3488,6 @@ def launch(board, lines, git, args):
     saved_herdr_rec = None
     saved_stage_reports = []
     herdr_rec_path = agy.record_path(row)
-    if had_herdr_rec:
-        old_rec = {}
-        if os.path.isfile(str(herdr_rec_path)) and not os.path.islink(str(herdr_rec_path)):
-            try:
-                saved_herdr_rec = herdr_rec_path.read_bytes()
-            except OSError:
-                saved_herdr_rec = None
-            old_rec = agy.read_json(herdr_rec_path)
-        own_names = {w for w in (row, old_hw, old_rec.get("name")) if isinstance(w, str) and w}
-        lp = log_path(board, row)
-        if lp.exists():
-            logged_names = set()
-            for line in lp.read_text(encoding="utf-8", errors="replace").splitlines():
-                if _ROW_CLOSED_LOG_RE.search(line):
-                    logged_names.clear()
-                    continue
-                mh = _HERDR_LAUNCH_LOG_RE.search(line)
-                if mh:
-                    logged_names.add(mh.group(1))
-            own_names |= logged_names
-        other_wts = set()
-        other_names = {key(r["session"]) for r in active_rows(lines)} - {row}
-        try:
-            rec_files = sorted(agy.state_dir().glob("*.json"))
-        except OSError:
-            rec_files = []
-        for p in rec_files:
-            if p.name.endswith(".status.json") or p.name == f"{row}.json":
-                continue
-            orec = agy.read_json(p)
-            owt = orec.get("worktree")
-            if isinstance(owt, str) and owt:
-                other_wts.add(os.path.realpath(agy._fs_path(owt)))
-            oname = orec.get("name")
-            if isinstance(oname, str) and oname:
-                other_names.add(oname)
-        rco_real = os.path.realpath(checkout_fs)
-        old_rec_wt = old_rec.get("worktree") if isinstance(old_rec.get("worktree"), str) else None
-        old_rec_wt_fs = agy._fs_path(old_rec_wt) if old_rec_wt else None
-        own_wts = {
-            os.path.realpath(d)
-            for d in (row_wt, old_rec_wt_fs)
-            if isinstance(d, str) and d and os.path.realpath(d) != rco_real
-        } - other_wts
-        state_real = os.path.realpath(str(agy.state_dir()))
-        addr_real = os.path.realpath(str(board.parent.resolve() / "ADDRESS"))
-
-        def _report_belongs_to_row(rconf, cand_path):
-            rstate = rconf.get("state")
-            if rstate is not None and (not isinstance(rstate, str) or not rstate
-                                       or os.path.realpath(rstate) != state_real):
-                return False
-            raddr = rconf.get("address")
-            if raddr is not None and (not isinstance(raddr, str) or not raddr
-                                      or os.path.realpath(raddr) != addr_real):
-                return False
-            rname = rconf.get("name")
-            if not isinstance(rname, str) or not rname or rname in other_names:
-                return False
-            rinbox = rconf.get("inbox")
-            if rinbox is not None:
-                if not isinstance(rinbox, str) or not rinbox:
-                    return False
-                exp_inbox, _ = agy_inbox_file(board, lines, rname, cand_path, checkout=checkout_fs, rowkey=row)
-                if os.path.realpath(rinbox) != os.path.realpath(exp_inbox):
-                    return False
-            if raddr is None or rinbox is None:
-                return rname in own_names
-            return True
-
-        kept_herdr = list(agy_forget(cur_row, quiet=True))
-        seen_stage_p = set()
-        for cand_dir in (start_in, home, row_wt, old_rec_wt_fs):
-            if not cand_dir or not os.path.isdir(cand_dir):
-                continue
-            rcand = os.path.realpath(cand_dir)
-            if rcand in other_wts:
-                continue
-            for sd in (agy.STAGE, copilot.STAGE):
-                sdir = os.path.join(cand_dir, sd)
-                rp = pathlib.Path(os.path.join(sdir, "report.json"))
-                rp_s = str(rp)
-                if rp_s in seen_stage_p or not os.path.lexists(rp_s):
-                    continue
-                seen_stage_p.add(rp_s)
-                if os.path.islink(sdir) or os.path.islink(rp_s) or not os.path.isfile(rp_s):
-                    if rcand in own_wts:
-                        kept_herdr.append(rp)
-                    continue
-                rconf = agy.read_json(rp)
-                if not rconf:
-                    if rcand in own_wts:
-                        kept_herdr.append(rp)
-                    continue
-                if not _report_belongs_to_row(rconf, cand_dir):
-                    continue
-                try:
-                    saved_stage_reports.append((rp, rp.read_bytes()))
-                except OSError:
-                    kept_herdr.append(rp)
-                    continue
-                try:
-                    os.unlink(rp_s)
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    kept_herdr.append(rp)
-        if kept_herdr or os.path.lexists(str(herdr_rec_path)):
-            if saved_herdr_rec is not None and not os.path.lexists(str(herdr_rec_path)):
-                try:
-                    herdr_rec_path.write_bytes(saved_herdr_rec)
-                except OSError:
-                    pass
-            for rp, rp_bytes in saved_stage_reports:
-                if not os.path.lexists(str(rp)):
-                    try:
-                        rp.write_bytes(rp_bytes)
-                    except OSError:
-                        pass
-            left_str = ", ".join(str(p) for p in (kept_herdr or [herdr_rec_path]))
-            sys.exit(f"Could not clear earlier {old_hv} runtime state ({left_str}): "
-                     "fix permissions or remove it by hand before launching Claude.")
 
     def _restore_herdr_before_start():
         if saved_herdr_rec is not None and not os.path.lexists(str(herdr_rec_path)):
@@ -3636,6 +3516,117 @@ def launch(board, lines, git, args):
     started_claude = False
     with _LaunchReservation(name, row, enabled=use_hook):
         try:
+            if had_herdr_rec:
+                old_rec = {}
+                if os.path.isfile(str(herdr_rec_path)) and not os.path.islink(str(herdr_rec_path)):
+                    try:
+                        saved_herdr_rec = herdr_rec_path.read_bytes()
+                    except OSError:
+                        saved_herdr_rec = None
+                    old_rec = agy.read_json(herdr_rec_path)
+                own_names = {w for w in (row, old_hw, old_rec.get("name")) if isinstance(w, str) and w}
+                lp = log_path(board, row)
+                if lp.exists():
+                    logged_names = set()
+                    for line in lp.read_text(encoding="utf-8", errors="replace").splitlines():
+                        if _ROW_CLOSED_LOG_RE.search(line):
+                            logged_names.clear()
+                            continue
+                        mh = _HERDR_LAUNCH_LOG_RE.search(line)
+                        if mh:
+                            logged_names.add(mh.group(1))
+                    own_names |= logged_names
+                other_wts = set()
+                other_names = {key(r["session"]) for r in active_rows(lines)} - {row}
+                try:
+                    rec_files = sorted(agy.state_dir().glob("*.json"))
+                except OSError:
+                    rec_files = []
+                for p in rec_files:
+                    if p.name.endswith(".status.json") or p.name == f"{row}.json":
+                        continue
+                    orec = agy.read_json(p)
+                    owt = orec.get("worktree")
+                    if isinstance(owt, str) and owt:
+                        other_wts.add(os.path.realpath(agy._fs_path(owt)))
+                    oname = orec.get("name")
+                    if isinstance(oname, str) and oname:
+                        other_names.add(oname)
+                rco_real = os.path.realpath(checkout_fs)
+                old_rec_wt = old_rec.get("worktree") if isinstance(old_rec.get("worktree"), str) else None
+                old_rec_wt_fs = agy._fs_path(old_rec_wt) if old_rec_wt else None
+                own_wts = {
+                    os.path.realpath(d)
+                    for d in (row_wt, old_rec_wt_fs)
+                    if isinstance(d, str) and d and os.path.realpath(d) != rco_real
+                } - other_wts
+                state_real = os.path.realpath(str(agy.state_dir()))
+                addr_real = os.path.realpath(str(board.parent.resolve() / "ADDRESS"))
+
+                def _report_belongs_to_row(rconf, cand_path):
+                    rstate = rconf.get("state")
+                    if rstate is not None and (not isinstance(rstate, str) or not rstate
+                                               or os.path.realpath(rstate) != state_real):
+                        return False
+                    raddr = rconf.get("address")
+                    if raddr is not None and (not isinstance(raddr, str) or not raddr
+                                              or os.path.realpath(raddr) != addr_real):
+                        return False
+                    rname = rconf.get("name")
+                    if not isinstance(rname, str) or not rname or rname in other_names:
+                        return False
+                    rinbox = rconf.get("inbox")
+                    if rinbox is not None:
+                        if not isinstance(rinbox, str) or not rinbox:
+                            return False
+                        exp_inbox, _ = agy_inbox_file(board, lines, rname, cand_path, checkout=checkout_fs, rowkey=row)
+                        if os.path.realpath(rinbox) != os.path.realpath(exp_inbox):
+                            return False
+                    if raddr is None or rinbox is None:
+                        return rname in own_names
+                    return True
+
+                kept_herdr = list(agy_forget(cur_row, quiet=True))
+                seen_stage_p = set()
+                for cand_dir in (start_in, home, row_wt, old_rec_wt_fs):
+                    if not cand_dir or not os.path.isdir(cand_dir):
+                        continue
+                    rcand = os.path.realpath(cand_dir)
+                    if rcand in other_wts:
+                        continue
+                    for sd in (agy.STAGE, copilot.STAGE):
+                        sdir = os.path.join(cand_dir, sd)
+                        rp = pathlib.Path(os.path.join(sdir, "report.json"))
+                        rp_s = str(rp)
+                        if rp_s in seen_stage_p or not os.path.lexists(rp_s):
+                            continue
+                        seen_stage_p.add(rp_s)
+                        if os.path.islink(sdir) or os.path.islink(rp_s) or not os.path.isfile(rp_s):
+                            if rcand in own_wts:
+                                kept_herdr.append(rp)
+                            continue
+                        rconf = agy.read_json(rp)
+                        if not rconf:
+                            if rcand in own_wts:
+                                kept_herdr.append(rp)
+                            continue
+                        if not _report_belongs_to_row(rconf, cand_dir):
+                            continue
+                        try:
+                            saved_stage_reports.append((rp, rp.read_bytes()))
+                        except OSError:
+                            kept_herdr.append(rp)
+                            continue
+                        try:
+                            os.unlink(rp_s)
+                        except FileNotFoundError:
+                            pass
+                        except OSError:
+                            kept_herdr.append(rp)
+                if kept_herdr or os.path.lexists(str(herdr_rec_path)):
+                    left_str = ", ".join(str(p) for p in (kept_herdr or [herdr_rec_path]))
+                    sys.exit(f"Could not clear earlier {old_hv} runtime state ({left_str}): "
+                             "fix permissions or remove it by hand before launching Claude.")
             if use_hook:
                 old_meta_pre = agy.read_claude_meta(row)
                 hook_existed = bool(settings_p and settings_p.exists())
@@ -5289,11 +5280,11 @@ def agy_stop(board, lines, git, args):
         agy_keep_conversation(row, rec, name)
         if vendor == "agy" and not agy.is_reserved_record_name(name):
             agy.forget_status(name)  # an agy started later under this name must not pass on this file
-        b = Board(board)
-        b.log(rowkey, f"{vendor} worker {name} was already stopped at {{now}}: Herdr lists no such agent"
-                      + ("; its status file was removed" if vendor == "agy" else ""))
         done = f"{name}: already stopped (Herdr lists no such agent)" + woken()
-        agy_commit(b, git, f"Board: {rowkey} already stopped", done)
+        agy_log_commit(board, git, rowkey,
+                       f"{vendor} worker {name} was already stopped at {{now}}: Herdr lists no such agent"
+                       + ("; its status file was removed" if vendor == "agy" else ""),
+                       f"Board: {rowkey} already stopped", done=done)
         print(done)
         return
     if interrupt and word == agy.WORD_DIALOG:  # Esc cancels a prompt, which answers it: the owner's alone
@@ -5306,11 +5297,11 @@ def agy_stop(board, lines, git, args):
         esc_at = time.time()
         no = agy.interrupt(name)
         if agy.esc_unsure(no):  # Herdr gave no answer: the key may be in the pane, and a turn may be lost
-            b = Board(board)
-            b.log(rowkey, f"Esc to {vendor} worker {name} at {{now}}, Herdr gave no answer (it may have reached "
-                          "it); /exit was not sent")
             done = f"{name}: {no}. /exit was not sent."
-            agy_commit(b, git, f"Board: {rowkey} Esc unanswered", done)
+            agy_log_commit(board, git, rowkey,
+                           f"Esc to {vendor} worker {name} at {{now}}, Herdr gave no answer (it may have reached "
+                           "it); /exit was not sent",
+                           f"Board: {rowkey} Esc unanswered", done=done)
             sys.exit(done)
         if no:
             sys.exit(f"Not stopped: {no}.")
@@ -5328,11 +5319,11 @@ def agy_stop(board, lines, git, args):
             agy_keep_conversation(row, rec, name)
             if vendor == "agy" and not agy.is_reserved_record_name(name):
                 agy.forget_status(name)
-            b = Board(board)
-            b.log(rowkey, f"Interrupted {vendor} worker {name} (Esc) at {{now}}; it ended at that, and Herdr lists "
-                          "it no more")
             done = f"{name}: stopped (it ended at the Esc; no /exit was typed)" + woken()
-            agy_commit(b, git, f"Board: {rowkey} stopped", f"Esc was sent to {name}. " + done)
+            agy_log_commit(board, git, rowkey,
+                           f"Interrupted {vendor} worker {name} (Esc) at {{now}}; it ended at that, and Herdr lists "
+                           "it no more",
+                           f"Board: {rowkey} stopped", done=f"Esc was sent to {name}. " + done)
             print(done)
             return
     elif kind is not None:  # a plain stop the check refuses: the hint goes by this check, the one that refused
@@ -5347,12 +5338,12 @@ def agy_stop(board, lines, git, args):
     no = _worker_prompt(vendor, name, "/exit", since, sid)
     if no and esc and agy.STALE in no:  # held against the Esc, not against the start
         no += "; nothing was written since the Esc, so what it was sent for may still be there"
-    b = Board(board)
     if no and esc and not agy.unsure(no):
-        b.log(rowkey, f"Interrupted {vendor} worker {name} (Esc) at {{now}}; /exit was not sent: {cut(no, 200)}")
         done = (f"{name}: interrupted (Esc), but /exit could not be typed"
                 + ("" if settled is True else f" (its pane did not settle within {wait:.0f}s)") + f": {no}. Read its pane.")
-        agy_commit(b, git, f"Board: {rowkey} interrupted", f"Esc was sent to {name}. " + done)
+        agy_log_commit(board, git, rowkey,
+                       f"Interrupted {vendor} worker {name} (Esc) at {{now}}; /exit was not sent: {cut(no, 200)}",
+                       f"Board: {rowkey} interrupted", done=f"Esc was sent to {name}. " + done)
         sys.exit(done)
     if no and not agy.unsure(no):
         fresh = _worker_typing_read(vendor, name, since, sid) if not interrupt else None
@@ -5375,13 +5366,13 @@ def agy_stop(board, lines, git, args):
         left = f"{agy.unread(last['why'])} after it, so it is not known to be stopped"
     else:
         left = f"Herdr still lists it after {wait:.0f}s"
-    b.log(rowkey, (f"Interrupted {vendor} worker {name} (Esc), then stopped it (/exit) at {{now}}" if esc else
-                   f"Stopped {vendor} worker {name} (/exit) at {{now}}")
-          + ("" if stopped else "; still listed by Herdr" if last["a"] is not None else "; Herdr could not be read after it")
-          + ("; Herdr gave no answer to the /exit prompt" if no else ""))
+    log_text = ((f"Interrupted {vendor} worker {name} (Esc), then stopped it (/exit) at {{now}}" if esc else
+                 f"Stopped {vendor} worker {name} (/exit) at {{now}}")
+                + ("" if stopped else "; still listed by Herdr" if last["a"] is not None else "; Herdr could not be read after it")
+                + ("; Herdr gave no answer to the /exit prompt" if no else ""))
     done = f"{name}: " + ("stopped" + woken() if stopped else f"{sent}, but {left}: read its pane.")
-    agy_commit(b, git, f"Board: {rowkey} stopped", ("Esc and /exit were" if esc else "/exit was")
-               + f" sent to {name}. " + done)
+    agy_log_commit(board, git, rowkey, log_text, f"Board: {rowkey} stopped",
+                   done=("Esc and /exit were" if esc else "/exit was") + f" sent to {name}. " + done)
     if not stopped:
         sys.exit(done)
     print(done)
@@ -6022,7 +6013,7 @@ def _reload_active_row(board, session_name, action=None, expected_sid=None, expe
     np = node_problem(board)
     if np:
         sys.exit(prefix + np)
-    fresh_lines = board.read_text().split("\n")
+    fresh_lines = board.read_text(encoding="utf-8").split("\n")
     fresh_row = row_for(fresh_lines, session_name)
     if not fresh_row:
         sys.exit(f"{prefix}No Active row for {session_name}.")
@@ -7457,6 +7448,7 @@ def watcher_state(board):
     out = {k: {} for k in ("open", "prompt_logged", "idle", "said")}
     out["open_unread"] = []
     out["prompt_pending"] = []
+    out["notice_pending"] = []
     for k in ("idle", "said"):
         if isinstance(held.get(k), dict):
             out[k] = {n: v for n, v in held[k].items() if finite(v)}
@@ -7480,6 +7472,11 @@ def watcher_state(board):
                     and finite(item[2]) and finite(item[3])
                     and (item[4] is None or isinstance(item[4], str))):
                 out["prompt_pending"].append(list(item))
+    if isinstance(held.get("notice_pending"), list):
+        for item in held["notice_pending"]:
+            if (isinstance(item, list) and len(item) == 4
+                    and all(isinstance(x, str) and x for x in item)):
+                out["notice_pending"].append(list(item))
     for k in ("pid", "pid_start", "beat", "slow"):
         out[k] = held.get(k)
     return out
@@ -7936,11 +7933,22 @@ def herdr_notify(title, body, sound):
         pass
 
 
-def write_notice(board, kind, worker, text):
-    """Queue one notice (a record in the sends folder, status "notice") for this board."""
+def _stable_notice_id(kind, worker, event_key):
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", str(worker or kind))[:32] or "notice"
+    h = hashlib.sha256(f"{kind}:{worker}:{event_key}".encode("utf-8", "replace")).hexdigest()[:10]
+    return f"notice-{kind}-{safe}-{h}"
+
+
+def write_notice(board, kind, worker, text, notice_id=None):
+    """Queue one notice (a record in the sends folder, status "notice") for this board.
+    When NOTICE_ID is given and that record already exists on disk (even if acknowledged),
+    does nothing so retrying a durable pending notice never duplicates it."""
+    nid = notice_id or agy.new_send_id(worker or kind)
+    if notice_id and os.path.lexists(str(agy.send_record_path(nid))):
+        return
     when, ep = stamp(), time.time()
     agy.write_send({
-        "id": agy.new_send_id(worker or kind), "kind": kind, "board": str(board.resolve()),
+        "id": nid, "kind": kind, "board": str(board.resolve()),
         "row": worker, "worker": worker, "sender": "watcher", "recipient": "orchestrator",
         "written_at": when, "written_epoch": ep, "finished_at": when, "finished_epoch": ep,
         "waited_seconds": 0, "preview": cut(text, 200), "status": "notice", "reason": text,
@@ -8266,7 +8274,9 @@ def apply_prompts(board, state, shown, unread, t, flush=True, pending_notices=No
             ntext = (f"{n}: a permission prompt is open ({where}). It is the owner's "
                      "to answer; nothing is typed into it.")
             if pending_notices is not None:
-                pending_notices.append(("prompt", n, ntext))
+                nid = _stable_notice_id("prompt", n, k)
+                if not any(item[0] == nid for item in pending_notices):
+                    pending_notices.append([nid, "prompt", n, ntext])
             else:
                 write_notice(board, "prompt", n, ntext)
             said[k] = t
@@ -8342,11 +8352,12 @@ def watch_look(board, slow):
             later = slow_look(board, lines)
         except Exception as e:
             errors.append(f"idle and context: {cut(str(e) or type(e).__name__, 120)}")
-    t, shows, queued_notices = time.time(), [], []
+    t, shows = time.time(), []
     with watch_lock():
         state = watcher_state(board)
+        notice_pending = state.setdefault("notice_pending", [])
         try:
-            shows += apply_prompts(board, state, shown, unread, t, flush=False, pending_notices=queued_notices)
+            shows += apply_prompts(board, state, shown, unread, t, flush=False, pending_notices=notice_pending)
             if later:
                 shows += apply_slow(board, state, *later, t, set(shown))
             if slow:
@@ -8357,18 +8368,38 @@ def watch_look(board, slow):
         finally:
             state.update(pid=os.getpid(), pid_start=agy.proc_start_time(os.getpid()), beat=t)
             save_watcher_state(board, state)
-        # Write queued prompt notices only AFTER watcher.json durably holds `said` & `prompt_pending`.
-        for kind, worker, text in queued_notices:
-            write_notice(board, kind, worker, text)
+        # Flush durable pending prompt notices AFTER watcher.json holds `said`, `prompt_pending`,
+        # and `notice_pending`; any write failure stays in `notice_pending` and retries on the next
+        # look under the same stable `notice_id` (no lost notices, no duplicates).
+        notice_remaining = None
+        if notice_pending:
+            remaining = []
+            for item in notice_pending:
+                nid, kind, worker, text = item
+                try:
+                    write_notice(board, kind, worker, text, notice_id=nid)
+                except OSError as e:
+                    remaining.append(item)
+                    errors.append(f"notice {worker}: {cut(str(e) or type(e).__name__, 120)}")
+            if len(remaining) != len(notice_pending):
+                notice_remaining = remaining
     # Alert the owner immediately before git log commits so a slow hook never delays notification.
     for title, body, sound in shows:
         herdr_notify(title, body, sound)
-    # Flush queued prompt open/gone log commits and refresh beat afterwards so a slow flush
-    # never leaves the watcher heartbeat stale.
+    # Flush queued prompt open/gone log commits and persist cleared notice_pending in one phase-2
+    # save, refreshing beat afterwards so a slow flush never leaves the watcher heartbeat stale.
     with watch_lock():
         state = watcher_state(board)
+        changed_phase2 = False
+        if notice_remaining is not None:
+            rem_ids = {item[0] for item in notice_remaining}
+            flushed_ids = {item[0] for item in notice_pending if item[0] not in rem_ids}
+            state["notice_pending"] = [item for item in state["notice_pending"] if item[0] not in flushed_ids]
+            changed_phase2 = True
         if state["prompt_pending"]:
             _flush_prompt_pending(board, state)
+            changed_phase2 = True
+        if changed_phase2:
             state.update(pid=os.getpid(), pid_start=agy.proc_start_time(os.getpid()), beat=time.time())
             save_watcher_state(board, state)
     for e in errors:
@@ -10214,10 +10245,18 @@ def session_entries(row, wt, checkout, others, logged="", also=(), other_sids=()
     base = re.sub(r"-\d+$", "", name)
     sibling = re.compile(rf"{re.escape(base)}(-\d+)?$") if base != name and base.count("-") >= 1 \
         and base not in others else None
-    # Only a line that records the session's start counts ("Launched ..., session <id>", "<name>
-    # (<id>) started"): logs name other items' sessions with their ids too.
-    starts = "\n".join(l for l in logged.split("\n") if re.search(r"\b(Launched|started)\b", l))
-    in_log = lambda a: bool(a.get("id")) and bool(re.search(rf"(?<![0-9a-f]){re.escape(a['id'])}", starts))
+    # Only an anchored lifecycle start line counts ("- YYYY-MM-DD HH:MM Launched ..., session <id>"
+    # or "- ... <name> (<id>) started"): free-form notes quoting other sessions are ignored, and
+    # session IDs belonging to other Active rows are never taken.
+    start_line_re = re.compile(
+        r"^\s*-\s*(?:\d{4}-\d\d-\d\d\s+\d\d:\d\d\s+)?(?:Launched\b|[^\n]*\([0-9a-f]{8}\)\s+started\b)"
+    )
+    starts = "\n".join(l for l in logged.split("\n") if start_line_re.search(l))
+    in_log = lambda a: (
+        bool(a.get("id"))
+        and a.get("sessionId") not in other_sids
+        and bool(re.search(rf"(?<![0-9a-f]){re.escape(a['id'])}", starts))
+    )
     wt_in_scope = _is_distinct_wt(wt, checkout) and not _wt_contains_checkout(wt, checkout)
     wt_real = os.path.realpath(agy._fs_path(wt)) if wt_in_scope else ""
     wt_prefix = wt_real.rstrip("/") + "/" if wt_real else ""
@@ -10226,13 +10265,13 @@ def session_entries(row, wt, checkout, others, logged="", also=(), other_sids=()
             return False
         c_real = os.path.realpath(agy._fs_path(cwd))
         return c_real == wt_real or c_real.startswith(wt_prefix)
-    own = lambda a: (a.get("name") or "") not in others and bool(named.fullmatch(a.get("name") or ""))
-    like = lambda a: (a.get("name") or "") not in others and bool(sibling and sibling.fullmatch(a.get("name") or ""))
+    own = lambda a: (a.get("name") or "") not in others and a.get("sessionId") not in other_sids and bool(named.fullmatch(a.get("name") or ""))
+    like = lambda a: (a.get("name") or "") not in others and a.get("sessionId") not in other_sids and bool(sibling and sibling.fullmatch(a.get("name") or ""))
     by_verified_meta = lambda a: (
         bool(verified_meta_sid) and a.get("sessionId") == verified_meta_sid and (a.get("name") or "") not in others
     )
     taken = [a for a in listed if (row_sid and a.get("sessionId") == row_sid) or by_verified_meta(a)
-             or in_wt(a.get("cwd")) or own(a) or a.get("id") in also or (like(a) and in_log(a))]
+             or (in_wt(a.get("cwd")) and a.get("sessionId") not in other_sids) or own(a) or a.get("id") in also or (like(a) and in_log(a))]
     ids = {a.get("id") for a in listed}
     return taken, [a for a in listed if a not in taken and like(a)], [i for i in also if i not in ids]
 
@@ -12452,7 +12491,10 @@ def _notify_live_workers_of_address(board, lines, git, prev_addr, new_addr, vend
                         if vendor == "agy":
                             continue
                     else:
-                        print(f"  queued in mailbox for {name} ({nid}, {written_at}; idle with no wait-message)")
+                        print(f"  queued in mailbox for {name} ({nid}, {written_at}; idle with no wait-message; "
+                              "will be injected on its next turn, or wake without duplicating via `board.py wake`)")
+                        if vendor == "agy":
+                            continue
             elif notify and wpid:
                 try:
                     fname, _, delivered_at = deliver_kit_message(msg_dir, "orchestrator", name, notice)

@@ -1289,10 +1289,10 @@ class TestProjectAndTitle(ReviewCase):
         self.assertEqual(self.review("--project", "Clean Meta")[0], 0)
 
     def test_title_prepended_and_validated(self):
-        code, _, err = self.review("--title", "PR #101 (1498d445)")
+        code, _, err = self.review("--title", "PR #101 (abc12345)")
         self.assertEqual(code, 0, err)
         sent = self.recorded()["argv"][-1]
-        self.assertTrue(sent.startswith("PR #101 (1498d445)\n\nRead diff.patch"), sent)
+        self.assertTrue(sent.startswith("PR #101 (abc12345)\n\nRead diff.patch"), sent)
         # Invalid titles refused without starting the agent.
         for arg, frag in (("--title=", "is empty"), ("--title=   ", "is empty"), ("--title=a\nb", "one plain line"),
                           ("--title=a\r", "one plain line"), ("--title=-flag", "must not start"),

@@ -1129,15 +1129,15 @@ class TestPromptLogging(unittest.TestCase):
         kit_board.save_watcher_state(self.board, {
             "pid": pid, "pid_start": pstart, "beat": now_ep,
             "open": {
-                "scope-c-cld": [now_ep - 95, 100.0, "`claude attach abcd1234`"],
-                "scope-a-agy": [now_ep - 260, None, "Herdr pane w1:p2"],
+                "orc-c-cld": [now_ep - 95, 100.0, "`claude attach abcd1234`"],
+                "orc-a-agy": [now_ep - 260, None, "Herdr pane w1:p2"],
             },
             "prompt_logged": {}, "idle": {}, "said": {},
         })
         pline = kit_board.watcher_prompts_line(self.board, now_epoch=now_ep)
         self.assertEqual(
             pline,
-            "Prompts open: scope-a-agy (Herdr pane w1:p2, 4m); scope-c-cld (`claude attach abcd1234`, 1m)",
+            "Prompts open: orc-a-agy (Herdr pane w1:p2, 4m); orc-c-cld (`claude attach abcd1234`, 1m)",
         )
         # Run `board.py sweep` on a Claude-only board (no agy/copilot switches, no sends): Notices block includes Prompts open.
         board_py = str(pathlib.Path(kit_board.__file__).resolve())
@@ -1149,13 +1149,13 @@ class TestPromptLogging(unittest.TestCase):
             env=env, universal_newlines=True,
         ).splitlines()
         self.assertTrue(out[1].startswith(f"Watcher: armed (pid {pid})"), out[:4])
-        self.assertIn("Prompts open: scope-a-agy (Herdr pane w1:p2, 4m)", out[2])
-        self.assertIn("scope-c-cld (`claude attach abcd1234`, 1m)", out[2])
+        self.assertIn("Prompts open: orc-a-agy (Herdr pane w1:p2, 4m)", out[2])
+        self.assertIn("orc-c-cld (`claude attach abcd1234`, 1m)", out[2])
 
         # Stale watcher (old beat) must NOT report stale prompts in Notices block.
         kit_board.save_watcher_state(self.board, {
             "pid": pid, "pid_start": pstart, "beat": now_ep - 600,
-            "open": {"scope-a-agy": [now_ep - 700, None, "Herdr pane w1:p2"]},
+            "open": {"orc-a-agy": [now_ep - 700, None, "Herdr pane w1:p2"]},
             "prompt_logged": {}, "idle": {}, "said": {},
         })
         self.assertIsNone(kit_board.watcher_prompts_line(self.board, now_epoch=now_ep))
@@ -1165,6 +1165,35 @@ class TestPromptLogging(unittest.TestCase):
         ).splitlines()
         self.assertTrue(out_stale[1].startswith("Watcher: NOT ARMED"), out_stale[:4])
         self.assertFalse(any(l.startswith("Prompts open:") for l in out_stale))
+
+    def test_failed_notice_write_retries_durably_without_duplicates(self):
+        # If write_notice fails after watcher.json records `said`, `notice_pending` retains the
+        # stable notice_id and the next watch_look writes it once without losing or duplicating it.
+        t0 = 1700000000.0
+        with mock.patch.object(kit_board, "prompts_now", return_value=({"orc-7": ("Herdr pane w1:p1", None)}, set())), \
+             mock.patch.object(kit_board, "herdr_notify"), \
+             mock.patch.object(kit_board, "_flush_prompt_pending"):
+            with mock.patch.object(kit_board.time, "time", return_value=t0):
+                kit_board.watch_look(self.board, slow=False)
+            with mock.patch.object(kit_board.time, "time", return_value=t0 + kit_board.PROMPT_AFTER + 5), \
+                 mock.patch.object(kit_board, "write_notice", side_effect=OSError("disk full")):
+                kit_board.watch_look(self.board, slow=False)
+            st1 = kit_board.watcher_state(self.board)
+            self.assertEqual(len(st1["notice_pending"]), 1)
+            self.assertEqual(agy.read_sends(str(self.board.resolve())), [])
+            with mock.patch.object(kit_board.time, "time", return_value=t0 + kit_board.PROMPT_AFTER + 20):
+                kit_board.watch_look(self.board, slow=False)
+            st2 = kit_board.watcher_state(self.board)
+            self.assertEqual(st2["notice_pending"], [])
+            recs = agy.read_sends(str(self.board.resolve()))
+            self.assertEqual(len(recs), 1)
+            self.assertEqual(recs[0]["id"], st1["notice_pending"][0][0])
+            # Re-flushing the same notice_id never creates a duplicate or un-acks an acked notice.
+            agy.ack_sends(str(self.board.resolve()), recs[0]["id"])
+            kit_board.write_notice(self.board, "prompt", "orc-7", "retry", notice_id=recs[0]["id"])
+            recs2 = agy.read_sends(str(self.board.resolve()))
+            self.assertEqual(len(recs2), 1)
+            self.assertTrue(recs2[0]["acknowledged"])
 
 
 if __name__ == "__main__":

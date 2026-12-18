@@ -210,9 +210,9 @@ differently; check `--version` first.
   live in throwaway scratch folders without modifying user settings (`~/.gemini/antigravity-cli/settings.json`,
   `~/.gemini/config/hooks.json`, `~/.copilot/settings.json`, `~/.copilot/config.json` untouched).
   Empty-mailbox POSIX `sh` fast path took ~4 ms median without starting Python. On `agy` 1.5.32
-  (`--add-dir <state>/agy-hooks/<name>`), `PreInvocation` injected `[ORCHESTRATOR MAILBOX | ...]`
+  (`--add-dir <runtime_state>/agy-hooks/<name>`), `PreInvocation` injected `[ORCHESTRATOR MAILBOX | ...]`
   on both idle wake nudges and mid-turn drops, writing `acks/<id>.json`. On `copilot` 1.0.128
-  (`--plugin-dir <state>/copilot-plugins/<name>`), `userPromptSubmitted` injected on idle wake,
+  (`--plugin-dir <runtime_state>/copilot-plugins/<name>`), `userPromptSubmitted` injected on idle wake,
   `postToolUse` injected mid-turn, and `agentStop` confirmed `stop_hook_active: false` on first
   stop and `true` after returning `{"decision": "block", "reason": ...}`. End-to-end `board.py
   send` / `sends` / `sweep` under Herdr panes is verified with stand-ins in `tests/test_mailbox.py`,
@@ -254,12 +254,13 @@ differently; check `--version` first.
     `MESSAGES`, `WAITING ON YOU`, Active, and `WATCHING` rows (`Esc` or clicking outside closes),
     reloading live on sender exit or mailbox ack changes.
   - **Multi-repo `LOCAL.md` Repos table and Copilot vendor classification in `board_view.py`**:
-    resolves default and per-row repos from `LOCAL.md`'s `## Repos` table and Active row `Repo`
-    cells ahead of worktree `.git/config` `origin` (keeping configured upstream names over fork
-    origins, keeping unmapped non-default rows unlinked rather than falling back to the default
-    repo, separating same-number PRs vs issues across repos, and resolving named `repo#N` links in
-    both the main pane and detail overlay); classifies `-cop` and `copilot ...` rows as `"copilot"`
-    across `FILTERS` and all vendor-filtered sections.
+    resolves configured GitHub names from `LOCAL.md`'s `## Repos` table ahead of worktree
+    `.git/config` `origin` (keeping configured upstream names over fork origins, keeping bare `#N`
+    on the default repository consistent with `board.py` and `BOARD.template.md`, separating
+    same-number PRs vs issues across repos, and resolving named `repo#N` links in both the main
+    pane and detail overlay); classifies `-cop` and `copilot ...` rows as `"copilot"` across
+    `FILTERS` and all vendor-filtered sections while defaulting blank-Model Active rows to
+    `"claude"`.
 
 ## Daemon log
 

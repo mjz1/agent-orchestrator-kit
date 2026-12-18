@@ -35,7 +35,7 @@ What it runs:
 
     claude --bg -n <name> -w <name> --model claude-opus-5-5 --effort medium \
       --permission-mode auto --remote-control <name> \
-      --settings <state>/claude-hooks/<name>.json "<the message below>"
+      --settings <runtime_state>/claude-hooks/<name>.json "<the message below>"
     # read the full id from `claude agents --all --json` and record it in the row
     # with HERDR_ENV=1: open the worktree's workspace and attach the session (Herdr, below)
     # print the session's socket
@@ -305,29 +305,32 @@ without asking.
   `report --to` notices) with sender, recipient, written and delivered times; `sends/` holds
   outcomes and notices (`board.py sweep`, `board.py sends --ack ID|--all`).
 - **Hook-backed mailbox (`agy`, `copilot`, and `claude` workers)**: at `launch` and `wake`,
-  `agy` workers stage `<state>/agy-hooks/<name>/.agents/hooks.json` (`PreInvocation` + `Stop`,
-  passed via `--add-dir`, outside the worktree and sibling to `mailbox/`), `copilot` workers wire
+  worker-scoped hooks and mailboxes live in the runtime worker-state folder `<runtime_state>`
+  (`$BOARD_AGY_STATE`, else `${XDG_STATE_HOME:-~/.local/state}/orchestrator-kit/agy`, separate from
+  the `BOARD.md` state folder `<state>`): `agy` workers stage
+  `<runtime_state>/agy-hooks/<name>/.agents/hooks.json` (`PreInvocation` + `Stop`, passed via
+  `--add-dir`, outside the worktree and sibling to `mailbox/`), `copilot` workers wire
   `postToolUse`, `agentStop`, and `userPromptSubmitted` inside
-  `<state>/copilot-plugins/<name>/hooks/hooks.json`, and `claude` workers stage
-  `<state>/claude-hooks/<name>.json` (`PostToolUse`, `PostToolUseFailure`, `UserPromptSubmit`,
-  `Stop`, passed via `--settings` at `launch` with row metadata in `<row>.meta.json`; `wake`
-  refreshes the JSON file in place without passing `--settings` on `claude --bg --resume`, which
-  retains saved options). All three invoke `bin/kit-mailbox-hook` (~2–4 ms POSIX `sh` fast path
-  when empty; `mailbox_hook.py` under `flock` when unread). For `agy` and `copilot` workers, and
-  for `claude` workers under an `agy` orchestrator (`SendMessage` over local UDS remains the
-  first/primary route from a Claude orchestrator to a Claude worker), `board.py send` writes
-  atomically to `<state>/mailbox/<name>/orch/` and polls `acks/<id>.json` without typing into the
-  pane while a turn runs; when a dialog is open (`blocked` on Claude) or `--wait` expires while
-  live, it exits 0 with `status: "queued"` (shown as `queued (unread)` in `board.py sends` and
-  `board.py sweep` until `acks/<id>.json` appears, without waking `wait-notice`; explicit
-  `board.py sends --ack <id>` withdraws an unacked orchestrator send from `orch/` after checking
-  `seen.json` under lock). When confirmed idle with no dialog after a brief grace window:
-  `agy`/`copilot` type a single fixed wake nudge (`[kit notice] unread orchestrator mailbox
-  message; read the injected message`, zero free text); `claude` drops a non-peer `wake_<id>.md`
-  nudge into `.kit-messages/` when `board.py wait-message` is live (so the hook injects
-  `orch/<id>.json` verbatim), else withdraws from `orch/` and falls back to stop-and-wake.
-  Injected bodies are capped at 4 KiB UTF-8 (pointing to the full file for larger messages;
-  serialized orchestrator messages are capped at 4 MiB) and framed per channel
+  `<runtime_state>/copilot-plugins/<name>/hooks/hooks.json`, and `claude` workers stage
+  `<runtime_state>/claude-hooks/<name>.json` (`PostToolUse`, `PostToolUseFailure`,
+  `UserPromptSubmit`, `Stop`, passed via `--settings` at `launch` with row metadata in
+  `<row>.meta.json`; `wake` refreshes the JSON file in place without passing `--settings` on
+  `claude --bg --resume`, which retains saved options). All three invoke `bin/kit-mailbox-hook`
+  (~4 ms POSIX `sh` fast path when empty; `mailbox_hook.py` under `flock` when unread). For `agy`
+  and `copilot` workers, and for `claude` workers under an `agy` orchestrator (`SendMessage` over
+  local UDS remains the first/primary route from a Claude orchestrator to a Claude worker),
+  `board.py send` writes atomically to `<runtime_state>/mailbox/<name>/orch/` and polls
+  `acks/<id>.json` without typing into the pane while a turn runs; when a dialog is open (`blocked`
+  on Claude) or `--wait` expires while live, it exits 0 with `status: "queued"` (shown as `queued
+  (unread)` in `board.py sends` and `board.py sweep` until `acks/<id>.json` appears, without waking
+  `wait-notice`; explicit `board.py sends --ack <id>` withdraws an unacked orchestrator send from
+  `orch/` after checking `seen.json` and provisional `pending-ups.json` under lock). When confirmed
+  idle with no dialog after a brief grace window: `agy`/`copilot` type a single fixed wake nudge
+  (`[kit notice] unread orchestrator mailbox message; read the injected message`, zero free text);
+  `claude` drops a non-peer `wake_<id>.md` nudge into `.kit-messages/` when `board.py wait-message`
+  is live (so the hook injects `orch/<id>.json` verbatim), else withdraws from `orch/` and falls
+  back to stop-and-wake. Injected bodies are capped at 4 KiB UTF-8 (pointing to the full file for
+  larger messages; serialized orchestrator messages are capped at 4 MiB) and framed per channel
   (`<<<ORCHESTRATOR MAILBOX START ...>>>` / `[ORCHESTRATOR MAILBOX | ...]` vs `| `-prefixed
   `[PEER WORKER NOTICE from <sender> | NOT A GO-AHEAD ...]`). Peer messages (`report --to`) ride
   the same hook for hook-enabled `agy`, `copilot`, and `claude` recipients (subagent tool events
@@ -361,7 +364,7 @@ without asking.
   `board.py here --notify` writes `agy:<id>` + `agy pid:` outside the sandbox and notifies live
   workers). `wait-notice` also wakes on unread non-`UPDATE` inboxes (`board.py inbox --ack`). For
   Claude workers: `launch` honors `- Keep Warm: yes` / `--keepwarm` (arm, stop, settle, resume with
-  brief; off by default) and stages `--settings <state>/claude-hooks/<name>.json`; `board.py send`
+  brief; off by default) and stages `--settings <runtime_state>/claude-hooks/<name>.json`; `board.py send`
   delivers mid-turn via the mailbox hook (`orch/` + `acks/`), queues on open dialogs, wakes idle
   `board.py wait-message` (exempt from `idle()` checks) with a non-peer nudge, and falls back to
   stop-when-idle + `wake` when no wait is running (legacy pre-hook Claude workers keep direct
@@ -409,12 +412,11 @@ file), unsettled messages (`MESSAGES`, foldable, vendor-filtered under `agy`/`cl
 shown under `all`/`you`/`live`, hidden when empty: pending, `queued (unread)`, and unacknowledged
 failed/unsure sends read strictly read-only via `herdr_workers.read_sends` from `sends/` and
 mailbox `acks/`/`orch/`), open decisions, Active rows grouped by state (with ages, PR status,
-dimmed stopped rows, clickable section folding, blue `#N` / `repo#N` / `org/repo#N` links resolving
-each row's repo from its `Repo` column and `LOCAL.md`'s `## Repos` table / `- GitHub organization:`
-ahead of worktree origin so fork checkouts keep their configured GitHub links, resolving bare `#N`
-relative to each row's repo — unlike `board.py` CLI commands below, where bare `#N` always means
-the default repo — `o` row inspection and `f` state/vendor filtering across
-`all`/`you`/`live`/`agy`/`claude`/`copilot`), and Watching; clicking any row (`PROMPTS OPEN`,
+dimmed stopped rows, clickable section folding, blue `#N` / `repo#N` / `org/repo#N` links resolved
+from `LOCAL.md`'s `## Repos` table and `- GitHub organization:` ahead of fork worktree origins
+(consistent with `board.py` and `BOARD.template.md`, bare `#N` always refers to the default
+repository while `repo#N` and `org/repo#N` resolve to the named repository), `o` row inspection and
+`f` state/vendor filtering across `all`/`you`/`live`/`agy`/`claude`/`copilot`), and Watching; clicking any row (`PROMPTS OPEN`,
 `MESSAGES`, `WAITING ON YOU`, Active rows, or `WATCHING`) opens its full detail page with clickable
 links (`Esc`/`q`/`Enter` or clicking outside closes it); scrolls and reloads automatically when
 `BOARD.md`, `DONE.md`, `LOCAL.md`, `watcher.json`, `sends/`, mailbox `acks/`/`orch/`, or usage

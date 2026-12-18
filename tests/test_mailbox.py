@@ -2630,6 +2630,24 @@ class TestMailboxBoardClaude(VerbsCase):
         self.assertEqual(r_br.returncode, 0, r_br.stderr.decode("utf-8", "replace"))
         self.assertTrue((wt_cafe / "HANDOFF_brief_out.md").is_file())
 
+    def test_remove_mailbox_message_refuses_provisional_pending_ups_withdrawal(self):
+        # A message already injected on Claude UserPromptSubmit (recorded in pending-ups.json
+        # before PostToolUse/Stop confirms) must NOT be reported withdrawn by remove_mailbox_message.
+        sid = "send-ups-prov-1"
+        with mock.patch.dict(os.environ, {"BOARD_AGY_STATE": str(self.agystate)}):
+            herdr_workers.deliver_mailbox_message("orc-cld", sid, "Approved: push branch now.")
+            rc, out_txt, _ = run_hook(
+                "claude", "orc-cld", self.agystate, event="UserPromptSubmit",
+                peer=self.cwt / ".kit-messages",
+                stdin_obj={"hook_event_name": "UserPromptSubmit", "session_id": self.SID_C, "prompt_id": "p-ups-1"},
+            )
+            self.assertEqual(rc, 0)
+            out = json.loads(out_txt)
+            self.assertIn("Approved: push branch now.", out["hookSpecificOutput"]["additionalContext"])
+            self.assertTrue((self.agystate / "mailbox" / "orc-cld" / "pending-ups.json").is_file())
+            self.assertFalse(herdr_workers.remove_mailbox_message("orc-cld", sid))
+            self.assertTrue((self.agystate / "mailbox" / "orc-cld" / "orch" / f"{sid}.json").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

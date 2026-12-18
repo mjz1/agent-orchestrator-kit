@@ -485,10 +485,12 @@ def _repair_mailbox_ack(mb, send_id):
 
 def remove_mailbox_message(name, send_id):
     """Remove an unacked orchestrator mailbox message `orch/<send_id>.json` under `.lock`.
-    Also checks `seen.json` under the lock: if SEND_ID is already in `seen.json["orch"]`
-    (already injected, e.g. `write_ack` failed), repairs the missing ack (and archives
-    `orch/<send_id>.json` to `read/` once the ack is written) and returns False. Returns True
-    only when an unseen message was removed from `orch/`."""
+    Also checks `seen.json` and provisional Claude `pending-ups.json` under the lock: if SEND_ID
+    is already in `seen.json["orch"]` (already injected, e.g. `write_ack` failed), repairs the
+    missing ack (and archives `orch/<send_id>.json` to `read/` once the ack is written) and
+    returns False; if `pending-ups.json` is unreadable/symlinked or lists SEND_ID (already
+    injected on `UserPromptSubmit` awaiting tool/stop confirmation), leaves `orch/<send_id>.json`
+    in place and returns False. Returns True only when an unseen message was removed from `orch/`."""
     if not (isinstance(name, str) and MAILBOX_NAME.match(name) and _safe_send_id(send_id)):
         return False
     mb = mailbox_dir(name)
@@ -500,6 +502,16 @@ def remove_mailbox_message(name, send_id):
         with _open_mailbox_lock(name):
             if read_mailbox_ack(name, send_id) is not None:
                 return False
+            pending_p = mb / "pending-ups.json"
+            if os.path.lexists(str(pending_p)):
+                if os.path.islink(str(pending_p)):
+                    return False
+                pending = _read_regular_json(pending_p, max_bytes=MAX_MAILBOX_JSON_BYTES)
+                if pending is None:
+                    return False
+                for item in (pending.get("orch") if isinstance(pending.get("orch"), list) else ()):
+                    if isinstance(item, dict) and item.get("id") == send_id:
+                        return False
             seen_orch = _read_mailbox_seen_orch(mb)
             if seen_orch is None:
                 return False
