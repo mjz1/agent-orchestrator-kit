@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""A read-only view of BOARD.md for a terminal pane: open decisions first, then Active rows
-grouped by state, then Watching, plus an optional persistent account usage footer.
+"""A read-only view of BOARD.md for a terminal pane: open prompts (from watcher.json), unsettled
+messages (pending, queued (unread), and unacknowledged failed/unsure sends from sends/ and
+mailbox acks/), open decisions, Active rows grouped by state, Watching, plus an optional
+persistent account usage footer.
 
   board_view.py [--board PATH] [--filter all|you|live|agy|claude|copilot]
-                [--repo-url URL] [--usage PATH] [--no-poll]
+                [--repo-url URL] [--usage PATH] [--watcher PATH] [--no-poll]
                 [--plain] [--color] [--links] [--no-links] [--width N]
 
 In a terminal:
@@ -12,15 +14,17 @@ In a terminal:
   g/G, Home/End        jump to top / bottom
   Tab/] and S-Tab/[    jump to next / previous section
   Click section header fold or unfold that section (or s stopped, w watching, z current)
+  Click any row        open that row's detail page + URLs (Esc or click outside closes)
   o or Enter           enter row-inspect mode (j/k pick row, Enter full detail, Esc scroll)
   f / u / l            cycle filter (all/you/live/agy/claude/copilot) / toggle you / toggle live
   r / ? / q            reload / help / quit
 
-Reloads automatically when BOARD.md, DONE.md, usage.json, or usage-accounts.json changes on disk,
-and refreshes ages and reset countdowns as minutes pass.
-Clickable #N, repo#N and org/repo#N links render in blue (and emit OSC 8 when a repo URL is
-detected from LOCAL.md's ## Repos table, checkout .git/config, or --repo-url); bare #N always
-refers to the default repository, while repo#N and org/repo#N resolve to the named repository.
+Reloads automatically when BOARD.md, DONE.md, LOCAL.md, watcher.json, sends/, mailbox acks/ or
+orch/, usage.json, or usage-accounts.json changes on disk, and refreshes ages and reset countdowns
+as minutes pass.
+Clickable #N / repo#N / org/repo#N links render in blue (and emit OSC 8 when repo URLs are
+detected from LOCAL.md's Repos table, checkout .git/config, or --repo-url); rows belonging to a
+non-default repo prefix bare #N with org/repo#N automatically.
 
 One-shot output: --plain, --color, --links, --width N, or non-terminal output (a pipe,
 `watch`) prints the view once and exits (strictly read-only, never polls). --plain and NO_COLOR
@@ -56,9 +60,42 @@ import textwrap
 import time
 import unicodedata
 
+def _load_herdr_workers():
+    """Load sibling herdr_workers.py by file path (works under `python3 -I` without mutating
+    sys.path, shadowing stdlib, or being shadowed by system site-packages)."""
+    hw_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "herdr_workers.py")
+    mod = sys.modules.get("herdr_workers")
+    if mod is not None:
+        mod_file = getattr(mod, "__file__", None)
+        if mod_file and os.path.realpath(mod_file) == os.path.realpath(hw_path):
+            return mod
+    if not os.path.isfile(hw_path):
+        return None
+    inserted = False
+    try:
+        import importlib.util
+        mod_name = "herdr_workers" if "herdr_workers" not in sys.modules else "_board_view_herdr_workers"
+        spec = importlib.util.spec_from_file_location(mod_name, hw_path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        if mod_name == "herdr_workers":
+            sys.modules["herdr_workers"] = mod
+            inserted = True
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        if inserted:
+            sys.modules.pop("herdr_workers", None)
+        return None
+
+
+herdr_workers = _load_herdr_workers()
+
 ORDER = ["blocked", "waiting-merge", "waiting-review", "running", "idle", "stopped"]
 NONE = ("", "—", "-", "none", "none yet")
 FILTERS = ("all", "you", "live", "agy", "claude", "copilot")
+VENDOR_FILTERS = ("agy", "claude", "copilot")
 
 # Plain-English section titles and subtle 16-colour styles (colour is never the sole signal).
 STATE_HEAD = {
@@ -96,9 +133,14 @@ OSC8_CLOSE = "\033]8;;\033\\"
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _TS_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2}))?\b")
 _VENDOR_SUFFIX_RE = re.compile(r"-(cld|agy|cop)(-\d+)?\Z")
+_NOT_REPO_NAMES = frozenset(("pr", "prs", "issue", "issues"))
+_REPO_NAME_RE = re.compile(r"^[A-Za-z0-9_.][A-Za-z0-9_.-]*\Z")
+_GITHUB_ORG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*\Z")
+_GITHUB_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._][A-Za-z0-9_.-]*\Z")
+_PR_REF_ATOM_RE = r"(?!(?:issues?)#)(?:[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)?#\d+"
 _PR_NUM_RE = re.compile(r"#(\d+)")
 _PR_LIST_RE = re.compile(
-    r"\bPRs?\s+((?:(?:[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)?#\d+(?:\s*(?:and|&|,)\s*|\s+)?)+)",
+    r"(?<![A-Za-z0-9_./-])PRs?(?:\s+|(?=#))((?:%s(?:\s*(?:and|&|,)\s*|\s+)?)+)" % _PR_REF_ATOM_RE,
     re.I,
 )
 _JOB_ID_RE = re.compile(r"\b(\d{5,})\b")
@@ -113,14 +155,13 @@ _TEXT_CTX_RE = re.compile(
     r"context\s+(?:limit|full)",
     re.I,
 )
-_CHECKOUT_LINE_RE = re.compile(r"^-\s+[^:\n]*checkout\s*:\s*`?([^`\n]+?)`?\s*$", re.I | re.M)
-_ORG_LINE_RE = re.compile(r"^-\s+GitHub organization\s*:\s*`?([^`\n]+?)`?\s*$", re.I | re.M)
-_NOT_REPO_NAMES = frozenset(("pr", "prs", "issue", "issues"))
+_CHECKOUT_LINE_RE = re.compile(r"^-\s+[^:\n]*checkout\s*:\s*(?:`([^`]+)`|([^\s`][^\n]*))", re.I | re.M)
+_GITHUB_ORG_LINE_RE = re.compile(r"^-\s+GitHub organization\s*:\s*(.+)$", re.I | re.M)
 _LINK_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_./-])(?:([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)#(\d+)|#(\d+))\b"
+    r"(?<![A-Za-z0-9_./-])(?:([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)|)#(\d+)\b"
 )
 _PR_PREFIX_RE = re.compile(
-    r"\bPRs?\s+(?:(?:[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)?#\d+(?:\s*(?:and|&|,)\s*|\s+))*\Z",
+    r"(?<![A-Za-z0-9_./-])PRs?\s+(?:%s(?:\s*(?:and|&|,)\s*|\s+))*\Z" % _PR_REF_ATOM_RE,
     re.I,
 )
 _BACKTICK_RE = re.compile(r"`([^`]+)`")
@@ -133,6 +174,7 @@ _ACCOUNT_ENV_RE = re.compile(
 _LOCAL_CFG_RE = re.compile(r"^- Claude config folder(?: \([^)]*\))?:\s*(.+)$")
 USAGE_STALE_SECS = 1800  # 30m: show reading age once a usage entry is this old
 USAGE_POLL_CHECK_SECS = 5.0  # seconds between interactive checks for stale accounts
+WATCH_LOOK_DEFAULT = 15.0  # matches board.py WATCH_LOOK; $BOARD_WATCH_LOOK overrides it
 _USAGE_WIN_KEYS = ("five_hour", "5h", "seven_day", "weekly", "7d", "monthly", "month", "mo")
 _USAGE_VENDORS = ("claude", "agy", "copilot")
 _POLLABLE_VENDORS = ("claude", "copilot")
@@ -316,25 +358,26 @@ def short_session(session):
     return name[len("orc-"):] if name.startswith("orc-") else name
 
 
-def parse_vendor(session, model_cell, allow_suffix_fallback=False):
+def parse_vendor(session, model_cell):
     """Return ('agy'|'claude'|'copilot'|'', base_name, suffix_text)."""
     short = short_session(session)
-    if not short:
-        return "", short, ""
     m = _VENDOR_SUFFIX_RE.search(short)
-    suf_v = None
+    suffix = m.group(0) if m else ""
+    base = short[:m.start()] if m else short
+    suf_vend = None
     if m:
-        suf_v = "agy" if m.group(1) == "agy" else ("copilot" if m.group(1) == "cop" else "claude")
+        tag = m.group(1)
+        suf_vend = "agy" if tag == "agy" else ("copilot" if tag == "cop" else "claude")
     raw = plain(model_cell)
     if raw and raw.lower() not in NONE:
         first = unicodedata.normalize("NFKC", raw.split()[0]).lower().strip("`*_")
-        v = "agy" if first == "agy" else ("copilot" if first == "copilot" else "claude")
-        if m and suf_v == v:
-            return v, short[:m.start()], m.group(0)
-        return v, short, ""
-    if allow_suffix_fallback and m:
-        return suf_v, short[:m.start()], m.group(0)
-    return "claude", short, ""
+        vend = "agy" if first == "agy" else ("copilot" if first == "copilot" else "claude")
+        if m and suf_vend == vend:
+            return vend, base, suffix
+        return vend, short, ""
+    if suf_vend:
+        return suf_vend, base, suffix
+    return "", base, ""
 
 
 def context_warning(row):
@@ -355,28 +398,23 @@ def context_warning(row):
     return "400k" if found_generic else ""
 
 
-def _clean_ref_prefix(prefix):
-    if not prefix:
-        return ""
-    if "/" not in prefix and prefix.lower() in _NOT_REPO_NAMES:
-        return ""
-    return prefix
-
-
 def parse_prs(row):
     """Parse PRs owned (or PR #N fallback in Issues / PRs) into structured PR dicts."""
     cell = plain(row.get("PRs owned", ""))
     if cell and cell.lower() not in NONE:
         matches = list(_LINK_TOKEN_RE.finditer(cell))
-        seen = []
+        seen = set()
         out = []
         for idx, m in enumerate(matches):
-            pref = _clean_ref_prefix(m.group(1) or "")
-            n = m.group(2) if m.group(1) else m.group(3)
-            key_pair = (pref.lower(), n)
-            if key_pair in seen:
+            raw_pfx = m.group(1) or ""
+            if raw_pfx.lower() in ("issue", "issues"):
                 continue
-            seen.append(key_pair)
+            repo_pfx = "" if raw_pfx.lower() in _NOT_REPO_NAMES else raw_pfx
+            n = m.group(2)
+            key = (repo_pfx.lower(), n)
+            if key in seen:
+                continue
+            seen.add(key)
             next_start = matches[idx + 1].start() if idx + 1 < len(matches) else len(cell)
             seg = cell[m.end():next_start].lower()
             if "merged" in seg:
@@ -395,23 +433,24 @@ def parse_prs(row):
                 pstatus = "ok"
             else:
                 pstatus = ""
-            out.append({"num": n, "prefix": pref, "state": pstate, "status": pstatus})
+            out.append({"repo": repo_pfx, "num": n, "state": pstate, "status": pstatus})
         out.sort(key=lambda p: 1 if p["state"] in ("merged", "closed") else 0)
         return out
     issues = plain(row.get("Issues / PRs", ""))
     if issues and issues.lower() not in NONE:
-        found = []
-        seen = []
+        seen = set()
+        out = []
         for m in _PR_LIST_RE.finditer(issues):
             for rm in _LINK_TOKEN_RE.finditer(m.group(1)):
-                pref = _clean_ref_prefix(rm.group(1) or "")
-                n = rm.group(2) if rm.group(1) else rm.group(3)
-                key_pair = (pref.lower(), n)
-                if key_pair not in seen:
-                    seen.append(key_pair)
-                    found.append({"num": n, "prefix": pref, "state": "ref", "status": ""})
-        if found:
-            return found
+                raw_pfx = rm.group(1) or ""
+                repo_pfx = "" if raw_pfx.lower() in _NOT_REPO_NAMES else raw_pfx
+                n = rm.group(2)
+                key = (repo_pfx.lower(), n)
+                if key not in seen:
+                    seen.add(key)
+                    out.append({"repo": repo_pfx, "num": n, "state": "ref", "status": ""})
+        if out:
+            return out
     return []
 
 
@@ -449,15 +488,35 @@ def parse_board(text, now=None, error=None):
     raw_wtc = table(secs.get("Watching", []))
 
     active_by_sess = {}
+    sess_counts = {}
+    for r in raw_act:
+        s = plain(r.get("Session", ""))
+        sess_counts[s] = sess_counts.get(s, 0) + 1
+    active_dup_seen = {}
     active = []
     for idx, r in enumerate(raw_act):
         sess = plain(r.get("Session", ""))
         sw = state_word(r.get("State", ""))
         vendor, base, suffix = parse_vendor(sess, r.get("Model / effort", ""))
         prs = parse_prs(r)
+        if sess and sess_counts.get(sess, 0) == 1:
+            akey = ("active", sess)
+        else:
+            afp = (
+                sess,
+                plain(r.get("Session id", "")),
+                plain(r.get("Worktree / branch", "")),
+                plain(r.get("Issues / PRs", "")),
+                plain(r.get("Kind", "")),
+                plain(r.get("Model / effort", "")),
+                plain(r.get("Handoff", "")),
+            )
+            a_occ = active_dup_seen.get(afp, 0)
+            active_dup_seen[afp] = a_occ + 1
+            akey = ("active_dup", afp, a_occ)
         item = {
             "kind": "active",
-            "key": ("active", sess or str(idx)),
+            "key": akey,
             "raw": r,
             "session": sess,
             "short": short_session(sess),
@@ -484,18 +543,34 @@ def parse_board(text, now=None, error=None):
         if sess:
             active_by_sess[sess] = item
 
+    dec_base_counts = {}
+    for idx, r in enumerate(raw_dec):
+        dnum = plain(r.get("#", "")) or ("D%d" % (idx + 1))
+        sess = plain(r.get("Session", ""))
+        db = dnum + ":" + sess
+        dec_base_counts[db] = dec_base_counts.get(db, 0) + 1
+    dec_dup_seen = {}
     decisions = []
     for idx, r in enumerate(raw_dec):
         dnum = plain(r.get("#", "")) or ("D%d" % (idx + 1))
         sess = plain(r.get("Session", ""))
         linked = active_by_sess.get(sess)
         vendor, base, suffix = parse_vendor(
-            sess, linked["raw"].get("Model / effort", "") if linked else "",
-            allow_suffix_fallback=(linked is None),
+            sess, linked["raw"].get("Model / effort", "") if linked else ""
         )
+        q_text = plain(r.get("Question", ""))
+        asked_text = plain(r.get("Asked", ""))
+        dkey_base = dnum + ":" + sess
+        if dec_base_counts.get(dkey_base, 0) == 1:
+            dkey = ("decision", dkey_base)
+        else:
+            dfp = (dnum, sess, q_text, asked_text)
+            d_occ = dec_dup_seen.get(dfp, 0)
+            dec_dup_seen[dfp] = d_occ + 1
+            dkey = ("decision_dup", dfp, d_occ)
         ditem = {
             "kind": "decision",
-            "key": ("decision", dnum + ":" + sess),
+            "key": dkey,
             "raw": r,
             "num": dnum,
             "session": sess,
@@ -503,8 +578,8 @@ def parse_board(text, now=None, error=None):
             "vendor": vendor,
             "base": base,
             "suffix": suffix,
-            "question": plain(r.get("Question", "")),
-            "asked": plain(r.get("Asked", "")),
+            "question": q_text,
+            "asked": asked_text,
             "age": format_age(r.get("Asked", ""), now),
             "linked": linked,
             "repo_url": None,
@@ -517,17 +592,24 @@ def parse_board(text, now=None, error=None):
     for a in active:
         a["needs_you"] = bool(a["decisions"]) or a["owner_wait"] or a["state"] == "waiting-merge"
 
+    wtc_key_seen = {}
     watching = []
     for idx, r in enumerate(raw_wtc):
         name = plain(r.get("Item", ""))
+        cond = plain(r.get("Condition", ""))
+        act_when = plain(r.get("Action when met", ""))
+        added = plain(r.get("Added", ""))
+        wsig = (name or str(idx), cond, act_when, added)
+        w_occ = wtc_key_seen.get(wsig, 0)
+        wtc_key_seen[wsig] = w_occ + 1
         watching.append({
             "kind": "watching",
-            "key": ("watching", name or str(idx)),
+            "key": ("watching", wsig, w_occ),
             "raw": r,
             "item": name,
-            "condition": plain(r.get("Condition", "")),
-            "action": plain(r.get("Action when met", "")),
-            "added": plain(r.get("Added", "")),
+            "condition": cond,
+            "action": act_when,
+            "added": added,
             "age": format_age(r.get("Added", ""), now),
             "repo_url": None,
             "repo_prefix": "",
@@ -540,6 +622,7 @@ def parse_board(text, now=None, error=None):
         "now": now,
         "error": plain(error) if error else None,
         "default_repo_url": None,
+        "repo_urls": {},
         "known_prs": set(),
     }
 
@@ -634,83 +717,161 @@ def read_git_origin(checkout_dir):
     return None
 
 
-def _blank_cell(cell):
-    v = (cell or "").strip().strip("`").strip()
-    return "" if v in ("—", "-", "none") else v
+def _git_common_parent(checkout_dir):
+    """If CHECKOUT_DIR is a git linked worktree, return the parent folder of its common .git dir."""
+    if not checkout_dir:
+        return None
+    dot_git = os.path.join(os.path.expanduser(checkout_dir), ".git")
+    if not os.path.isfile(dot_git):
+        return None
+    try:
+        with open(dot_git, encoding="utf-8", errors="replace") as fh:
+            first = fh.readline().strip()
+    except OSError:
+        return None
+    if not first.startswith("gitdir:"):
+        return None
+    target = first[len("gitdir:"):].strip()
+    git_dir = target if os.path.isabs(target) else os.path.normpath(os.path.join(checkout_dir, target))
+    commondir = os.path.join(git_dir, "commondir")
+    if not os.path.isfile(commondir):
+        return None
+    try:
+        with open(commondir, encoding="utf-8", errors="replace") as fh:
+            rel = fh.read().strip()
+    except OSError:
+        return None
+    common = rel if os.path.isabs(rel) else os.path.normpath(os.path.join(git_dir, rel))
+    return os.path.dirname(os.path.normpath(common))
 
 
-def parse_local_repos(board_path):
-    """Read LOCAL.md beside BOARD_PATH (Main checkout, GitHub organization, and ## Repos table)."""
-    info = {"main_checkout": None, "default_url": None, "repo_urls": {}}
+def _strip_local_cell(val):
+    s = plain(val).strip()
+    return "" if s.lower() in NONE else s
+
+
+def _github_cell_url(gh_val, host="https://github.com"):
+    s = _strip_local_cell(gh_val)
+    if not s:
+        return None
+    if _GITHUB_SLUG_RE.match(s):
+        return "%s/%s" % (host.rstrip("/"), s)
+    return normalize_repo_url(s)
+
+
+def read_local_repos(board_path):
+    """Read LOCAL.md beside BOARD_PATH (strictly read-only, never exits) for its `## Repos`
+    table, `- GitHub organization:` line, and fallback `- ... checkout:` line. Configured
+    GitHub names take priority over `.git/config` `origin` (so fork checkouts link upstream)."""
+    empty = {
+        "default_name": "",
+        "default_checkout": None,
+        "default_url": None,
+        "repos": [],
+        "by_name": {},
+        "by_slug": {},
+        "repo_urls": {},
+    }
     if not board_path:
-        return info
+        return empty
     local_md = os.path.join(os.path.dirname(os.path.abspath(board_path)), "LOCAL.md")
     try:
         with open(local_md, encoding="utf-8", errors="replace") as fh:
-            text = fh.read()
+            text = fh.read(256 * 1024)
     except OSError:
-        return info
-    m_co = _CHECKOUT_LINE_RE.search(text)
-    line_co = os.path.expanduser(_blank_cell(m_co.group(1))) if m_co else ""
-    line_co = line_co or None
-    m_org = _ORG_LINE_RE.search(text)
-    org = _blank_cell(m_org.group(1)) if m_org else ""
-    lines = [l.rstrip() for l in text.splitlines()]
-    if "## Repos" in lines:
-        start = lines.index("## Repos") + 1
-        end = next((i for i in range(start, len(lines)) if lines[i].startswith("## ")), len(lines))
-        first = next((i for i in range(start, end) if lines[i].startswith("|")), None)
-        if first is not None and first + 1 < end and lines[first + 1].startswith("|---"):
-            hdr = [n.strip().lower() for n in split_row(lines[first])]
-            if "name" in hdr:
-                rows = []
-                for line in lines[first + 2:end]:
-                    if not line.startswith("|"):
-                        break
-                    rows.append(split_row(line))
-                col = lambda c, title: _blank_cell(
-                    c[hdr.index(title)] if title in hdr and hdr.index(title) < len(c) else ""
-                )
-                parsed_rows = []
-                for c in rows:
-                    rname = col(c, "name")
-                    if not rname or rname.lower() in _NOT_REPO_NAMES:
-                        continue
-                    rco = col(c, "checkout")
-                    rco = os.path.expanduser(rco) if rco else ""
-                    rgh = col(c, "github") or (("%s/%s" % (org, rname)) if org else "")
-                    parsed_rows.append([rname, rco, rgh])
-                if parsed_rows:
-                    if not parsed_rows[0][1] and line_co:
-                        parsed_rows[0][1] = line_co
-                    for idx, (rname, rco, rgh) in enumerate(parsed_rows):
-                        rurl = None
-                        if rgh and "/" in rgh and "://" not in rgh:
-                            rurl = normalize_repo_url("https://github.com/" + rgh)
-                        if not rurl and rco:
-                            rurl = normalize_repo_url(read_git_origin(rco))
-                        if idx == 0:
-                            info["main_checkout"] = rco or None
-                            info["default_url"] = rurl
-                        if rurl:
-                            info["repo_urls"][rname.lower()] = rurl
-                            rslug = repo_slug(rurl)
-                            if rslug:
-                                info["repo_urls"][rslug.lower()] = rurl
-                    return info
-    info["main_checkout"] = line_co
-    info["default_url"] = normalize_repo_url(read_git_origin(line_co)) if line_co else None
-    return info
+        return empty
+    legacy_co = None
+    for m_co in _CHECKOUT_LINE_RE.finditer(text):
+        raw_co = (m_co.group(1) or m_co.group(2) or "").strip()
+        if raw_co and raw_co.lower() not in NONE:
+            legacy_co = os.path.expanduser(raw_co)
+            break
+    m_org = _GITHUB_ORG_LINE_RE.search(text)
+    org = ""
+    if m_org:
+        cand_org = _strip_local_cell(m_org.group(1))
+        if _GITHUB_ORG_RE.match(cand_org):
+            org = cand_org
+
+    secs = sections(text)
+    raw_rows = table(secs.get("Repos", []))
+    repos = []
+    by_name = {}
+    by_slug = {}
+    repo_urls = {}
+    seen_names = set()
+    for r in raw_rows:
+        lc = {k.strip().lower(): v for k, v in r.items()}
+        name = _strip_local_cell(lc.get("name", ""))
+        if not name or not _REPO_NAME_RE.match(name) or name.lower() in _NOT_REPO_NAMES:
+            continue
+        if name in seen_names:
+            continue
+        seen_names.add(name)
+        co_raw = _strip_local_cell(lc.get("checkout", ""))
+        co = os.path.expanduser(co_raw) if co_raw else (legacy_co if not repos else None)
+        gh = _strip_local_cell(lc.get("github", ""))
+        if not gh and org:
+            gh = "%s/%s" % (org, name)
+        url = _github_cell_url(gh) if gh else None
+        if not url and co:
+            url = normalize_repo_url(read_git_origin(co))
+        entry = {
+            "name": name,
+            "checkout": co,
+            "github": gh,
+            "url": url,
+            "default": not repos,
+        }
+        repos.append(entry)
+        by_name[name] = entry
+        if name.lower() not in by_name:
+            by_name[name.lower()] = entry
+        if url:
+            slug = repo_slug(url)
+            if slug:
+                by_slug[slug.lower()] = entry
+                repo_urls[slug] = url
+                repo_urls[slug.lower()] = url
+            repo_urls[name] = url
+            if name.lower() not in repo_urls:
+                repo_urls[name.lower()] = url
+
+    if repos:
+        def_entry = repos[0]
+        def_co = def_entry["checkout"] or legacy_co
+        def_url = def_entry["url"] or (normalize_repo_url(read_git_origin(def_co)) if def_co else None)
+        return {
+            "default_name": def_entry["name"],
+            "default_checkout": def_co,
+            "default_url": def_url,
+            "repos": repos,
+            "by_name": by_name,
+            "by_slug": by_slug,
+            "repo_urls": repo_urls,
+        }
+    def_url = normalize_repo_url(read_git_origin(legacy_co)) if legacy_co else None
+    return {
+        "default_name": "",
+        "default_checkout": legacy_co,
+        "default_url": def_url,
+        "repos": [],
+        "by_name": {},
+        "by_slug": {},
+        "repo_urls": {},
+    }
 
 
 def detect_checkout(board_path):
-    """Read the default checkout path from LOCAL.md beside BOARD_PATH, else None."""
-    return parse_local_repos(board_path)["main_checkout"]
+    """Read the default checkout path from LOCAL.md beside BOARD_PATH (Repos row 0, else
+    checkout line), else None."""
+    return read_local_repos(board_path)["default_checkout"]
 
 
 def detect_repo_url(board_path):
-    """Auto-detect https://<host>/<org>/<repo> from LOCAL.md beside BOARD_PATH, else None."""
-    return parse_local_repos(board_path)["default_url"]
+    """Auto-detect https://<host>/<org>/<repo> from LOCAL.md beside BOARD_PATH (Repos table
+    configured GitHub name first, else checkout .git/config origin), else None."""
+    return read_local_repos(board_path)["default_url"]
 
 
 def repo_slug(repo_url):
@@ -749,84 +910,201 @@ def worktree_folder(cell, main_checkout=None):
     return None
 
 
-def detect_row_repo(worktree_cell, main_checkout=None, default_repo_url=None, cache=None):
-    wt = worktree_folder(worktree_cell, main_checkout)
+def _match_checkout_repo(wt, repos):
+    """Return the LOCAL.md Repos entry whose Checkout contains WT (or WT's linked-worktree
+    common repo dir), preferring the longest matching Checkout prefix, else None."""
+    if not wt or not repos:
+        return None
+    cands = [os.path.realpath(os.path.abspath(wt))]
+    cparent = _git_common_parent(wt)
+    if cparent:
+        cands.append(os.path.realpath(os.path.abspath(cparent)))
+    best, best_len = None, -1
+    for entry in repos:
+        co = entry.get("checkout")
+        if not co:
+            continue
+        co_real = os.path.realpath(os.path.abspath(co))
+        for cp in cands:
+            if cp == co_real or cp.startswith(co_real + os.sep):
+                if len(co_real) > best_len:
+                    best, best_len = entry, len(co_real)
+    return best
+
+
+def detect_row_repo(worktree_cell, main_checkout=None, default_repo_url=None, cache=None,
+                    repo_cell=None, local_repos=None, default_override=False):
+    """Resolve an Active row's repo URL: Repo cell in LOCAL.md Repos table / explicit GitHub
+    slug first, then Worktree matched against LOCAL.md Repos checkouts (configured GitHub name
+    over fork origin), then worktree .git/config origin, then default_repo_url."""
+    lr = local_repos if isinstance(local_repos, dict) else None
+    rc = _strip_local_cell(repo_cell) if repo_cell else ""
+    row_co = main_checkout
+    explicit_non_default = False
+    unmapped_repo = False
+    if rc:
+        if lr:
+            entry = lr["by_name"].get(rc) or lr["by_name"].get(rc.lower()) or lr["by_slug"].get(rc.lower())
+            if entry is not None:
+                if entry.get("default") and default_override and default_repo_url:
+                    return default_repo_url
+                if entry.get("url"):
+                    return entry["url"]
+                row_co = entry.get("checkout") or (main_checkout if entry.get("default") else None)
+                explicit_non_default = not entry.get("default")
+            else:
+                direct = _github_cell_url(rc, host=repo_host(default_repo_url))
+                if direct:
+                    return direct
+                row_co = None
+                explicit_non_default = True
+                unmapped_repo = True
+        else:
+            direct = _github_cell_url(rc, host=repo_host(default_repo_url))
+            if direct:
+                return direct
+            row_co = None
+            explicit_non_default = True
+            unmapped_repo = True
+    fallback = None if explicit_non_default else default_repo_url
+    wt = worktree_folder(worktree_cell, row_co)
     if not wt:
-        return default_repo_url
+        return fallback
+    if explicit_non_default:
+        # An explicit non-default Repo without a URL must never inherit main_checkout or another repo.
+        if lr and lr.get("repos"):
+            matched_other = _match_checkout_repo(wt, lr["repos"])
+            if matched_other is not None and (
+                unmapped_repo or matched_other.get("name", "").lower() != rc.lower()
+            ):
+                return None
+        if main_checkout:
+            wt_real = os.path.realpath(os.path.abspath(wt))
+            co_real = os.path.realpath(os.path.abspath(main_checkout))
+            cparent = _git_common_parent(wt)
+            cands = [wt_real] + ([os.path.realpath(os.path.abspath(cparent))] if cparent else [])
+            if any(cp == co_real or cp.startswith(co_real + os.sep) for cp in cands):
+                return None
+    if lr and lr.get("repos") and not explicit_non_default:
+        matched = _match_checkout_repo(wt, lr["repos"])
+        if matched is not None and matched.get("url"):
+            if matched.get("default") and default_override and default_repo_url:
+                return default_repo_url
+            return matched["url"]
     if cache is not None and wt in cache:
-        return cache[wt] or default_repo_url
-    found = normalize_repo_url(read_git_origin(wt))
-    if cache is not None:
-        cache[wt] = found
-    return found or default_repo_url
+        found = cache[wt]
+    else:
+        found = normalize_repo_url(read_git_origin(wt))
+        if cache is not None:
+            cache[wt] = found
+    if explicit_non_default and found and default_repo_url and repo_slug(found).lower() == repo_slug(default_repo_url).lower():
+        return None
+    return found or fallback
 
 
-def _ref_slug(prefix, def_slug, repo_urls):
-    p = _clean_ref_prefix(prefix)
-    if not p:
-        return def_slug
-    mapped = (repo_urls or {}).get(p.lower())
-    if mapped:
-        return repo_slug(mapped).lower() or p.lower()
-    if "/" in p:
-        return p.lower()
+def _ref_slug_for_prefix(raw_pfx, row_slug, repo_urls=None):
+    """Resolve an optional ref prefix ('alpha' or 'org/repo') to a lowercase 'org/repo' slug."""
+    if not raw_pfx or raw_pfx.lower() in _NOT_REPO_NAMES:
+        return row_slug
+    if repo_urls:
+        u = repo_urls.get(raw_pfx) or repo_urls.get(raw_pfx.lower())
+        if u:
+            return repo_slug(u).lower()
+    if "/" in raw_pfx:
+        return raw_pfx.lower()
     return ""
 
 
 def collect_known_prs(data):
-    """Set of (repo_slug_lower, num) pairs for PRs seen in PRs owned or 'PR #N' text."""
+    """Set of (repo_slug_lower, num) pairs for PRs seen in PRs owned or 'PR [repo]#N' text."""
     prs = set()
     def_slug = repo_slug(data.get("default_repo_url")).lower()
     repo_urls = data.get("repo_urls") or {}
 
-    def _scan_text(txt):
-        for m in _PR_LIST_RE.finditer(txt or ""):
+    def add_pr_refs(text, row_slug, allow_bare=True):
+        for m in _PR_LIST_RE.finditer(text or ""):
             for rm in _LINK_TOKEN_RE.finditer(m.group(1)):
-                pref = rm.group(1) or ""
-                n = rm.group(2) if rm.group(1) else rm.group(3)
-                slug = _ref_slug(pref, def_slug, repo_urls)
-                if slug or not _clean_ref_prefix(pref):
-                    prs.add((slug, n))
+                raw_pfx = rm.group(1) or ""
+                if raw_pfx.lower() in ("issue", "issues"):
+                    continue
+                is_bare = (not raw_pfx) or (raw_pfx.lower() in _NOT_REPO_NAMES)
+                if is_bare and not allow_bare:
+                    continue
+                sk = _ref_slug_for_prefix(raw_pfx, row_slug, repo_urls)
+                if sk or is_bare:
+                    prs.add((sk, rm.group(2)))
 
     for a in data["active"]:
+        unres = bool(a.get("repo_unresolved"))
+        slug = "" if unres else (repo_slug(a.get("repo_url")).lower() or def_slug)
         for p in a["prs"]:
-            slug = _ref_slug(p.get("prefix", ""), def_slug, repo_urls)
-            if slug or not p.get("prefix"):
-                prs.add((slug, p["num"]))
+            raw_pfx = p.get("repo") or ""
+            is_bare = not raw_pfx
+            if is_bare and unres:
+                continue
+            sk = _ref_slug_for_prefix(raw_pfx, slug, repo_urls)
+            if sk or is_bare:
+                prs.add((sk, p["num"]))
         for col in ("Issues / PRs", "Waits on", "Next action"):
-            _scan_text(a["raw"].get(col, ""))
+            add_pr_refs(a["raw"].get(col, ""), slug, allow_bare=not unres)
     for d in data["decisions"]:
-        _scan_text(d["question"])
+        unres = bool(d.get("repo_unresolved"))
+        slug = "" if unres else (repo_slug(d.get("repo_url")).lower() or def_slug)
+        add_pr_refs(d["question"], slug, allow_bare=not unres)
     for w in data["watching"]:
+        slug = repo_slug(w.get("repo_url")).lower() or def_slug
         for txt in (w["item"], w["condition"], w["action"]):
-            _scan_text(txt)
+            add_pr_refs(txt, slug, allow_bare=True)
     return prs
 
 
 def annotate_row_repos(data, board_path=None, default_repo_url=None, main_checkout=None):
-    """Attach default repo_url, LOCAL.md repo_urls map, and known_prs to DATA.
-
-    Consistent with board.py and BOARD.template.md, a bare '#N' always refers to the default
-    repository; 'repo#N' (from LOCAL.md's ## Repos table) or 'org/repo#N' names another repository.
-    """
-    repos_info = parse_local_repos(board_path)
-    main_co = main_checkout if main_checkout is not None else repos_info["main_checkout"]
-    def_url = default_repo_url or repos_info["default_url"] or (
+    """Attach repo_url, repo_prefix ('org/repo' when non-default), repo_urls, and known_prs."""
+    lr = read_local_repos(board_path) if board_path else read_local_repos(None)
+    main_co = main_checkout if main_checkout is not None else lr["default_checkout"]
+    has_override = bool(default_repo_url)
+    def_url = default_repo_url or lr["default_url"] or (
         normalize_repo_url(read_git_origin(main_co)) if main_co else None
     )
-    repo_urls = dict(repos_info["repo_urls"])
-    if def_url:
-        dslug = repo_slug(def_url)
-        if dslug:
-            repo_urls.setdefault(dslug.lower(), def_url)
+    def_slug = repo_slug(def_url)
+    repo_urls = dict(lr["repo_urls"])
+    if has_override and lr["default_name"] and def_url:
+        repo_urls[lr["default_name"]] = def_url
+        repo_urls[lr["default_name"].lower()] = def_url
+    cache = {}
     for a in data["active"]:
-        a["repo_url"] = def_url
-        a["repo_prefix"] = ""
+        rc = _strip_local_cell(a["raw"].get("Repo", ""))
+        r_url = detect_row_repo(
+            a["raw"].get("Worktree / branch", ""), main_co, def_url, cache,
+            repo_cell=rc, local_repos=lr, default_override=has_override,
+        )
+        r_slug = repo_slug(r_url)
+        a["repo_url"] = r_url
+        a["repo_unresolved"] = bool(rc and r_url is None)
+        a["repo_prefix"] = r_slug if (r_slug and def_slug and r_slug.lower() != def_slug.lower()) else ""
+        if a["prs"] and (r_slug or repo_urls):
+            row_slug = "" if a["repo_unresolved"] else (r_slug.lower() or def_slug.lower())
+            deduped, seen_prs = [], set()
+            for p in a["prs"]:
+                sk = _ref_slug_for_prefix(p.get("repo") or "", row_slug, repo_urls)
+                pk = (sk or (p.get("repo") or "").lower(), p["num"])
+                if pk not in seen_prs:
+                    seen_prs.add(pk)
+                    deduped.append(p)
+            a["prs"] = deduped
     for d in data["decisions"]:
-        d["repo_url"] = def_url
-        d["repo_prefix"] = ""
+        linked = d.get("linked")
+        if linked:
+            d["repo_url"] = linked.get("repo_url")
+            d["repo_unresolved"] = bool(linked.get("repo_unresolved"))
+            d["repo_prefix"] = linked.get("repo_prefix", "")
+        else:
+            d["repo_url"] = def_url
+            d["repo_unresolved"] = False
+            d["repo_prefix"] = ""
     for w in data["watching"]:
         w["repo_url"] = def_url
+        w["repo_unresolved"] = False
         w["repo_prefix"] = ""
     data["default_repo_url"] = def_url
     data["repo_urls"] = repo_urls
@@ -836,16 +1114,15 @@ def annotate_row_repos(data, board_path=None, default_repo_url=None, main_checko
 
 def resolve_ref_url(explicit_slug, num, row_repo, known_prs=None, is_pr=False, repo_urls=None):
     """Build https://<host>/<org>/<repo>/(pull|issues)/<num> for a reference, or None."""
-    pref = _clean_ref_prefix(explicit_slug or "")
-    if pref:
-        mapped = (repo_urls or {}).get(pref.lower())
+    if explicit_slug:
+        mapped = (repo_urls.get(explicit_slug) or repo_urls.get(explicit_slug.lower())) if repo_urls else None
         if mapped:
             target = mapped
-            slug_key = repo_slug(mapped).lower() or pref.lower()
-        elif "/" in pref:
+            slug_key = repo_slug(mapped).lower()
+        elif "/" in explicit_slug:
             host = repo_host(row_repo)
-            target = "%s/%s" % (host, pref)
-            slug_key = pref.lower()
+            target = "%s/%s" % (host, explicit_slug)
+            slug_key = explicit_slug.lower()
         else:
             return None
     elif row_repo:
@@ -858,25 +1135,29 @@ def resolve_ref_url(explicit_slug, num, row_repo, known_prs=None, is_pr=False, r
     return "%s/%s/%s" % (target.rstrip("/"), kind, num)
 
 
-def expand_repo_refs(text, repo_prefix=""):
-    """Prefix bare '#N' in TEXT with REPO_PREFIX (leaving explicit 'repo#N' / 'org/repo#N' untouched)."""
+def expand_repo_refs(text, repo_prefix="", repo_urls=None):
+    """Prefix bare '#N' in TEXT with REPO_PREFIX (leaving explicit 'org/repo#N' or named
+    'repo#N' untouched)."""
     if not repo_prefix or not text:
         return text
 
     def _sub(m):
-        if m.group(1):
-            if "/" not in m.group(1) and m.group(1).lower() in _NOT_REPO_NAMES:
-                return "%s%s#%s" % (m.group(1), repo_prefix, m.group(2))
-            return m.group(0)
-        return "%s#%s" % (repo_prefix, m.group(3))
+        pfx = m.group(1) or ""
+        num = m.group(2)
+        if not pfx:
+            return "%s#%s" % (repo_prefix, num)
+        if pfx.lower() in _NOT_REPO_NAMES:
+            return "%s %s#%s" % (pfx, repo_prefix, num)
+        return m.group(0)
 
     return _LINK_TOKEN_RE.sub(_sub, text)
 
 
-def style_link_spans(spans, repo_prefix="", repo_url=None, known_prs=None, blue_links=True, repo_urls=None):
+def style_link_spans(spans, repo_prefix="", repo_url=None, known_prs=None, blue_links=True,
+                     repo_urls=None):
     """Expand bare '#N' with REPO_PREFIX, colour clickable links blue, and attach resolved URLs
     BEFORE clipping so truncated '#123…' tokens never produce links to the wrong issue."""
-    if not repo_prefix and not blue_links and not repo_url:
+    if not repo_prefix and not blue_links and not repo_url and not repo_urls:
         return spans
     out = []
     prev_text = ""
@@ -888,28 +1169,36 @@ def style_link_spans(spans, repo_prefix="", repo_url=None, known_prs=None, blue_
                 chunk = text[pos:m.start()]
                 out.append((chunk, style, None))
                 prev_text += chunk
-            raw_explicit = m.group(1)
-            num = m.group(2) if raw_explicit else m.group(3)
-            if raw_explicit and "/" not in raw_explicit and raw_explicit.lower() in _NOT_REPO_NAMES:
-                out.append((raw_explicit, style, None))
-                prev_text += raw_explicit
-                explicit = None
-                is_pr = raw_explicit.lower().startswith("pr")
-                base_tok = "#" + num
+            raw_pfx = m.group(1) or ""
+            num = m.group(2)
+            pfx_low = raw_pfx.lower()
+            is_pr = bool(_PR_PREFIX_RE.search(prev_text))
+            if raw_pfx and pfx_low in _NOT_REPO_NAMES:
+                if repo_prefix:
+                    out.append((raw_pfx + " ", style, None))
+                    prev_text += raw_pfx + " "
+                    tok = "%s#%s" % (repo_prefix, num)
+                else:
+                    out.append((raw_pfx, style, None))
+                    prev_text += raw_pfx
+                    tok = "#" + num
+                is_pr = False if pfx_low in ("issue", "issues") else True
+                explicit = ""
+            elif raw_pfx:
+                has_mapped = bool(repo_urls and (raw_pfx in repo_urls or pfx_low in repo_urls))
+                if "/" not in raw_pfx and not has_mapped:
+                    out.append((m.group(0), style, None))
+                    prev_text += m.group(0)
+                    pos = m.end()
+                    continue
+                explicit = raw_pfx
+                tok = m.group(0)
             else:
-                explicit = raw_explicit
-                is_pr = bool(_PR_PREFIX_RE.search(prev_text))
-                base_tok = m.group(0)
-            if explicit and "/" not in explicit and explicit.lower() not in (repo_urls or {}):
-                out.append((base_tok, style, None))
-                prev_text += base_tok
-                pos = m.end()
-                continue
-            if explicit:
-                tok = base_tok
-            else:
-                tok = ("%s#%s" % (repo_prefix, num)) if repo_prefix else base_tok
-            url = resolve_ref_url(explicit, num, repo_url, known_prs=known_prs, is_pr=is_pr, repo_urls=repo_urls)
+                explicit = ""
+                tok = ("%s#%s" % (repo_prefix, num)) if repo_prefix else m.group(0)
+            url = resolve_ref_url(
+                explicit, num, repo_url, known_prs=known_prs, is_pr=is_pr, repo_urls=repo_urls
+            )
             out.append((tok, "link" if blue_links else style, url if blue_links else None))
             prev_text += tok
             pos = m.end()
@@ -1002,7 +1291,7 @@ def filter_board(data, flt):
         return data["decisions"], [a for a in data["active"] if a["needs_you"]], []
     if flt == "live":
         return data["decisions"], [a for a in data["active"] if a["state"] != "stopped"], data["watching"]
-    if flt in ("agy", "claude", "copilot"):
+    if flt in VENDOR_FILTERS:
         return (
             [d for d in data["decisions"] if d["vendor"] == flt],
             [a for a in data["active"] if a["vendor"] == flt],
@@ -1021,7 +1310,7 @@ def _session_spans(item, dimmed=False):
     if vendor == "agy":
         return [(base, "normal"), (" (agy)", "agy")]
     if vendor == "copilot":
-        return [(base, "normal"), (" (cop)", "dim")]
+        return [(base, "normal"), (" (copilot)", "dim")]
     return [(base, "normal")]
 
 
@@ -1033,7 +1322,7 @@ def _pr_spans(prs, dimmed=False):
     for idx, p in enumerate(shown[:2]):
         if idx:
             out.append(("  ", "normal"))
-        num = ("%s#%s" % (p["prefix"], p["num"])) if p.get("prefix") else ("#" + p["num"])
+        num = ("%s#%s" % (p["repo"], p["num"])) if p.get("repo") else ("#" + p["num"])
         st, flag = p["state"], p["status"]
         if dimmed:
             out.append((num, "stopped"))
@@ -1056,13 +1345,20 @@ def _pr_spans(prs, dimmed=False):
     return out
 
 
-def build_view(data, width, done_n=None, flt="all", folds=None, blue_links=True):
+def _prompt_vendor(session, model_cell):
+    """Return ('agy'|'claude'|'copilot'|'', base_name, suffix_text) for a worker row."""
+    return parse_vendor(session, model_cell)
+
+
+def build_view(data, width, done_n=None, flt="all", folds=None, blue_links=True, prompts=None,
+               messages=None):
     """Build the board view as styled line_entry dicts."""
     width = max(1, width)
     folds = folds or set()
     decs, acts, wtcs = filter_board(data, flt)
     known_prs = data.get("known_prs") or set()
-    repo_urls = data.get("repo_urls") or {}
+    repo_urls = data.get("repo_urls") or None
+    active_by_sess = {a["session"]: a for a in data["active"] if a["session"]}
     out = []
 
     if data.get("error"):
@@ -1073,6 +1369,195 @@ def build_view(data, width, done_n=None, flt="all", folds=None, blue_links=True)
     if flt != "all":
         out.append(line_entry(fit_spans([("Filter: %s  (f to change)" % flt, "you_soft")], width)))
         out.append(line_entry([("", "normal")]))
+
+    # PROMPTS OPEN (from watcher.json; hidden only when armed with none open, or prompts is None)
+    if isinstance(prompts, dict):
+        pstatus = prompts.get("status")
+        if pstatus == "stale":
+            age = prompts.get("beat_age")
+            msg = (
+                "Prompts open: no watcher armed (state %s old)" % age
+                if age else "Prompts open: no watcher armed"
+            )
+            for wl in _wrap_text(msg, width):
+                out.append(line_entry(fit_spans([(wl, "you_soft")], width)))
+            out.append(line_entry([("", "normal")]))
+        elif pstatus == "armed":
+            active_models = {a["session"]: a["raw"].get("Model / effort", "") for a in data["active"]}
+            shown_prompts = []
+            for p in prompts.get("prompts", ()):
+                vend, base, suffix = _prompt_vendor(p["session"], active_models.get(p["session"], ""))
+                if flt in VENDOR_FILTERS and vend != flt:
+                    continue
+                linked = active_by_sess.get(p["session"])
+                shown_prompts.append({
+                    "kind": "prompt",
+                    "key": ("prompt", p["session"]),
+                    "session": p["session"],
+                    "short": p["short"],
+                    "vendor": vend,
+                    "base": base,
+                    "suffix": suffix,
+                    "wait_label": p["wait_label"],
+                    "where": p["where"],
+                    "linked": linked,
+                    "repo_url": linked.get("repo_url") if linked else data.get("default_repo_url"),
+                    "repo_unresolved": bool(linked and linked.get("repo_unresolved")),
+                    "repo_prefix": linked.get("repo_prefix", "") if linked else "",
+                })
+            unread_names = [
+                u for u in (prompts.get("unread") or ())
+                if flt not in VENDOR_FILTERS
+                or _prompt_vendor(u, active_models.get(u, ""))[0] == flt
+            ]
+            if shown_prompts:
+                p_folded = "prompts" in folds
+                phdr = [("%s PROMPTS OPEN (%d)" % ("▸" if p_folded else "▾", len(shown_prompts)), "blocked")]
+                if p_folded:
+                    phdr.append(("  (click to show)", "dim"))
+                    out.append(line_entry(fit_spans(phdr, width), section="prompts", group="prompts", is_header=True))
+                else:
+                    out.append(line_entry(fit_spans(phdr, width), section="prompts", group="prompts", is_header=True))
+                    for p in shown_prompts:
+                        wait_sp = [("  " + p["wait_label"], "blocked_soft")]
+                        sess_sp = _session_spans(p)
+                        prefix = [("  ", "normal")] + sess_sp + wait_sp
+                        # On narrow panes, trim the worker name first so waited minutes stay visible.
+                        if spans_len(prefix) > width and width >= spans_len(wait_sp) + 4:
+                            name_budget = width - 2 - spans_len(wait_sp)
+                            prefix = [("  ", "normal"), (fit(p["short"], name_budget), "normal")] + wait_sp
+                        loc = p["where"]
+                        if not loc:
+                            out.append(line_entry(fit_spans(prefix, width), item=p))
+                        elif spans_len(prefix) + 2 + str_width(loc) <= width:
+                            out.append(line_entry(fit_spans(prefix + [("  " + loc, "normal")], width), item=p))
+                        else:
+                            out.append(line_entry(fit_spans(prefix, width), item=p))
+                            indent = "    " if width > 8 else "  "
+                            avail = max(1, width - len(indent))
+                            for wl in textwrap.wrap(loc, avail, break_on_hyphens=False, break_long_words=True) or [loc]:
+                                out.append(line_entry(fit_spans([(indent + wl, "normal")], width), item=p))
+                    if unread_names:
+                        umsg = "  unread (source not checked): " + ", ".join(short_session(u) for u in unread_names)
+                        out.append(line_entry(fit_spans([(umsg, "dim")], width)))
+                out.append(line_entry([("", "normal")]))
+            elif unread_names:
+                umsg = "Prompts unread (source not checked): " + ", ".join(short_session(u) for u in unread_names)
+                for wl in _wrap_text(umsg, width):
+                    out.append(line_entry(fit_spans([(wl, "dim")], width)))
+                out.append(line_entry([("", "normal")]))
+
+    # MESSAGES (unsettled sends from sends/ & mailbox acks/; hidden when empty)
+    if messages:
+        shown_messages = []
+        for m in messages:
+            recip = m["recipient"]
+            linked = (
+                active_by_sess.get(recip)
+                or active_by_sess.get(m["row"])
+                or active_by_sess.get(m["worker"])
+            )
+            model_cell = linked["raw"].get("Model / effort", "") if linked else ""
+            pv, base, suffix = _prompt_vendor(recip, model_cell)
+            vend = m["vendor"] or pv
+            if flt in VENDOR_FILTERS and vend != flt:
+                continue
+            m_item = dict(m)
+            m_item.update({
+                "kind": "message",
+                "rec_kind": m["kind"],
+                "key": ("message", m["raw_id"]),
+                "vendor": vend,
+                "base": base,
+                "suffix": suffix,
+                "linked": linked,
+                "repo_url": linked.get("repo_url") if linked else data.get("default_repo_url"),
+                "repo_unresolved": bool(linked and linked.get("repo_unresolved")),
+                "repo_prefix": linked.get("repo_prefix", "") if linked else "",
+            })
+            shown_messages.append(m_item)
+        if shown_messages:
+            m_folded = "messages" in folds
+            has_urgent = any(m["status"] in ("failed", "unsure") for m in shown_messages)
+            m_hstyle = "blocked" if has_urgent else "you"
+            mhdr = [("%s MESSAGES (%d)" % ("▸" if m_folded else "▾", len(shown_messages)), m_hstyle)]
+            if m_folded:
+                mhdr.append(("  (click to show)", "dim"))
+                out.append(line_entry(fit_spans(mhdr, width), section="messages", group="messages", is_header=True))
+            else:
+                out.append(line_entry(fit_spans(mhdr, width), section="messages", group="messages", is_header=True))
+                for m in shown_messages:
+                    state_sp = [(m["state_label"], m["state_style"])]
+                    wait_sp = [("  " + m["wait_label"], "dim")] if m["wait_label"] else []
+                    meta_sp = [("  ", "normal")] + state_sp + wait_sp
+                    sess_sp = _session_spans(m)
+                    prefix = [("  ", "normal")] + sess_sp + meta_sp
+                    raw_snippet = m["preview"] or m["reason"]
+                    is_peer = (m["rec_kind"] == "peer" and bool(m["sender_short"]))
+                    peer_tag = ("from %s" % m["sender_short"]) if is_peer else ""
+                    snippet = (
+                        ("%s: %s" % (peer_tag, raw_snippet)) if (is_peer and raw_snippet)
+                        else (peer_tag if is_peer else raw_snippet)
+                    )
+                    indent = "    " if width > 8 else "  "
+                    avail = max(1, width - len(indent))
+
+                    def _append_wrapped_snippet():
+                        if is_peer and raw_snippet and str_width(peer_tag) + 2 + 6 > avail:
+                            for wl in textwrap.wrap(peer_tag, avail, break_on_hyphens=False, break_long_words=True) or [peer_tag]:
+                                out.append(line_entry(fit_spans([(indent + wl, "dim")], width), item=m))
+                            snip_sp = style_link_spans(
+                                [(indent + raw_snippet, "normal")],
+                                repo_prefix=m["repo_prefix"], repo_url=m["repo_url"],
+                                known_prs=known_prs, blue_links=blue_links, repo_urls=repo_urls,
+                            )
+                            out.append(line_entry(fit_spans(snip_sp, width), item=m))
+                        elif snippet:
+                            snip_sp = style_link_spans(
+                                [(indent + snippet, "normal")],
+                                repo_prefix=m["repo_prefix"], repo_url=m["repo_url"],
+                                known_prs=known_prs, blue_links=blue_links, repo_urls=repo_urls,
+                            )
+                            out.append(line_entry(fit_spans(snip_sp, width), item=m))
+
+                    inline_min = (str_width(peer_tag) + 2 + 6) if (is_peer and raw_snippet) else 8
+                    if spans_len(prefix) <= width:
+                        if not snippet:
+                            out.append(line_entry(fit_spans(prefix, width), item=m))
+                        elif spans_len(prefix) + 2 + inline_min <= width:
+                            snip_sp = style_link_spans(
+                                [("  " + snippet, "normal")],
+                                repo_prefix=m["repo_prefix"], repo_url=m["repo_url"],
+                                known_prs=known_prs, blue_links=blue_links, repo_urls=repo_urls,
+                            )
+                            out.append(line_entry(fit_spans(prefix + snip_sp, width), item=m))
+                        else:
+                            out.append(line_entry(fit_spans(prefix, width), item=m))
+                            _append_wrapped_snippet()
+                    else:
+                        line1 = [("  ", "normal")] + sess_sp
+                        wait_placed = False
+                        if wait_sp and spans_len(line1) + spans_len(wait_sp) <= width:
+                            line1 = line1 + wait_sp
+                            wait_placed = True
+                        if spans_len(line1) <= width:
+                            out.append(line_entry(fit_spans(line1, width), item=m))
+                        else:
+                            # Wrap long recipient rather than dropping its suffix or vendor tag.
+                            name_avail = max(1, width - 2)
+                            full_label = spans_plain(sess_sp)
+                            for wl in textwrap.wrap(
+                                full_label, name_avail, break_on_hyphens=False, break_long_words=True
+                            ) or [full_label]:
+                                out.append(line_entry(fit_spans([("  " + wl, "normal")], width), item=m))
+                        for wl in textwrap.wrap(
+                            m["state_label"], avail, break_on_hyphens=False, break_long_words=True
+                        ) or [m["state_label"]]:
+                            out.append(line_entry(fit_spans([(indent + wl, m["state_style"])], width), item=m))
+                        if m["wait_label"] and not wait_placed:
+                            out.append(line_entry(fit_spans([(indent + m["wait_label"], "dim")], width), item=m))
+                        _append_wrapped_snippet()
+            out.append(line_entry([("", "normal")]))
 
     # WAITING ON YOU
     dec_folded = "decisions" in folds
@@ -1088,7 +1573,7 @@ def build_view(data, width, done_n=None, flt="all", folds=None, blue_links=True)
             out.append(line_entry([("", "normal")]))
         for d in decs:
             d_repo = d.get("repo_url")
-            q_text = expand_repo_refs(d["question"], d.get("repo_prefix", ""))
+            q_text = expand_repo_refs(d["question"], d.get("repo_prefix", ""), repo_urls=repo_urls)
             prefix = [("  ", "normal"), (d["num"], "you"), ("  ", "normal")]
             prefix.extend(_session_spans(d))
             if d["age"]:
@@ -1197,8 +1682,10 @@ def build_view(data, width, done_n=None, flt="all", folds=None, blue_links=True)
                     sp.append((" (%s)" % w["age"], "dim"))
                 if w["condition"]:
                     sp.append((": when " + w["condition"], "dim"))
-                sp = style_link_spans(sp, repo_url=w_repo, known_prs=known_prs,
-                                      blue_links=blue_links, repo_urls=repo_urls)
+                sp = style_link_spans(
+                    sp, repo_url=w_repo, known_prs=known_prs, blue_links=blue_links,
+                    repo_urls=repo_urls,
+                )
                 out.append(line_entry(fit_spans(sp, width), item=w))
 
     if done_n is not None:
@@ -1208,12 +1695,14 @@ def build_view(data, width, done_n=None, flt="all", folds=None, blue_links=True)
 
 
 def render_entries(text, width, done_count=None, flt="all", folds=None, now=None,
-                   board_path=None, default_repo_url=None, blue_links=True, data=None, error=None):
+                   board_path=None, default_repo_url=None, blue_links=True, data=None, error=None,
+                   prompts=None, messages=None):
     width = max(1, width)
     if data is None:
         data = parse_board(text, now=now, error=error)
         annotate_row_repos(data, board_path=board_path, default_repo_url=default_repo_url)
-    return build_view(data, width, done_n=done_count, flt=flt, folds=folds, blue_links=blue_links)
+    return build_view(data, width, done_n=done_count, flt=flt, folds=folds, blue_links=blue_links,
+                      prompts=prompts, messages=messages)
 
 
 def render(text, width, done_count=None):
@@ -1229,10 +1718,10 @@ def render(text, width, done_count=None):
 
 
 def _item_links(item, repo_url, known_prs=None, repo_urls=None):
-    """Collect deduplicated (label, full_url) pairs for every #N, repo#N and org/repo#N in ITEM."""
+    """Collect deduplicated (label, full_url) pairs for every #N, repo#N, and org/repo#N in ITEM."""
     if item is None:
         return []
-    row_repo = item.get("repo_url") or repo_url
+    row_repo = None if item.get("repo_unresolved") else (item.get("repo_url") or repo_url)
     texts = []
     kind = item["kind"]
     if kind == "decision":
@@ -1252,34 +1741,60 @@ def _item_links(item, repo_url, known_prs=None, repo_urls=None):
             texts.append(d["question"])
     elif kind == "watching":
         texts.extend([item["item"], item["condition"], item["action"]])
+    elif kind == "prompt":
+        texts.append(item.get("where", ""))
+        linked = item.get("linked")
+        if linked:
+            texts.extend([
+                plain(linked["raw"].get("PRs owned", "")),
+                linked["issues"], linked["waits"], linked["next"],
+            ])
+            for d in linked.get("decisions", ()):
+                texts.append(d["question"])
+    elif kind == "message":
+        texts.extend([item.get("preview", ""), item.get("reason", "")])
+        linked = item.get("linked")
+        if linked:
+            texts.extend([
+                plain(linked["raw"].get("PRs owned", "")),
+                linked["issues"], linked["waits"], linked["next"],
+            ])
 
     seen, links = set(), []
     for txt in texts:
         for m in _LINK_TOKEN_RE.finditer(txt or ""):
-            raw_explicit = m.group(1)
-            num = m.group(2) if raw_explicit else m.group(3)
-            if raw_explicit and "/" not in raw_explicit and raw_explicit.lower() in _NOT_REPO_NAMES:
-                explicit = None
-                is_pr = raw_explicit.lower().startswith("pr")
-                label = "#" + num
+            raw_pfx = m.group(1) or ""
+            num = m.group(2)
+            pfx_low = raw_pfx.lower()
+            is_pr = bool(_PR_PREFIX_RE.search((txt or "")[:m.start()]))
+            if raw_pfx and pfx_low in _NOT_REPO_NAMES:
+                explicit = ""
+                is_pr = False if pfx_low in ("issue", "issues") else True
+            elif raw_pfx:
+                has_mapped = bool(repo_urls and (raw_pfx in repo_urls or pfx_low in repo_urls))
+                if "/" not in raw_pfx and not has_mapped:
+                    continue
+                explicit = raw_pfx
             else:
-                explicit = raw_explicit
-                is_pr = bool(_PR_PREFIX_RE.search((txt or "")[:m.start()]))
-                label = m.group(0)
-            url = resolve_ref_url(explicit, num, row_repo, known_prs=known_prs,
-                                  is_pr=is_pr, repo_urls=repo_urls)
+                explicit = ""
+            url = resolve_ref_url(
+                explicit, num, row_repo, known_prs=known_prs, is_pr=is_pr, repo_urls=repo_urls
+            )
             if not url or url in seen:
                 continue
             seen.add(url)
-            links.append((label, url))
+            links.append((m.group(0), url))
     return links
 
 
 def build_detail_lines(item, width, repo_url=None, known_prs=None, blue_links=True, repo_urls=None):
-    """Render every field of a Decision, Active row, or Watching row, wrapped to WIDTH."""
+    """Render every field of a Decision, Active row, Watching, Prompt, or Message row, wrapped to WIDTH."""
     width = max(1, width)
     out = []
-    item_repo = (item.get("repo_url") if item else None) or repo_url
+    item_repo = (
+        None if (item and item.get("repo_unresolved"))
+        else ((item.get("repo_url") if item else None) or repo_url)
+    )
 
     def add_field(label, value, val_style="normal", raw_spans=None):
         if raw_spans is None and (not value or value.lower() in NONE):
@@ -1297,6 +1812,22 @@ def build_detail_lines(item, width, repo_url=None, known_prs=None, blue_links=Tr
             csp = style_link_spans([(cont, val_style)], repo_url=item_repo,
                                    known_prs=known_prs, blue_links=blue_links, repo_urls=repo_urls)
             out.append(fit_spans([(" " * len(lbl), "normal")] + csp, width))
+
+    def add_linked(linked):
+        if not linked:
+            return
+        out.append([("", "normal")])
+        _t, st_style = STATE_HEAD.get(linked["state"], OTHER_STATE_HEAD)
+        st_line = [(linked["state_raw"], st_style)]
+        if linked["ctx"]:
+            st_line.append(("  [%s]" % linked["ctx"], "blocked_soft"))
+        add_field("State", "", raw_spans=st_line)
+        add_field("Repo", plain(linked["raw"].get("Repo", "")), "dim")
+        add_field("PRs", plain(linked["raw"].get("PRs owned", "")), "normal")
+        add_field("Next", linked["next"], "normal")
+        add_field("Branch", plain(linked["raw"].get("Worktree / branch", "")), "dim")
+        add_field("Jobs", plain(linked["raw"].get("Jobs (ID, output)", "")), "run")
+        add_field("Handoff", plain(linked["raw"].get("Handoff", "")), "dim")
 
     def add_links():
         if not blue_links:
@@ -1320,19 +1851,56 @@ def build_detail_lines(item, width, repo_url=None, known_prs=None, blue_links=Tr
         out.append(fit_spans(hdr, width))
         add_field("Asked", item["asked"], "dim")
         add_field("Question", item["question"], "normal")
-        linked = item.get("linked")
-        if linked:
-            out.append([("", "normal")])
-            _t, st_style = STATE_HEAD.get(linked["state"], OTHER_STATE_HEAD)
-            st_line = [(linked["state_raw"], st_style)]
-            if linked["ctx"]:
-                st_line.append(("  [%s]" % linked["ctx"], "blocked_soft"))
-            add_field("State", "", raw_spans=st_line)
-            add_field("PRs", plain(linked["raw"].get("PRs owned", "")), "normal")
-            add_field("Next", linked["next"], "normal")
-            add_field("Branch", plain(linked["raw"].get("Worktree / branch", "")), "dim")
-            add_field("Jobs", plain(linked["raw"].get("Jobs (ID, output)", "")), "run")
-            add_field("Handoff", plain(linked["raw"].get("Handoff", "")), "dim")
+        add_linked(item.get("linked"))
+        add_links()
+        return out
+
+    if kind == "prompt":
+        hdr = _session_spans(item) + [("  prompt open", "blocked_soft")]
+        if item.get("wait_label"):
+            hdr.append(("  (" + item["wait_label"] + ")", "dim"))
+        out.append(fit_spans(hdr, width))
+        if item.get("session") and item["session"] != item.get("short"):
+            add_field("Session", item["session"], "dim")
+        add_field("Waited", item.get("wait_label", ""), "blocked_soft")
+        add_field("Where", item.get("where", ""), "normal")
+        add_linked(item.get("linked"))
+        add_links()
+        return out
+
+    if kind == "message":
+        hdr = _session_spans(item) + [("  " + item["state_label"], item["state_style"])]
+        if item.get("wait_label"):
+            hdr.append(("  (" + item["wait_label"] + ")", "dim"))
+        out.append(fit_spans(hdr, width))
+        st_val = item["state_label"] + (
+            (" (%s)" % item["reason_kind"]) if item.get("reason_kind") else ""
+        )
+        add_field("State", st_val, item["state_style"])
+        add_field("To", item.get("recipient", ""), "normal")
+        add_field("From", item.get("sender", ""), "dim")
+        rec_kind = item.get("rec_kind") or "send"
+        kind_val = rec_kind + (
+            (" [%s]" % item["delivery_mode"]) if item.get("delivery_mode") else ""
+        )
+        add_field("Kind", kind_val, "dim")
+        w_at = item.get("written_at", "")
+        w_lbl = item.get("wait_label", "")
+        written_val = ("%s (%s ago)" % (w_at, w_lbl)) if (w_at and w_lbl) else (w_at or w_lbl)
+        add_field("Written", written_val, "dim")
+        if item.get("finished_at") and item.get("status") in ("failed", "unsure"):
+            add_field("Ended", item["finished_at"], "dim")
+        add_field("Message", item.get("preview", ""), "normal")
+        if item.get("reason") and item["reason"] != item.get("preview"):
+            r_style = "blocked_soft" if item.get("status") in ("failed", "unsure") else "dim"
+            add_field("Reason", item["reason"], r_style)
+        add_field("Send id", item.get("id", ""), "dim")
+        if item.get("id"):
+            if item.get("status") == "queued" or item.get("has_live_orch"):
+                add_field("Remove", "board.py sends --ack " + item["id"] + " (withdraws unread)", "dim")
+            elif item.get("status") in ("failed", "unsure"):
+                add_field("Ack", "board.py sends --ack " + item["id"], "dim")
+        add_linked(item.get("linked"))
         add_links()
         return out
 
@@ -1351,12 +1919,14 @@ def build_detail_lines(item, width, repo_url=None, known_prs=None, blue_links=Tr
         if item["prs"]:
             pr_sp = style_link_spans(
                 _pr_spans(item["prs"]), repo_prefix=item.get("repo_prefix", ""),
-                repo_url=item_repo, known_prs=known_prs, blue_links=blue_links, repo_urls=repo_urls,
+                repo_url=item_repo, known_prs=known_prs, blue_links=blue_links,
+                repo_urls=repo_urls,
             )
             add_field("PRs", "", raw_spans=pr_sp)
             raw_prs = plain(r.get("PRs owned", ""))
             if raw_prs and raw_prs.lower() not in NONE:
                 add_field("PR text", raw_prs, "dim")
+        add_field("Repo", plain(r.get("Repo", "")), "dim")
         add_field("Issues", item["issues"], "normal")
         add_field("Jobs", plain(r.get("Jobs (ID, output)", "")), "run")
         add_field("Model", plain(r.get("Model / effort", "")), "agy" if item["vendor"] == "agy" else "dim")
@@ -1391,9 +1961,9 @@ def build_help_lines(width):
         ("Scroll", "j/k or ↑/↓ line · mouse wheel · Space/b or PgDn/PgUp page · g/G top/bottom"),
         ("Sections", "Tab or ] next section · Shift-Tab or [ previous section"),
         ("Fold", "click any section header · s stopped · w watching · z current section"),
-        ("Inspect", "o or Enter pick a row, Enter opens all 13 columns + URLs · Esc back to scroll"),
+        ("Inspect", "click any row for detail + URLs · or o/Enter pick, Enter open · Esc/click outside close"),
         ("Filter", "f cycle (all/you/live/agy/claude/copilot) · u needs-you · l live-only"),
-        ("Links", "Option+Cmd-click (or Cmd-click) any blue #N, repo#N or org/repo#N"),
+        ("Links", "Option+Cmd-click (or Cmd-click) any blue #N, repo#N, or org/repo#N"),
         ("Other", "r reload board · ? toggle help · q quit"),
     ]
     out = [fit_spans([("BOARD VIEW KEYS", "bold")], width), [("", "normal")]]
@@ -1425,6 +1995,428 @@ def default_usage_poll_state_path(usage_path):
     if not usage_path or os.path.basename(usage_path) != "usage.json":
         return None
     return os.path.join(os.path.dirname(os.path.abspath(usage_path)), ".usage.json.poll.json")
+
+
+def default_watcher_path():
+    base = os.environ.get("BOARD_AGY_STATE") or os.path.join(
+        os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+        "orchestrator-kit", "agy",
+    )
+    return os.path.join(os.path.abspath(base), "watcher.json")
+
+
+def _watch_stale_secs():
+    try:
+        look = float(os.environ.get("BOARD_WATCH_LOOK", WATCH_LOOK_DEFAULT))
+    except ValueError:
+        look = WATCH_LOOK_DEFAULT
+    if not math.isfinite(look) or look <= 0:
+        look = WATCH_LOOK_DEFAULT
+    return 3.0 * look + 60.0
+
+
+def _proc_alive(pid, expected_start=None):
+    if isinstance(pid, bool):
+        return False
+    try:
+        pid_i = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_i <= 0:
+        return False
+    proc_root = os.environ.get("BOARD_PROC") or "/proc"
+    try:
+        with open(os.path.join(proc_root, str(pid_i), "stat"), encoding="utf-8", errors="replace") as fh:
+            raw = fh.read()
+    except OSError:
+        return False
+    end = raw.rfind(")")
+    if end < 0:
+        return False
+    fields = raw[end + 1:].split()
+    if len(fields) < 20 or fields[0] in ("Z", "X", "x") or not fields[19].isdigit():
+        return False
+    return expected_start is None or str(fields[19]) == str(expected_start)
+
+
+def _fmt_prompt_wait(delta_secs):
+    mins = max(0, int(delta_secs // 60))
+    if mins < 60:
+        return "%dm" % mins
+    hours, rem_m = divmod(mins, 60)
+    return ("%dh%02dm" % (hours, rem_m)) if rem_m else ("%dh" % hours)
+
+
+def _now_epoch(now=None):
+    if now is None and not os.environ.get("BOARD_NOW", "").strip():
+        return time.time()
+    dt = current_now(now)
+    return float(time.mktime(dt.timetuple()))
+
+
+def read_watcher_entry(watcher_path, board_path):
+    """Read BOARD_PATH's entry from WATCHER_PATH (strictly read-only, non-symlink, bounded),
+    else None."""
+    if not watcher_path or not board_path:
+        return None
+    try:
+        raw, st = _read_bounded_tail(watcher_path, 2 * 1024 * 1024)
+        if not raw or st.st_size > 2 * 1024 * 1024:
+            return None
+        data = json.loads(raw.decode("utf-8", "replace"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    key = os.path.realpath(os.path.abspath(str(board_path)))
+    entry = data.get(key)
+    return entry if isinstance(entry, dict) else None
+
+
+def parse_watcher_prompts(entry, now=None, check_pid=True):
+    """Parse one board's watcher.json entry into {'status', 'prompts', 'unread', 'beat_age'}.
+
+    status: 'stale' (no entry, unreadable/symlinked watcher.json, old/invalid beat, or dead/zombie
+    watcher PID: render no-watcher-armed notice and never show stale prompts), or 'armed' (live
+    non-zombie watcher with fresh beat: render verified open prompts sorted longest-waiting first,
+    suppressing unverified open_unread entries into 'unread', or nothing when none is open).
+    """
+    if not isinstance(entry, dict):
+        return {"status": "stale", "prompts": [], "unread": [], "beat_age": ""}
+    now_ep = _now_epoch(now)
+    beat = _finite_pct(entry.get("beat"))
+    pid = entry.get("pid")
+    max_age = _watch_stale_secs()
+    beat_delta = (now_ep - beat) if beat is not None else None
+    beat_fresh = (beat_delta is not None and -_FUTURE_TS_SLACK_SECS <= beat_delta <= max_age)
+    pid_ok = (
+        isinstance(pid, int) and not isinstance(pid, bool)
+        and (not check_pid or _proc_alive(pid, entry.get("pid_start")))
+    )
+    if not (beat_fresh and pid_ok):
+        if beat_delta is not None and beat_delta >= 60.0:
+            beat_age = _fmt_usage_age(beat_delta)
+        elif beat_delta is not None and beat_delta >= 0.0:
+            beat_age = "<1m"
+        else:
+            beat_age = ""
+        return {"status": "stale", "prompts": [], "unread": [], "beat_age": beat_age}
+
+    raw_unread = entry.get("open_unread")
+    unread_set = set(u for u in raw_unread if isinstance(u, str)) if isinstance(raw_unread, list) else set()
+    prompts = []
+    unread_out = []
+    raw_open = entry.get("open")
+    if isinstance(raw_open, dict):
+        for worker, val in raw_open.items():
+            if not isinstance(worker, str):
+                continue
+            if not (isinstance(val, list) and len(val) in (2, 3)):
+                continue
+            opened_ep = _finite_pct(val[0])
+            if opened_ep is None:
+                continue
+            if len(val) == 3 and val[2] is not None and not isinstance(val[2], str):
+                continue
+            sess = plain(worker)
+            if not sess:
+                continue
+            if worker in unread_set:
+                unread_out.append(sess)
+                continue
+            where = plain(val[2]) if len(val) >= 3 and isinstance(val[2], str) else ""
+            wait_secs = max(0.0, now_ep - opened_ep)
+            prompts.append({
+                "session": sess,
+                "short": short_session(sess),
+                "opened_ep": opened_ep,
+                "wait_secs": wait_secs,
+                "wait_label": _fmt_prompt_wait(wait_secs),
+                "where": where,
+            })
+    prompts.sort(key=lambda p: (p["opened_ep"], p["session"]))
+    unread_out.sort()
+    return {"status": "armed", "prompts": prompts, "unread": unread_out, "beat_age": ""}
+
+
+def _prompts_view_key(prompts_info):
+    if not isinstance(prompts_info, dict):
+        return None
+    return (
+        prompts_info.get("status"),
+        prompts_info.get("beat_age"),
+        tuple((p["session"], p["wait_label"], p["where"]) for p in prompts_info.get("prompts", ())),
+        tuple(prompts_info.get("unread", ())),
+    )
+
+
+_MSG_STATE_META = {
+    "failed": ("failed", "blocked_soft", 0),
+    "unsure": ("unsure", "blocked_soft", 1),
+    "pending": ("pending", "you_soft", 2),
+    "queued": ("queued (unread)", "you_soft", 3),
+}
+
+
+def _fmt_message_wait(delta_secs):
+    secs = max(0.0, float(delta_secs))
+    if secs < 60.0:
+        return "<1m"
+    mins = int(secs // 60)
+    if mins < 60:
+        return "%dm" % mins
+    hours, rem_m = divmod(mins, 60)
+    if hours < 24:
+        return ("%dh%02dm" % (hours, rem_m)) if rem_m else ("%dh" % hours)
+    days, rem_h = divmod(hours, 24)
+    return ("%dd%dh" % (days, rem_h)) if rem_h else ("%dd" % days)
+
+
+def _safe_text(val):
+    return plain(val) if isinstance(val, str) else ""
+
+
+def read_sends_records(board_path):
+    """Read send/notice records for BOARD_PATH via herdr_workers.read_sends (strictly read-only)."""
+    if herdr_workers is None or not board_path:
+        return []
+    try:
+        recs = herdr_workers.read_sends(board_path)
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+        return []
+    return recs if isinstance(recs, list) else []
+
+
+def parse_sends_messages(records, now=None):
+    """Filter raw read_sends() records to unsettled sends (pending, queued (unread), and
+    unacknowledged failed/unsure), sorted by urgency then longest waiting first."""
+    if not records:
+        return []
+    now_ep = _now_epoch(now)
+    out = []
+    for idx, r in enumerate(records):
+        if not isinstance(r, dict):
+            continue
+        st = r.get("status")
+        if not isinstance(st, str) or st not in _MSG_STATE_META:
+            continue
+        if r.get("acknowledged"):
+            continue
+        state_label, state_style, prio = _MSG_STATE_META[st]
+        raw_id = r.get("id")
+        rec_id_key = raw_id if (isinstance(raw_id, str) and raw_id) else ("idx", idx)
+        rec_id = " ".join(strip_ctrl(raw_id).split()) if isinstance(raw_id, str) else ""
+        if not rec_id:
+            rec_id = "rec-%d" % idx
+        rec_kind = _safe_text(r.get("kind")) or "send"
+        recipient = _safe_text(r.get("recipient")) or _safe_text(r.get("worker")) or _safe_text(r.get("row")) or "?"
+        worker = _safe_text(r.get("worker")) or recipient
+        row_name = _safe_text(r.get("row")) or recipient
+        sender = _safe_text(r.get("sender"))
+        vendor_raw = _safe_text(r.get("vendor")).lower()
+        vendor = vendor_raw if vendor_raw in ("agy", "claude", "copilot") else ""
+        written_at = _safe_text(r.get("written_at"))
+        finished_at = _safe_text(r.get("finished_at"))
+        delivery_mode = _safe_text(r.get("delivery_mode"))
+        reason_kind = _safe_text(r.get("reason_kind"))
+        preview = _safe_text(r.get("preview"))
+        reason = _safe_text(r.get("reason"))
+        w_ep = _finite_pct(r.get("written_epoch"))
+        if w_ep is None and written_at:
+            dt, _ = parse_timestamp(written_at)
+            if dt is not None:
+                try:
+                    w_ep = float(time.mktime(dt.timetuple()))
+                except (OverflowError, ValueError):
+                    w_ep = None
+        waited_raw = _finite_pct(r.get("waited_seconds"))
+        wait_secs = 0.0
+        wait_label = ""
+        if w_ep is not None:
+            delta = now_ep - w_ep
+            if math.isfinite(delta):
+                wait_secs = max(0.0, delta)
+                wait_label = _fmt_message_wait(wait_secs)
+        if not wait_label and waited_raw is not None and waited_raw >= 0.0:
+            wait_secs = float(waited_raw)
+            wait_label = _fmt_message_wait(wait_secs)
+        ack_key = r.get("ack_id") if isinstance(r.get("ack_id"), str) and r.get("ack_id") else (
+            raw_id if isinstance(raw_id, str) and raw_id else ""
+        )
+        worker_raw = r.get("worker") if isinstance(r.get("worker"), str) and r.get("worker") else (
+            r.get("recipient") if isinstance(r.get("recipient"), str) and r.get("recipient") else ""
+        )
+        has_live_orch = False
+        if (
+            rec_kind == "send" and worker_raw and isinstance(raw_id, str) and raw_id
+            and herdr_workers is not None
+        ):
+            try:
+                has_live_orch = bool(herdr_workers.mailbox_message_pending(worker_raw, raw_id))
+            except (OSError, ValueError):
+                has_live_orch = False
+        out.append({
+            "id": rec_id,
+            "raw_id": rec_id_key,
+            "kind": rec_kind,
+            "status": st,
+            "state_label": state_label,
+            "state_style": state_style,
+            "_prio": prio,
+            "recipient": recipient,
+            "short": short_session(recipient),
+            "worker": worker,
+            "worker_raw": worker_raw,
+            "row": row_name,
+            "sender": sender,
+            "sender_short": short_session(sender) if sender else "",
+            "vendor": vendor,
+            "written_at": written_at,
+            "written_epoch": w_ep,
+            "finished_at": finished_at,
+            "wait_secs": wait_secs,
+            "wait_label": wait_label,
+            "preview": preview,
+            "reason": reason,
+            "reason_kind": reason_kind,
+            "delivery_mode": delivery_mode,
+            "ack_key": ack_key,
+            "has_live_orch": has_live_orch,
+        })
+    out.sort(key=lambda m: (
+        m["_prio"],
+        0 if m["wait_label"] else 1,
+        -m["wait_secs"],
+        m["id"],
+        str(m["raw_id"]),
+    ))
+    return out
+
+
+def _messages_view_key(messages):
+    if not messages:
+        return ()
+    return tuple(
+        (
+            m["raw_id"], m["id"], m["status"], m["recipient"], m["worker"], m["row"], m["vendor"],
+            m["sender"], m["kind"], m["written_at"], m["wait_label"], m["preview"],
+            m["reason"], m["reason_kind"], m["delivery_mode"], m["finished_at"],
+            m["has_live_orch"],
+        )
+        for m in messages
+    )
+
+
+_SENDS_DIRTY = object()
+_ACK_WATCH_MAX_AGE_SECS = 7 * 24 * 3600
+
+
+def _sends_watch_targets(records, now=None):
+    """Extract lightweight (worker_raw, ack_key, id, pid, pid_start) watch targets from raw
+    read_sends() records whose displayed state depends on mailbox acks/, orch/, or PID liveness
+    (including recent acked_from_queued records promoted to delivered via acks/)."""
+    now_ep = _now_epoch(now)
+    targets = []
+    for r in (records or ()):
+        if not isinstance(r, dict) or r.get("acknowledged"):
+            continue
+        st = r.get("status")
+        is_unsettled = isinstance(st, str) and st in _MSG_STATE_META
+        is_acked_q = bool(r.get("acked_from_queued"))
+        if not (is_unsettled or is_acked_q):
+            continue
+        if is_acked_q and not is_unsettled:
+            fin_ep = _finite_pct(r.get("finished_epoch"))
+            if fin_ep is not None and (now_ep - fin_ep) > _ACK_WATCH_MAX_AGE_SECS:
+                continue
+        raw_id = r.get("id") if isinstance(r.get("id"), str) else ""
+        ack_k = r.get("ack_id") if isinstance(r.get("ack_id"), str) and r.get("ack_id") else raw_id
+        w_raw = r.get("worker") if isinstance(r.get("worker"), str) and r.get("worker") else (
+            r.get("recipient") if isinstance(r.get("recipient"), str) and r.get("recipient") else ""
+        )
+        pid = r.get("pid") if (st == "pending" and isinstance(r.get("pid"), int)
+                               and not isinstance(r.get("pid"), bool)) else None
+        pid_start = r.get("pid_start") if pid is not None else None
+        targets.append((w_raw, ack_k, raw_id, pid, pid_start))
+    return tuple(targets)
+
+
+def _lstat_reg_sig(path, dir_fd=None):
+    try:
+        st = os.lstat(os.fsencode(str(path)), dir_fd=dir_fd)
+    except (OSError, ValueError):
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _sends_sig(watch_targets=None):
+    """Lightweight dir_fd lstat/proc signature of sends/, mailbox acks/ & orch/, and pending PIDs."""
+    if herdr_workers is None:
+        return None
+    sends_fd = herdr_workers._open_dir_chain_nofollow(herdr_workers.state_dir(), "sends")
+    if sends_fd is None:
+        return None
+    try:
+        st_dir = os.fstat(sends_fd)
+        names = sorted(os.listdir(sends_fd))
+        file_sigs = []
+        for fn in names:
+            if not fn.endswith(".json"):
+                continue
+            sig = _lstat_reg_sig(fn, dir_fd=sends_fd)
+            if sig is not None:
+                file_sigs.append((fn, sig))
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(sends_fd)
+        except OSError:
+            pass
+    base_state = herdr_workers.state_dir()
+    target_sigs = []
+    for item in (watch_targets or ()):
+        w_raw, ack_k, rid, pid, pid_start = item
+        a_sig = None
+        o_sig = None
+        if isinstance(w_raw, str) and herdr_workers.MAILBOX_NAME.match(w_raw):
+            if ack_k and herdr_workers._safe_send_id(ack_k):
+                ad_fd = herdr_workers._open_dir_chain_nofollow(base_state, "mailbox", w_raw, "acks")
+                if ad_fd is not None:
+                    try:
+                        a_sig = _lstat_reg_sig("%s.json" % ack_k, dir_fd=ad_fd)
+                    finally:
+                        try:
+                            os.close(ad_fd)
+                        except OSError:
+                            pass
+            if rid and herdr_workers._safe_send_id(rid):
+                od_fd = herdr_workers._open_dir_chain_nofollow(base_state, "mailbox", w_raw, "orch")
+                if od_fd is not None:
+                    try:
+                        o_sig = _lstat_reg_sig("%s.json" % rid, dir_fd=od_fd)
+                    finally:
+                        try:
+                            os.close(od_fd)
+                        except OSError:
+                            pass
+        alive = herdr_workers.proc_alive(pid, pid_start) if pid is not None else None
+        target_sigs.append((w_raw, ack_k, rid, a_sig, o_sig, alive))
+    return ((st_dir.st_ino, st_dir.st_mtime_ns), tuple(file_sigs), tuple(target_sigs))
+
+
+def _load_sends_snapshot(board_path, prev_targets=()):
+    """Read sends/ & mailbox state with pre/post signature verification so an arrival or
+    mailbox change mid-read is never paired with a stale empty snapshot."""
+    pre_sig = _sends_sig(prev_targets)
+    raw_sends = read_sends_records(board_path)
+    msgs = parse_sends_messages(raw_sends)
+    targets = _sends_watch_targets(raw_sends)
+    if targets != prev_targets or _sends_sig(prev_targets) != pre_sig:
+        return msgs, targets, _SENDS_DIRTY
+    return msgs, targets, pre_sig
 
 
 def read_usage(path):
@@ -1559,7 +2551,11 @@ def _fmt_countdown(delta_secs):
 def _finite_pct(val):
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         return None
-    return float(val) if math.isfinite(val) else None
+    try:
+        f = float(val)
+    except OverflowError:
+        return None
+    return f if math.isfinite(f) else None
 
 
 def _window_state(win, now, is_stale=False):
@@ -2423,7 +3419,9 @@ def _file_sig(path):
 
 
 def board_sig(board, usage_path=None):
-    dpath = os.path.join(os.path.dirname(os.path.abspath(board)), "DONE.md")
+    bdir = os.path.dirname(os.path.abspath(board))
+    dpath = os.path.join(bdir, "DONE.md")
+    blmd = os.path.join(bdir, "LOCAL.md")
     apath = default_usage_accounts_path(usage_path)
     if apath:
         udir = os.path.dirname(os.path.abspath(apath))
@@ -2432,7 +3430,7 @@ def board_sig(board, usage_path=None):
     else:
         aenv = lmd = None
     return (
-        _file_sig(board), _file_sig(dpath), _file_sig(usage_path),
+        _file_sig(board), _file_sig(dpath), _file_sig(blmd), _file_sig(usage_path),
         _file_sig(apath), _file_sig(aenv), _file_sig(lmd),
     )
 
@@ -2635,7 +3633,8 @@ def _read_key(fd, timeout):
 
 
 def interactive(board, flt="all", no_color=False, repo_url=None,
-                use_links=True, blue_links=True, usage_path=None, main_checkout=None, poll=True):
+                use_links=True, blue_links=True, usage_path=None, main_checkout=None, poll=True,
+                watcher_path=None):
     import termios
     import tty
 
@@ -2695,6 +3694,17 @@ def interactive(board, flt="all", no_color=False, repo_url=None,
     last_stat = 0.0
     if usage_path is None:
         usage_path = default_usage_path(board)
+    if watcher_path is None:
+        watcher_path = default_watcher_path()
+    watcher_sig = None
+    watcher_entry = None
+    prompts_info = None
+    last_watcher_check = 0.0
+    sends_sig = None
+    sends_targets = ()
+    messages_info = []
+    last_sends_check = 0.0
+    detail_vis_len = 0
     accounts_path = default_usage_accounts_path(usage_path)
     poll_state_path = default_usage_poll_state_path(usage_path)
     usage_dir = os.path.dirname(os.path.abspath(usage_path)) if usage_path else None
@@ -2765,15 +3775,52 @@ def interactive(board, flt="all", no_color=False, repo_url=None,
                         if accounts_data else raw_usage_data
                     )
                     active_claude = read_active_claude_dir(usage_dir) if accounts_data else None
+                    watcher_sig = _file_sig(watcher_path)
+                    watcher_entry = read_watcher_entry(watcher_path, board)
+                    prompts_info = parse_watcher_prompts(watcher_entry)
+                    last_watcher_check = now_m
+                    messages_info, sends_targets, sends_sig = _load_sends_snapshot(board, sends_targets)
+                    last_sends_check = now_m
                     loaded = time.strftime("%H:%M:%S")
                     force = False
-                elif accounts_data and (now_m - last_copilot_check) >= USAGE_POLL_CHECK_SECS:
-                    last_copilot_check = now_m
-                    cur_csig = _copilot_sessions_sig(accounts_data)
-                    if cur_csig != copilot_sig:
-                        copilot_sig = cur_csig
-                        usage_data = merge_copilot_session_usage(raw_usage_data, accounts_data)
-                        copilot_changed = True
+                else:
+                    cur_wsig = _file_sig(watcher_path)
+                    if cur_wsig != watcher_sig:
+                        watcher_sig = cur_wsig
+                        watcher_entry = read_watcher_entry(watcher_path, board)
+                        last_watcher_check = now_m
+                        new_prompts = parse_watcher_prompts(watcher_entry)
+                        if _prompts_view_key(new_prompts) != _prompts_view_key(prompts_info):
+                            prompts_info = new_prompts
+                            last_render_key = None
+                            dirty = True
+                    elif watcher_entry is not None and (
+                        min_changed or (now_m - last_watcher_check) >= USAGE_POLL_CHECK_SECS
+                    ):
+                        last_watcher_check = now_m
+                        new_prompts = parse_watcher_prompts(watcher_entry)
+                        if _prompts_view_key(new_prompts) != _prompts_view_key(prompts_info):
+                            prompts_info = new_prompts
+                            last_render_key = None
+                            dirty = True
+                    cur_ssig = _sends_sig(sends_targets)
+                    if (
+                        cur_ssig != sends_sig
+                        or (messages_info and (min_changed or (now_m - last_sends_check) >= USAGE_POLL_CHECK_SECS))
+                    ):
+                        new_messages, sends_targets, sends_sig = _load_sends_snapshot(board, sends_targets)
+                        last_sends_check = now_m
+                        if _messages_view_key(new_messages) != _messages_view_key(messages_info):
+                            messages_info = new_messages
+                            last_render_key = None
+                            dirty = True
+                    if accounts_data and (now_m - last_copilot_check) >= USAGE_POLL_CHECK_SECS:
+                        last_copilot_check = now_m
+                        cur_csig = _copilot_sessions_sig(accounts_data)
+                        if cur_csig != copilot_sig:
+                            copilot_sig = cur_csig
+                            usage_data = merge_copilot_session_usage(raw_usage_data, accounts_data)
+                            copilot_changed = True
                 if poll_active and poll_proc is None and accounts_data:
                     if file_changed or copilot_changed or (now_m - last_poll_check) >= USAGE_POLL_CHECK_SECS:
                         last_poll_check = now_m
@@ -2818,10 +3865,13 @@ def interactive(board, flt="all", no_color=False, repo_url=None,
                         entries = render_entries(
                             text, uw_now, done_count=done_n, flt=state["flt"],
                             folds=state["folds"], blue_links=blue_links, data=parsed_data,
+                            prompts=prompts_info, messages=messages_info,
                         )
                         sels = selectable_indices(entries)
                         last_render_key = (id(parsed_data), uw_now, done_n, state["flt"],
-                                           frozenset(state["folds"]), blue_links)
+                                           frozenset(state["folds"]), blue_links,
+                                           _prompts_view_key(prompts_info),
+                                           _messages_view_key(messages_info))
                         if tuple(spans_plain(e["spans"]) for e in entries) != prev_plain:
                             dirty = True
 
@@ -2848,11 +3898,13 @@ def interactive(board, flt="all", no_color=False, repo_url=None,
                     dirty = True
 
             body_h = max(1, h - 1 - len(usage_lines)) if h > 1 else 1
-            render_key = (id(parsed_data), usable_w, done_n, state["flt"], frozenset(state["folds"]), blue_links)
+            render_key = (id(parsed_data), usable_w, done_n, state["flt"], frozenset(state["folds"]),
+                          blue_links, _prompts_view_key(prompts_info), _messages_view_key(messages_info))
             if render_key != last_render_key:
                 entries = render_entries(
                     text, usable_w, done_count=done_n, flt=state["flt"],
                     folds=state["folds"], blue_links=blue_links, data=parsed_data,
+                    prompts=prompts_info, messages=messages_info,
                 )
                 sels = selectable_indices(entries)
                 last_render_key = render_key
@@ -2860,14 +3912,30 @@ def interactive(board, flt="all", no_color=False, repo_url=None,
             cur_idx = 0
             selected_item = None
             scroll_only = not state["picking"]
-            if not scroll_only and sels:
+            if state["overlay"] == "detail":
+                found = find_cursor_for_id(entries, state["sel_id"])
+                if found is None or entries[found].get("item") is None:
+                    # If the inspected row disappeared on reload, close detail cleanly.
+                    state["overlay"] = None
+                    state["overlay_top"] = 0
+                    state["picking"] = False
+                    state["sel_id"] = None
+                    scroll_only = True
+                    dirty = True
+                    if (usage_data or accounts_data) and h >= 6:
+                        raw_ul = build_usage_footer(
+                            usage_data, usable_w,
+                            accounts_data=accounts_data, active_claude_dir=active_claude,
+                        )
+                        usage_lines = raw_ul[:max(0, h - 3)]
+                        last_usage_key = tuple(tuple(l) for l in usage_lines)
+                        body_h = max(1, h - 1 - len(usage_lines)) if h > 1 else 1
+                else:
+                    cur_idx = found
+                    selected_item = entries[cur_idx].get("item")
+            if state["overlay"] != "detail" and not scroll_only and sels:
                 found = find_cursor_for_id(entries, state["sel_id"])
                 if found is None:
-                    # If the inspected row disappeared on reload, close detail cleanly.
-                    if state["overlay"] == "detail":
-                        state["overlay"] = None
-                        state["overlay_top"] = 0
-                        dirty = True
                     first_vis = next(
                         (i for i in sels if i >= state["top"] and entries[i].get("item") is not None),
                         None,
@@ -2890,7 +3958,7 @@ def interactive(board, flt="all", no_color=False, repo_url=None,
                     if cur_idx < state["top"]:
                         state["top"] = cur_idx
                 state["top"] = clamp(state["top"], len(entries), body_h)
-            else:
+            elif state["overlay"] != "detail":
                 state["top"] = clamp(state["top"], len(entries), body_h)
 
             if dirty:
@@ -2903,19 +3971,29 @@ def interactive(board, flt="all", no_color=False, repo_url=None,
                         out_rows.append(spans_to_ansi(fit_spans(sp, usable_w), use_color=use_color))
                     status = " HELP · j/k scroll · Esc/q/? close "
                 elif state["overlay"] == "detail":
-                    sel_repo = (selected_item.get("repo_url") if selected_item else None) or repo_url
-                    repo_urls_map = parsed_data.get("repo_urls") if parsed_data else None
+                    sel_repo = (
+                        None if (selected_item and selected_item.get("repo_unresolved"))
+                        else (
+                            (selected_item.get("repo_url") if selected_item else None)
+                            or (parsed_data.get("default_repo_url") if parsed_data else None)
+                            or repo_url
+                        )
+                    )
+                    sel_repo_urls = parsed_data.get("repo_urls") if parsed_data else None
                     dlines = build_detail_lines(
                         selected_item, usable_w,
                         repo_url=sel_repo if blue_links else None,
-                        known_prs=known_prs, blue_links=blue_links, repo_urls=repo_urls_map,
+                        known_prs=known_prs, blue_links=blue_links,
+                        repo_urls=sel_repo_urls if blue_links else None,
                     )
                     state["overlay_top"] = clamp(state["overlay_top"], len(dlines), body_h)
-                    for sp in dlines[state["overlay_top"]:state["overlay_top"] + body_h]:
+                    vis_dlines = dlines[state["overlay_top"]:state["overlay_top"] + body_h]
+                    detail_vis_len = len(vis_dlines)
+                    for sp in vis_dlines:
                         out_rows.append(spans_to_ansi(
                             fit_spans(sp, usable_w), use_color=use_color, use_links=use_links
                         ))
-                    status = " DETAIL · j/k scroll · Enter/Esc/q close "
+                    status = " DETAIL · j/k scroll · Esc/q/click outside close "
                 else:
                     for y, e in enumerate(entries[state["top"]:state["top"] + body_h]):
                         is_sel = bool((not scroll_only) and sels and state["top"] + y == cur_idx)
@@ -2975,6 +4053,16 @@ def interactive(board, flt="all", no_color=False, repo_url=None,
                 continue
 
             if state["overlay"] == "detail":
+                if isinstance(key, tuple) and key[0] == "click":
+                    click_y = key[1]
+                    if not (0 <= click_y < detail_vis_len):
+                        state["overlay"] = None
+                        state["overlay_top"] = 0
+                        state["picking"] = False
+                        state["sel_id"] = None
+                    else:
+                        dirty = False
+                    continue
                 if isinstance(key, tuple):
                     dirty = False
                     continue
@@ -2984,13 +4072,21 @@ def interactive(board, flt="all", no_color=False, repo_url=None,
                     state["picking"] = False
                     state["sel_id"] = None
                 else:
-                    sel_repo = (selected_item.get("repo_url") if selected_item else None) or repo_url
+                    sel_repo = (
+                        None if (selected_item and selected_item.get("repo_unresolved"))
+                        else (
+                            (selected_item.get("repo_url") if selected_item else None)
+                            or (parsed_data.get("default_repo_url") if parsed_data else None)
+                            or repo_url
+                        )
+                    )
                     known_prs = parsed_data.get("known_prs") if parsed_data else set()
-                    repo_urls_map = parsed_data.get("repo_urls") if parsed_data else None
+                    sel_repo_urls = parsed_data.get("repo_urls") if parsed_data else None
                     dlines = build_detail_lines(
                         selected_item, usable_w,
                         repo_url=sel_repo if blue_links else None,
-                        known_prs=known_prs, blue_links=blue_links, repo_urls=repo_urls_map,
+                        known_prs=known_prs, blue_links=blue_links,
+                        repo_urls=sel_repo_urls if blue_links else None,
                     )
                     if key == "wheel_up":
                         state["overlay_top"] = clamp(state["overlay_top"] - 3, len(dlines), body_h)
@@ -3008,6 +4104,11 @@ def interactive(board, flt="all", no_color=False, repo_url=None,
                         e = entries[idx]
                         if e.get("is_header") and e.get("group"):
                             toggle_fold(state["folds"], e["group"])
+                            continue
+                        if e.get("item") is not None:
+                            state["sel_id"] = entry_id(e)
+                            state["overlay"] = "detail"
+                            state["overlay_top"] = 0
                             continue
                 dirty = False
                 continue
@@ -3161,15 +4262,19 @@ def _write_stdout_utf8(text):
 
 
 def _print_once(board, width, flt, repo_url, usage_path, use_color, use_links,
-                blue_links, main_checkout=None):
+                blue_links, main_checkout=None, watcher_path=None):
     text, read_err = read_board(board)
     parsed = parse_board(text, error=read_err)
     if blue_links:
         annotate_row_repos(
             parsed, board_path=board, default_repo_url=repo_url, main_checkout=main_checkout,
         )
+    w_path = watcher_path if watcher_path is not None else default_watcher_path()
+    prompts_info = parse_watcher_prompts(read_watcher_entry(w_path, board))
+    messages_info = parse_sends_messages(read_sends_records(board))
     entries = render_entries(
         text, width, done_count=done_count(board), flt=flt, blue_links=blue_links, data=parsed,
+        prompts=prompts_info, messages=messages_info,
     )
     out_lines = [
         spans_to_ansi(e["spans"], use_color=use_color, use_links=use_links)
@@ -3203,6 +4308,7 @@ def main(argv):
     disable_poll = False
     repo_url_arg = None
     usage_arg = None
+    watcher_arg = None
     forced_width = None
 
     args = list(argv)
@@ -3220,6 +4326,8 @@ def main(argv):
                 sys.exit("--repo-url must be a valid https:// or git@ repository URL")
         elif a == "--usage" and args:
             usage_arg = args.pop(0)
+        elif a == "--watcher" and args:
+            watcher_arg = args.pop(0)
         elif a == "--width" and args:
             try:
                 forced_width = int(args.pop(0))
@@ -3244,11 +4352,10 @@ def main(argv):
             sys.exit(__doc__)
 
     no_color = bool(os.environ.get("NO_COLOR", "")) or want_plain
-    main_co = None if disable_links else detect_checkout(board)
-    repo_url = None if disable_links else (
-        repo_url_arg or detect_repo_url(board) or (normalize_repo_url(read_git_origin(main_co)) if main_co else None)
-    )
+    main_co = None
+    repo_url = None if disable_links else repo_url_arg
     usage_path = usage_arg if usage_arg is not None else default_usage_path(board)
+    watcher_path = watcher_arg if watcher_arg is not None else default_watcher_path()
     is_tty = sys.stdout.isatty() and sys.stdin.isatty()
 
     if want_plain or want_color or want_links or forced_width is not None or not is_tty:
@@ -3257,7 +4364,7 @@ def main(argv):
         use_color = want_color and not no_color
         use_links = want_links and not want_plain and not disable_links
         _print_once(board, width, flt, repo_url, usage_path, use_color, use_links,
-                    not disable_links, main_checkout=main_co)
+                    not disable_links, main_checkout=main_co, watcher_path=watcher_path)
         return 0
 
     try:
@@ -3266,13 +4373,14 @@ def main(argv):
             use_links=(not disable_links), blue_links=(not disable_links),
             usage_path=usage_path, main_checkout=main_co,
             poll=(not disable_poll and usage_arg is None),
+            watcher_path=watcher_path,
         )
     except KeyboardInterrupt:
         pass
     except _TtySetupError:
         width = max(1, shutil.get_terminal_size((90, 40)).columns - 1)
         _print_once(board, width, flt, repo_url, usage_path, False, False,
-                    not disable_links, main_checkout=main_co)
+                    not disable_links, main_checkout=main_co, watcher_path=watcher_path)
     return 0
 
 

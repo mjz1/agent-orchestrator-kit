@@ -23,8 +23,8 @@ a go-ahead. To set it up, follow [SETUP.md](SETUP.md).
   or compute job unless you pre-approved that step at dispatch. Merges and deletions are always
   asked for per action.
 - **Every push is reviewed first.** Fresh, read-only agents run through `bin/review`
-  (`--vendor claude|agy|copilot`) from a clean folder outside git before each push (`RULES.md`,
-  Pre-push reviews).
+  (`--vendor claude|agy|copilot`) from a clean folder outside git before each push, logging
+  per-run usage to `<state>/review-usage.jsonl` (`RULES.md`, Pre-push reviews).
 - **Work survives restarts and account limits.** Workers write handoffs before going idle and
   append every report to an inbox file. With multiple Claude accounts, `orc switch` moves the
   setup cleanly when one account runs out of usage, and `usage.py` populates an optional multi-vendor
@@ -90,16 +90,17 @@ your agent CLI directly.
 | [REVIEW.md](REVIEW.md) | default review instructions and `Verdict:` format for `bin/review` | review runs |
 | `AGY_WORKER.md`, `COPILOT_WORKER.md` | rules staged as `WORKER.md` for `agy` and `copilot` workers | `agy` and `copilot` workers |
 | `board.py` | edits and commits the board, writes briefs, starts/wakes/messages/stops/retires workers, runs the sweep and `wait-notice` watcher | the orchestrator |
-| `board_view.py` | live 16-colour terminal board viewer with folding, filtering, links and `usage.json` footer | you |
+| `board_view.py` | live 16-colour terminal board viewer (`PROMPTS OPEN`, `MESSAGES` via `herdr_workers.read_sends` for pending / `queued (unread)` / unacked failed sends, clickable section folding, click any row for detail + URLs, multi-repo links, `copilot` filter, `usage.json` footer) | you |
 | `vendors.py`, `herdr_workers.py`, `agy.py`, `copilot.py` | model-cell vendor parser, shared Herdr-pane worker plumbing, and `agy`/`copilot` adapters | `board.py` |
+| `bin/kit-mailbox-hook`, `mailbox_hook.py` | hook-backed mid-turn mailbox (`orch/` + `acks/` and peer channel; `agy`, `copilot`, and Claude via `<state>/claude-hooks/<name>.json`) | workers |
 | `usage.py`, `bin/usage-status` | passive `statusLine`/`events.jsonl` usage writers, zero-spend `poll`, `install`, `undo` and `status` | `statusLine`, `board_view.py`, you |
 | `check_post.py` | checks a PR body, issue or comment before it is posted | workers, the orchestrator |
 | `setup.sh`, `BOARD.template.md`, `skill/SKILL.template.md`, `skill/SKILL.agy.template.md` | creates the state folder, `LOCAL.md`, the board and the Claude/`agy` `/orchestrator` skills | you, once |
-| `bin/review` | one-shot read-only reviewer (`--vendor claude\|agy\|copilot`) from a folder outside git | workers |
+| `bin/review` | one-shot read-only reviewer (`--vendor claude\|agy\|copilot`) from a folder outside git, with `<state>/review-usage.jsonl` logging | workers |
 | `bin/orc` | account switching and orchestrator startup from any folder | you |
 | `bin/agy-report`, `bin/agy-status`, `bin/agy-here`, `bin/copilot-guard` | staged worker report/peer-message script, `agy` status writer, folder-trust helper, and Copilot `preToolUse` guard | workers, `board.py` |
 | `skill/add-vendor/SKILL.md` | developer guide for integrating a new agent CLI vendor into the kit | kit workers |
-| `tests/` | offline unit tests (`python3 -m unittest discover tests`, no network or live CLIs) | you, after a change |
+| `tests/` | offline unit tests (`python3 -m unittest discover tests`, including `tests/test_mailbox.py`; no network or live CLIs) | you, after a change |
 
 Personal settings and rules go in your `LOCAL.md` or `BRIEF_RULES.md`, never in the kit, so the
 kit stays shareable.
@@ -108,7 +109,7 @@ kit stays shareable.
 
 Linux, git 2.31+, Python 3.7+ (or 3.6 under a UTF-8 locale), the GitHub CLI signed in, and Claude
 Code with background sessions (`claude --bg`, `claude agents`) and Remote Control (tested with
-Claude Code 2.1.325 to 2.1.345). Optional: Herdr 0.9.5+, Antigravity CLI (`agy` 1.5.24 to 1.5.29),
+Claude Code 2.1.325 to 2.1.351). Optional: Herdr 0.9.5+, Antigravity CLI (`agy` 1.5.24 to 1.5.32),
 and GitHub Copilot CLI (`copilot` 1.0.127 to 1.0.128).
 
 ## Licence

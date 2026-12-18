@@ -14,7 +14,7 @@ absolute path of your repository's main checkout, `<kit>` the absolute path of t
 | git 2.31 or later, with a global identity | `git --version`; `git config --global user.name` and `git config --global user.email` each print a value | the state folder is a local git repository, and every board change is a commit. Set the identity with `git config --global`: one set only inside the checkout does not reach the state folder. |
 | Python 3.7 or later, or 3.6 under a UTF-8 locale | `python3 --version`; for 3.6, `locale` shows a UTF-8 `LANG` (such as `C.UTF-8`) | standard library only, nothing to install |
 | GitHub CLI, signed in | `gh auth status` | every GitHub read and write goes through `gh`. With two GitHub remotes, run `gh repo set-default` once in the checkout. |
-| Claude Code with background sessions and Remote Control, signed in | `claude agents --help` prints help; `claude --help` lists `--bg` and `--remote-control`; `claude auth status` shows `"loggedIn": true` | tested on 2.1.325 to 2.1.345 |
+| Claude Code with background sessions and Remote Control, signed in | `claude agents --help` prints help; `claude --help` lists `--bg` and `--remote-control`; `claude auth status` shows `"loggedIn": true` | tested on 2.1.325 to 2.1.351 |
 | A clone of your GitHub repository | `git -C <checkout> remote -v` lists `github.com` | its main checkout, not a worktree. The texts assume the default branch is `main`; if yours is another, read `origin/main` as `origin/<yours>`, and tell the workers in step 6. |
 
 Optional parts, each skippable without breaking anything:
@@ -61,7 +61,8 @@ It prints each file it writes, then a paragraph that begins `Done. Check LOCAL.m
 the start lines for step 7. It creates, all untracked:
 
 - `.orchestrator/state/`: your state folder, a local git repository that is never pushed, with
-  `LOCAL.md` (your settings) and an empty `BOARD.md`;
+  `LOCAL.md` (your settings), an empty `BOARD.md`, and `.git/info/exclude` entries keeping
+  `bin/review`'s local `review-usage.jsonl` log untracked;
 - `.orchestrator/handoffs/`: your handoffs folder, with `INDEX.md`, `active/` and `archive/`;
 - `.claude/skills/orchestrator/SKILL.md` and `.agents/skills/orchestrator/SKILL.md`: the
   `/orchestrator` start skills for Claude Code and `agy`, pointing at the state folder.
@@ -157,14 +158,15 @@ In a terminal (not inside an agent session):
     python3 <kit>/board.py --board <checkout>/.orchestrator/state/BOARD.md start
 
 It starts the Claude session named `orchestrator` in the orchestrator folder (else the main
-checkout), with Remote Control on, the permission mode, model and effort from `LOCAL.md`, and
-`/orchestrator` typed for you (pass `--agent agy` to start an `agy` orchestrator instead;
-`--dry-run` prints the line without starting).
+checkout), with Remote Control on, `BOARD_REVIEW_STATE` exported for `bin/review`'s usage log, the
+permission mode, model and effort from `LOCAL.md`, and `/orchestrator` typed for you (pass `--agent
+agy` to start an `agy` orchestrator instead; `--dry-run` prints the line without starting).
 
 Answer the workspace trust prompt if it appears. The skill checks `account.env`, reads `LOCAL.md`,
 `CHARTER.md` and `board.py show --start`, writes this session's address to `ADDRESS`
-(`board.py here`), runs the sweep, arms the background watcher (`board.py wait-notice`), and
-reports with tags such as `UPDATE`. Keep this session open: it is the one you talk to.
+(`board.py here`), runs the sweep, arms the background watcher (`board.py wait-notice`, no quiet
+exit by default), and reports with tags such as `UPDATE`. Keep this session open: it is the one
+you talk to.
 
 ## 8. Start the first worker
 
@@ -194,7 +196,9 @@ worker, open its Herdr workspace pane).
 - Ask the orchestrator for a sweep whenever you want the state of things; it reports decisions
   first. Answer a decision by its number ("D3: yes").
 - Watch the board in a spare terminal: `cd <checkout>/.orchestrator/state && python3 -I
-  <kit>/board_view.py` (optionally configure `usage.py install` for a live quota footer).
+  <kit>/board_view.py` (shows open prompts from `watcher.json`, unsettled `MESSAGES`, decisions,
+  Active rows, Watching, and an optional live quota footer via `usage.py install`; click any row
+  to inspect its details and links).
 - When a worker's PR has merged, the orchestrator retires the row (`board.py retire`), which moves
   the worktree's leftover files to a folder you name and removes the worktree.
 - After a reboot, or on another machine, start the orchestrator again with `board.py start

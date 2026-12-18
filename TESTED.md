@@ -67,6 +67,20 @@ differently; check `--version` first.
   `{"reason":"shown","shown":true}` on Herdr 0.9.5 and displays a desktop/client banner; audio
   playback requires `[ui.sound] enabled = true` in Herdr's config and an mp3 player (`paplay`,
   `pw-play`, `ffplay`, `mpg123` or `mpv`) on the client machine.
+- **No quiet exit by default** (scratch board with stand-in Herdr): `board.py wait-notice` without
+  `--timeout` stays running across quiet poll/look cycles and exits 0 only when a notice arrives;
+  `--timeout SECONDS` still exits on quiet. Whether a watcher heartbeat resets Claude Code's
+  silent-background-task check-in (30 min, 1 h, 2 h, 4 h) is not yet tested live, so the watcher
+  stays silent.
+- **Prompt open/gone logging and `sweep` Notices open prompts** (scratch git-backed state folder
+  with stand-in Herdr): `apply_prompts` / `wait-notice` commits one open/gone pair per notified
+  prompt to `log/<worker>.md` for `agy`, `copilot`, and Claude (including Claude transcript-token
+  replacement closing the prior prompt first) under `<git common dir>/board-commit.lock`, stays
+  silent on stderr and leaves `git status --porcelain` clean across concurrent board edits,
+  persists `said` and `prompt_pending` before external side effects, skips dirty log files or
+  untracked boards inside enclosing repos, suppresses unverified `open_unread` entries when
+  `HERDR_ENV != 1`, and `board.py sweep` prints `Prompts open:` with waited minutes when armed
+  (omitting stale prompts when unarmed).
 
 ## Merge a PR
 
@@ -109,6 +123,13 @@ differently; check `--version` first.
   - `--output-format json --stream off` emits JSONL ending in a single `result` event and reports
     `totalNanoAiu` in `--usage-output-file` (converted to AI credits in `review_copilot.json` and
     on stdout).
+- **Persistent usage log (`review-usage.jsonl`)**: stub tests in `tests/test_review.py` matching
+  real Claude `--output-format json` (`usage`/`modelUsage`/`num_turns`/`total_cost_usd`) and
+  Copilot `--usage-output-file` (`totalNanoAiu`) confirm `bin/review` appends one JSONL line per
+  run under `<state>`, adds `review-usage.jsonl` and `.review-usage.jsonl.*` to
+  `<state>/.git/info/exclude`, strips `BOARD_REVIEW_STATE`/`BOARD_REVIEW_ROW` from the reviewer's
+  environment, and warns on stderr without failing a completed review if `<state>` cannot be
+  written.
 
 ## Workers in `agy`
 
@@ -184,6 +205,29 @@ differently; check `--version` first.
     usage. Subfolders of a trusted checkout inherit trust; `- copilot allow all: on`
     (`COPILOT_ALLOW_ALL=true`, enabling `--allow-all`) is opt-in for untrusted scratch folders
     only.
+- **Hook-backed mailbox — Phase 1 (`agy` 1.5.32 and `copilot` 1.0.128)**: verified
+  `bin/kit-mailbox-hook`, `mailbox_hook.py`, `agy.ensure_hooks()`, and `copilot.ensure_plugin()`
+  live in throwaway scratch folders without modifying user settings (`~/.gemini/antigravity-cli/settings.json`,
+  `~/.gemini/config/hooks.json`, `~/.copilot/settings.json`, `~/.copilot/config.json` untouched).
+  Empty-mailbox POSIX `sh` fast path took ~4 ms median without starting Python. On `agy` 1.5.32
+  (`--add-dir <state>/agy-hooks/<name>`), `PreInvocation` injected `[ORCHESTRATOR MAILBOX | ...]`
+  on both idle wake nudges and mid-turn drops, writing `acks/<id>.json`. On `copilot` 1.0.128
+  (`--plugin-dir <state>/copilot-plugins/<name>`), `userPromptSubmitted` injected on idle wake,
+  `postToolUse` injected mid-turn, and `agentStop` confirmed `stop_hook_active: false` on first
+  stop and `true` after returning `{"decision": "block", "reason": ...}`. End-to-end `board.py
+  send` / `sends` / `sweep` under Herdr panes is verified with stand-ins in `tests/test_mailbox.py`,
+  `tests/test_agy.py`, and `tests/test_copilot.py`.
+- **Hook-backed mailbox — Phase 2 (Claude Code 2.1.351)**: verified `claude --bg --settings`,
+  `--bg --resume` persistence, `bin/kit-mailbox-hook --vendor claude`,
+  `herdr_workers.ensure_claude_hooks()`, and `board.py wait-message` + non-peer `wake_<id>.md`
+  idle wakes live in throwaway scratch folders (zero user settings modified): `claude --bg
+  --resume <sid>` keeps saved `--settings` automatically without passing `--settings` again
+  (passing it starts a copy), `PostToolUse` injects mid-turn orchestrator messages verbatim and
+  writes `acks/<id>.json`, and an idle `wait-message` wake injects both orchestrator and peer
+  channels provisionally on `UserPromptSubmit` (`pending-ups.json`) before confirming on
+  `PostToolUse` (never treating `wake_*.md` as a peer file). Subagent `agent_id` payloads and
+  live `blocked` permission dialogs are verified with stand-ins in `tests/test_mailbox.py` and
+  `tests/test_agy.py`.
 
 ## Edit the board
 
@@ -194,6 +238,28 @@ differently; check `--version` first.
   older logs stay stale, `usage.py install --vendor copilot` leaves `~/.copilot/settings.json`
   untouched, and `usage.py poll` runs zero-credit `copilot --headless --stdio` JSON-RPC
   `account.getQuota` to populate the `mo` column (`LOW` at `>= 85%`).
+- **Open prompts, `MESSAGES`, row clicking, multi-repo links, and Copilot filter in `board_view.py`**:
+  - **Open prompts block in `board_view.py`** (scratch board and `watcher.json`): renders
+    `PROMPTS OPEN` across `agy`, `copilot`, and Claude entries (longest-waiting first, minutes
+    waited + pane/attach target, suppressing `open_unread` into an unread note, foldable,
+    vendor-filtered), hides when armed with none open, shows `Prompts open: no watcher armed` on
+    missing/symlinked/stale/dead watcher state, and reloads live in a PTY without polling Herdr or
+    `claude agents`.
+  - **Messages block and row clicking in `board_view.py`** (scratch board, `sends/`, and
+    `mailbox/*/acks/` + `orch/` under `python3 -I`): renders foldable `MESSAGES` via
+    `herdr_workers.read_sends` across `pending`, `queued (unread)`, `failed`, and `unsure` records
+    (strictly read-only, bounded non-blocking descriptor reads skipping symlinks/FIFOs/corrupt
+    JSON), hides when empty or settled by `mailbox/*/acks/` receipts; synthetic SGR clicks in a PTY
+    fold section headers and open detail pages with clickable OSC 8 links for `PROMPTS OPEN`,
+    `MESSAGES`, `WAITING ON YOU`, Active, and `WATCHING` rows (`Esc` or clicking outside closes),
+    reloading live on sender exit or mailbox ack changes.
+  - **Multi-repo `LOCAL.md` Repos table and Copilot vendor classification in `board_view.py`**:
+    resolves default and per-row repos from `LOCAL.md`'s `## Repos` table and Active row `Repo`
+    cells ahead of worktree `.git/config` `origin` (keeping configured upstream names over fork
+    origins, keeping unmapped non-default rows unlinked rather than falling back to the default
+    repo, separating same-number PRs vs issues across repos, and resolving named `repo#N` links in
+    both the main pane and detail overlay); classifies `-cop` and `copilot ...` rows as `"copilot"`
+    across `FILTERS` and all vendor-filtered sections.
 
 ## Daemon log
 

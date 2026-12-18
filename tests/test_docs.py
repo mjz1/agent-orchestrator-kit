@@ -380,5 +380,71 @@ class TestSetupGuide(unittest.TestCase):
             self.assertIn(f"`- {key}", guide, key)
 
 
+class TestUsageLeakDocs(unittest.TestCase):
+    """Quiet watcher default, silent empty wakes, and persistent bin/review usage log agree."""
+
+    def test_watcher_and_review_usage_docs_agree(self):
+        for name in ("CHARTER.md", "COMMANDS.md", "TESTED.md", "RULES.md", "README.md", "SETUP.md",
+                     "skill/SKILL.template.md", "skill/SKILL.agy.template.md"):
+            assert_no_machine_paths(self, read(name), name)
+        charter = flat("CHARTER.md")
+        commands = flat("COMMANDS.md")
+        tested = flat("TESTED.md")
+        rules = flat("RULES.md")
+        readme = flat("README.md")
+        skill = flat("skill/SKILL.template.md")
+        agy_skill = flat("skill/SKILL.agy.template.md")
+        for text in (charter, commands, skill, agy_skill):
+            self.assertIn("no quiet exit", text)
+            self.assertIn("empty wake", text)
+            self.assertIn("send no report", text)
+        self.assertIn("30 min, then 1 h, 2 h, 4 h", commands)
+        self.assertIn("No quiet exit by default", tested)
+        for text in (commands, rules, readme, tested):
+            self.assertIn("review-usage.jsonl", text)
+
+
+class TestMailboxDocs(unittest.TestCase):
+    """Hook-backed mailbox docs agree and hold no machine paths."""
+
+    def test_mailbox_docs_agree_and_have_no_machine_paths(self):
+        for name in ("mailbox_hook.py", "bin/kit-mailbox-hook", "AGY_WORKER.md", "COPILOT_WORKER.md",
+                     "RULES.md", "COMMANDS.md", "README.md", "TESTED.md"):
+            assert_no_machine_paths(self, read(name), name)
+        for doc in ("AGY_WORKER.md", "COPILOT_WORKER.md", "RULES.md", "COMMANDS.md"):
+            text = flat(doc)
+            self.assertIn("[ORCHESTRATOR MAILBOX |", text, doc)
+            self.assertIn("[PEER WORKER NOTICE", text, doc)
+        readme = read("README.md").split("## Files")[1]
+        for token in ("`bin/kit-mailbox-hook`", "`mailbox_hook.py`", "`tests/test_mailbox.py`"):
+            self.assertIn(token, readme)
+        self.assertIn("Hook-backed mailbox", read("COMMANDS.md"))
+        self.assertIn("claude-hooks", read("COMMANDS.md"))
+        self.assertIn("SendMessage", read("COMMANDS.md"))
+        self.assertIn("claude-hooks", read("README.md"))
+        self.assertIn("Hook-backed mailbox — Phase 2", read("TESTED.md"))
+        self.assertIn("agentStop", read("TESTED.md"))
+
+
+class TestBoardPaneDocs(unittest.TestCase):
+    """Board pane messages block and row-click docs agree and hold no machine paths."""
+
+    def test_board_pane_messages_and_click_docs_agree(self):
+        for name in ("board_view.py", "herdr_workers.py", "COMMANDS.md", "README.md", "TESTED.md"):
+            assert_no_machine_paths(self, read(name), name)
+        bv = flat("board_view.py")
+        commands = flat("COMMANDS.md")
+        readme = flat("README.md")
+        tested = flat("TESTED.md")
+        for text in (commands, readme, tested):
+            self.assertIn("MESSAGES", text)
+            self.assertIn("queued (unread)", text)
+            self.assertIn("herdr_workers.read_sends", text)
+        self.assertIn("Click any row", bv)
+        self.assertIn("clicking any row", commands)
+        self.assertIn("click any row", readme)
+        self.assertIn("Messages block and row clicking in `board_view.py`", tested)
+
+
 if __name__ == "__main__":
     unittest.main()

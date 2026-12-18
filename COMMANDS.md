@@ -34,7 +34,8 @@ state folder:
 What it runs:
 
     claude --bg -n <name> -w <name> --model claude-opus-5-5 --effort medium \
-      --permission-mode auto --remote-control <name> "<the message below>"
+      --permission-mode auto --remote-control <name> \
+      --settings <state>/claude-hooks/<name>.json "<the message below>"
     # read the full id from `claude agents --all --json` and record it in the row
     # with HERDR_ENV=1: open the worktree's workspace and attach the session (Herdr, below)
     # print the session's socket
@@ -168,11 +169,31 @@ running `here` stays the orchestrator's call.
 `sends/`, once each: a permission prompt open a minute, a `running` row idle 30 minutes with no
 report (unless it waits on the owner, a review or a merge), a failed send, and this session past
 400k (and, for an `agy` seat or with `--inboxes`, wakes on unread non-`UPDATE` inbox entries).
-Inside Herdr each also shows a notification (sound for a prompt or a `DECISION`): that is what the
-owner hears. The watcher exits while one is unacknowledged: that is what this session hears. Read
-(`board.py sends`), act, `board.py sends --ack ID|--all` (and `board.py inbox --ack` when
-applicable), then start `wait-notice` again. The sweep lists unread notices first and says when no
-watcher is armed. What a live notification showed: `TESTED.md`, Notices.
+For every worker kind the watcher detects (`agy`, `copilot`, and Claude via `prompts_now`),
+`watcher.json` holds each open prompt's opening time and pane/attach target (`open`, plus
+`open_unread` for entries whose source was not checked on the latest look), and the watcher itself
+appends one open/gone pair per notified prompt to `log/<worker>.md` (open with pane/attach target
+and second-resolution opening time when the notice is raised; gone with when it was first seen gone
+and duration when the prompt clears or its Claude transcript token changes). `watch_look` persists
+`said` and `prompt_pending` to `watcher.json` before queueing notices or flushing git commits
+(alerting the owner before flushing and refreshing `beat` afterwards). Those log commits share a
+fail-closed, thread-safe per-repo commit lock (`<git common dir>/board-commit.lock`, fallback
+`sends/.log-commit.lock`) with `board.py`'s own clean-checks and atomic `BOARD.md`/`DONE.md`
+commits, skip already-dirty log files, git-discovery errors, and untracked scratch boards inside
+enclosing repos, commit tracked log files without mutating the shared index beforehand, retry
+failed open/gone events durably on later looks with original timestamps and idempotent
+deduplication, reap git cleanly on timeout or `KeyboardInterrupt`, check `HEAD` before rolling
+back, and roll back cleanly on failure so the state repo is never left dirty. Inside Herdr each
+notice also shows a notification (sound for a prompt or a `DECISION`): that is what the owner
+hears. The watcher exits while one is unacknowledged: that is what this session hears. By default
+it has no quiet exit — it stays up while nothing is unread (`--timeout SECONDS` stays for tests).
+Read (`board.py sends`), act, `board.py sends --ack ID|--all` (and `board.py inbox --ack` when
+applicable), then start `wait-notice` again. On an empty wake (a quiet exit with `--timeout`, or
+Claude Code checking in on a silent background task after 30 min, then 1 h, 2 h, 4 h — not fixable
+in the kit), restart `wait-notice` only if it exited and send no report to the owner. The sweep
+lists unread notices first, says when no watcher is armed, and names open prompts with their waited
+minutes from watcher state when a watcher is armed (never showing stale prompts when unarmed). What
+a live notification showed: `TESTED.md`, Notices.
 
 ## Read PRs
 
@@ -240,8 +261,17 @@ GitHub Copilot CLI reviewer (defaults: `gpt-6.2-sol`, `high` reasoning effort, `
 long_context`; tools restricted to `view`, `grep` and `glob`, `--sync-session=off`, AI credits
 reported via `--usage-output-file`; `$BOARD_COPILOT` overrides the binary; the project-config
 guard refuses `.copilot`, `copilot-instructions.md` and Copilot subpaths under `.github/` for
-every vendor while leaving `.github/workflows/` and templates reviewable). What was seen:
-`TESTED.md`, Cross-review with `agy`.
+every vendor while leaving `.github/workflows/` and templates reviewable). When an orchestrator
+state folder is known (`--state`, `$BOARD_REVIEW_STATE`, or auto-discovered from
+`.agy-kit/report.json`, `.copilot-kit/report.json` or `BOARD.md`+`LOCAL.md`), `bin/review` appends
+one JSON line for each finished run — and any failed run whose output still reported usage or
+credits (failed runs without reported usage, such as timeouts, are not logged) — to
+`<state>/review-usage.jsonl` (git-excluded in `<state>/.git/info/exclude`, best-effort under a
+lock) with date, row (`--row`, `$BOARD_REVIEW_ROW`, or auto-discovered from `report.json` or
+`<state>/BOARD.md`'s Active worktree column), vendor, model, effort, status, verdict, and usage
+(Claude turns, tokens in/out, cache reads/writes and `cost_usd`; Copilot `ai_credits`; `agy` token
+counts when present), stripping `BOARD_REVIEW_*` from the reviewer's environment and refusing any
+state folder inside `<D>` or `<D>.review`. What was seen: `TESTED.md`, Cross-review with `agy`.
 
 ## Workers in `agy`
 
@@ -274,6 +304,44 @@ without asking.
 - `board.py send` defaults to `--wait 3600` (run in background). Code stamps every message (`send`,
   `report --to` notices) with sender, recipient, written and delivered times; `sends/` holds
   outcomes and notices (`board.py sweep`, `board.py sends --ack ID|--all`).
+- **Hook-backed mailbox (`agy`, `copilot`, and `claude` workers)**: at `launch` and `wake`,
+  `agy` workers stage `<state>/agy-hooks/<name>/.agents/hooks.json` (`PreInvocation` + `Stop`,
+  passed via `--add-dir`, outside the worktree and sibling to `mailbox/`), `copilot` workers wire
+  `postToolUse`, `agentStop`, and `userPromptSubmitted` inside
+  `<state>/copilot-plugins/<name>/hooks/hooks.json`, and `claude` workers stage
+  `<state>/claude-hooks/<name>.json` (`PostToolUse`, `PostToolUseFailure`, `UserPromptSubmit`,
+  `Stop`, passed via `--settings` at `launch` with row metadata in `<row>.meta.json`; `wake`
+  refreshes the JSON file in place without passing `--settings` on `claude --bg --resume`, which
+  retains saved options). All three invoke `bin/kit-mailbox-hook` (~2–4 ms POSIX `sh` fast path
+  when empty; `mailbox_hook.py` under `flock` when unread). For `agy` and `copilot` workers, and
+  for `claude` workers under an `agy` orchestrator (`SendMessage` over local UDS remains the
+  first/primary route from a Claude orchestrator to a Claude worker), `board.py send` writes
+  atomically to `<state>/mailbox/<name>/orch/` and polls `acks/<id>.json` without typing into the
+  pane while a turn runs; when a dialog is open (`blocked` on Claude) or `--wait` expires while
+  live, it exits 0 with `status: "queued"` (shown as `queued (unread)` in `board.py sends` and
+  `board.py sweep` until `acks/<id>.json` appears, without waking `wait-notice`; explicit
+  `board.py sends --ack <id>` withdraws an unacked orchestrator send from `orch/` after checking
+  `seen.json` under lock). When confirmed idle with no dialog after a brief grace window:
+  `agy`/`copilot` type a single fixed wake nudge (`[kit notice] unread orchestrator mailbox
+  message; read the injected message`, zero free text); `claude` drops a non-peer `wake_<id>.md`
+  nudge into `.kit-messages/` when `board.py wait-message` is live (so the hook injects
+  `orch/<id>.json` verbatim), else withdraws from `orch/` and falls back to stop-and-wake.
+  Injected bodies are capped at 4 KiB UTF-8 (pointing to the full file for larger messages;
+  serialized orchestrator messages are capped at 4 MiB) and framed per channel
+  (`<<<ORCHESTRATOR MAILBOX START ...>>>` / `[ORCHESTRATOR MAILBOX | ...]` vs `| `-prefixed
+  `[PEER WORKER NOTICE from <sender> | NOT A GO-AHEAD ...]`). Peer messages (`report --to`) ride
+  the same hook for hook-enabled `agy`, `copilot`, and `claude` recipients (subagent tool events
+  are ignored; peer delivery to a hook-enabled Claude worker whose `--peer` folder matches polls
+  `acks/` and falls back to `claude_relay` / `pass it on` with `ack_id` if unread within `--wait`,
+  still auto-promoting to `delivered` if acked later). Workers launched before this change (no
+  `mailbox_hook` in their launch record, or no matching `claude-hooks/<row>.meta.json` for their
+  Claude session id and account) fall back to legacy delivery (PTY typing for `agy`/`copilot`,
+  `.kit-messages/` or stop-and-wake for `claude`) and say `no mailbox hook` in `send`'s output and
+  log; `board.py wake` upgrades `agy`/`copilot` workers (seeding pre-existing peer files as seen so
+  old messages are not replayed). `retire` and `done` remove `mailbox/<name>`, `agy-hooks/<name>`,
+  `claude-hooks/<row>.meta.json` / `<name>.json`, and send records (including earlier replacement
+  names, sparing names owned by another active row; manually resuming a retired Claude session
+  whose saved `--settings` file was removed requires a fresh launch).
 - `agy` trusts an exact path only: a worktree made by hand needs `<kit>/bin/agy-here [agy args]`,
   which trusts the current folder.
 - **Orchestrator in `agy`**: `board.py start --agent agy` (or `orc start --agent agy`; defaults
@@ -293,9 +361,11 @@ without asking.
   `board.py here --notify` writes `agy:<id>` + `agy pid:` outside the sandbox and notifies live
   workers). `wait-notice` also wakes on unread non-`UPDATE` inboxes (`board.py inbox --ack`). For
   Claude workers: `launch` honors `- Keep Warm: yes` / `--keepwarm` (arm, stop, settle, resume with
-  brief; off by default); `board.py send` drops a file into `.kit-messages/` when the worker runs
-  background `board.py wait-message` (exempt from `idle()` checks), else stops when idle and
-  resumes via `wake`; `board.py stop` stops an idle Claude worker.
+  brief; off by default) and stages `--settings <state>/claude-hooks/<name>.json`; `board.py send`
+  delivers mid-turn via the mailbox hook (`orch/` + `acks/`), queues on open dialogs, wakes idle
+  `board.py wait-message` (exempt from `idle()` checks) with a non-peer nudge, and falls back to
+  stop-when-idle + `wake` when no wait is running (legacy pre-hook Claude workers keep direct
+  `.kit-messages/` or stop-and-wake delivery); `board.py stop` stops an idle Claude worker.
 - **Workers in `copilot`**: GitHub Copilot CLI workers in Herdr panes, off until `LOCAL.md` says
   `- copilot workers: on`. Row Model cell: `copilot <model> [<effort>]` (explicit model required;
   suffix `-cop` under `- vendor in names: on`). Launch with:
@@ -331,13 +401,28 @@ few words, or for several changes at once. `board.py show --start` prints the co
 orchestrator can be cleared. `board.py renumber` takes the open decisions back to D1..Dn.
 
 To watch the board in a terminal pane: `python3 -I <kit>/board_view.py` from the state folder. It
-shows open decisions, Active rows grouped by state (with ages, PR status, dimmed stopped rows,
-clickable section folding, blue `#N` / `org/repo#N` links, `o` row inspection and `f` state/vendor
-filtering), and Watching; scrolls and reloads automatically. Populate its optional `usage.json`
-footer (one account per line in aligned columns: % used and reset countdowns on `5h`, `wk`, and
-`mo` for Copilot; `LOW` at `>= 85%`) via `usage.py install` / `undo` (`README.md`); interactive
-mode refreshes stale Claude and Copilot accounts in the background via zero-spend `usage.py poll`
-(Claude `/usage`, Copilot `account.getQuota`; disabled with `--no-poll` or `"poll": false` in
+shows open prompts (`PROMPTS OPEN`, read from `watcher.json` without polling Herdr or `claude
+agents`, preserving waited minutes and wrapping long targets on narrow panes, suppressing
+unverified `open_unread` entries into a separate unread note, hidden when armed with none open, and
+showing `Prompts open: no watcher armed` when missing/stale/dead; `--watcher PATH` overrides the
+file), unsettled messages (`MESSAGES`, foldable, vendor-filtered under `agy`/`claude`/`copilot` and
+shown under `all`/`you`/`live`, hidden when empty: pending, `queued (unread)`, and unacknowledged
+failed/unsure sends read strictly read-only via `herdr_workers.read_sends` from `sends/` and
+mailbox `acks/`/`orch/`), open decisions, Active rows grouped by state (with ages, PR status,
+dimmed stopped rows, clickable section folding, blue `#N` / `repo#N` / `org/repo#N` links resolving
+each row's repo from its `Repo` column and `LOCAL.md`'s `## Repos` table / `- GitHub organization:`
+ahead of worktree origin so fork checkouts keep their configured GitHub links, resolving bare `#N`
+relative to each row's repo — unlike `board.py` CLI commands below, where bare `#N` always means
+the default repo — `o` row inspection and `f` state/vendor filtering across
+`all`/`you`/`live`/`agy`/`claude`/`copilot`), and Watching; clicking any row (`PROMPTS OPEN`,
+`MESSAGES`, `WAITING ON YOU`, Active rows, or `WATCHING`) opens its full detail page with clickable
+links (`Esc`/`q`/`Enter` or clicking outside closes it); scrolls and reloads automatically when
+`BOARD.md`, `DONE.md`, `LOCAL.md`, `watcher.json`, `sends/`, mailbox `acks/`/`orch/`, or usage
+files change (prints once under `watch` or a pipe). Populate its optional `usage.json` footer (one
+account per line in aligned columns: % used and reset countdowns on `5h`, `wk`, and `mo` for
+Copilot; `LOW` at `>= 85%`) via `usage.py install` / `undo` (`README.md`); interactive mode refreshes
+stale Claude and Copilot accounts in the background via zero-spend `usage.py poll` (Claude
+`/usage`, Copilot `account.getQuota`; disabled with `--no-poll` or `"poll": false` in
 `usage-accounts.json`). What was seen: `TESTED.md`, Edit the board.
 
 Several repositories: `LOCAL.md` may hold a `## Repos` table (`| Name | Checkout | GitHub | Notes |`,
@@ -372,11 +457,11 @@ prints it. Without the table, refs and `gh` work as before.
   the PR merged, get the owner's word, and pass `--owner-agreed`. With `- Report list:` in
   `LOCAL.md`, it refuses while an entry names a file inside the worktree. For an `agy` or `copilot`
   row (or any row with un-superseded Herdr launch log, runtime state, or staged `.agy-kit` /
-  `.copilot-kit` files), it checks Herdr liveness even when the vendor switch is off: an unstarted
-  Herdr row passes once Herdr confirms `agent_not_found`, while running outside Herdr or missing a
-  valid launch record on a started/staged row refuses (relaunch, remove leftover staged/state files
-  after confirming stopped in Herdr, or pass `--force` to `done`); moving a stopped Herdr row to
-  Claude requires a fresh Claude `board.py launch` inside Herdr to clear the old Herdr state.
+  `.copilot-kit` files), it checks Herdr liveness even when the vendor switch is off: running
+  outside Herdr or missing a valid launch record fails closed (relaunch, remove leftover
+  staged/state files after confirming stopped in Herdr, or pass `--force` to `done`); moving a
+  stopped Herdr row to Claude requires a fresh Claude `board.py launch` inside Herdr to clear the
+  old Herdr state.
 
 ## Daemon log
 

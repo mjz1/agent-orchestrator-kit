@@ -425,6 +425,84 @@ if [[ ! -d "$STATE/.git" ]]; then
   git -C "$STATE" init -q
   echo "  started a local git repo in $STATE (never pushed)"
 fi
+# Keep bin/review's local usage log and lock untracked in the state folder's git repo
+# (serialized with bin/review's lock inside .git/, byte-preserving, bounded wait, atomic replace).
+STATE_GIT_COMMON="$(git -C "$STATE" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+if [[ -n "$STATE_GIT_COMMON" && -d "$STATE_GIT_COMMON" ]]; then
+  python3 -I -c '
+import errno, fcntl, os, stat, sys, time
+git_common = os.fsencode(sys.argv[1])
+lock_path = os.path.join(git_common, b"review-usage.lock")
+info_dir = os.path.join(git_common, b"info")
+excl_path = os.path.join(info_dir, b"exclude")
+wanted = (b"review-usage.jsonl", b".review-usage.jsonl.*")
+lfd = None
+try:
+    lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o644)
+    if not stat.S_ISREG(os.fstat(lfd).st_mode):
+        print("setup.sh: warning: %s is not a regular file; state git exclude not updated"
+              % lock_path.decode("utf-8", "replace"), file=sys.stderr)
+        sys.exit(0)
+    deadline = time.monotonic() + 1.0
+    while True:
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError as exc:
+            if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                raise
+            if time.monotonic() >= deadline:
+                print("setup.sh: warning: timed out waiting for %s; state git exclude not updated"
+                      % lock_path.decode("utf-8", "replace"), file=sys.stderr)
+                sys.exit(0)
+            time.sleep(0.02)
+    raw, mode = b"", 0o644
+    try:
+        st = os.lstat(excl_path)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            print("setup.sh: warning: %s is not a regular file; state git exclude not updated"
+                  % excl_path.decode("utf-8", "replace"), file=sys.stderr)
+            sys.exit(0)
+        mode = st.st_mode & 0o777
+        with open(excl_path, "rb") as fh:
+            raw = fh.read()
+    present = set(line.rstrip(b"\r").strip() for line in raw.split(b"\n"))
+    to_add = [e for e in wanted if e not in present]
+    if to_add:
+        os.makedirs(info_dir, exist_ok=True)
+        prefix = raw + (b"\n" if raw and not raw.endswith(b"\n") else b"")
+        out = prefix + b"\n".join(to_add) + b"\n"
+        tmp = os.path.join(info_dir, (".exclude.%d.%s.tmp" % (os.getpid(), os.urandom(6).hex())).encode("ascii"))
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+        try:
+            try:
+                view = memoryview(out)
+                while view:
+                    view = view[os.write(fd, view):]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, excl_path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+except OSError as exc:
+    print("setup.sh: warning: could not update state git exclude (%s)" % (exc.strerror or exc), file=sys.stderr)
+finally:
+    if lfd is not None:
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lfd)
+' "$STATE_GIT_COMMON"
+fi
 # Free-form workers append their reports to inbox/; those files stay out of the board's commits.
 if [[ ! -f "$STATE/.gitignore" ]]; then
   echo "inbox/" > "$STATE/.gitignore"

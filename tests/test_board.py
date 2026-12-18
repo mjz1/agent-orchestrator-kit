@@ -687,9 +687,11 @@ class TestLaunch(LaunchCase):
         started = [c for c in calls if c["args"][0] != "agents"]
         self.assertEqual(len(started), 1)  # no stop, no resume
         self.assertEqual(started[0]["cwd"], str(self.checkout))
+        expected_settings = str(self.root / "agy-state" / "claude-hooks" / "orc-7.json")
         self.assertEqual(started[0]["args"], ["--bg", "-n", "orc-7", "-w", "orc-7", "--model",
                                               "claude-haiku-5-5", "--effort", "low", "--permission-mode", "auto",
-                                              "--remote-control", "orc-7", "/keepwarm 8h"])
+                                              "--remote-control", "orc-7", "--settings", expected_settings,
+                                              "/keepwarm 8h"])
         self.assertIn(f"orc-7  {SID_T}  uds:{self.root}/socks/500.sock", r.stdout)
         self.assertNotIn("by its folder", r.stdout)
         self.assertIn(f"send it, by uds:{self.root}/socks/500.sock or else by the name orc-7:", r.stdout)
@@ -813,7 +815,9 @@ class TestLaunch(LaunchCase):
         self.assertEqual([c["args"][0] for c in calls], ["agents"])  # its checks only
         self.assertEqual(self.board(), before)
         self.assertIn(f"(cd {self.checkout} && ", r.stdout)
-        self.assertIn("--remote-control orc-7 '/keepwarm 8h')", r.stdout)
+        expected_settings = str(self.root / "agy-state" / "claude-hooks" / "orc-7.json")
+        self.assertIn(f"--remote-control orc-7 --settings {expected_settings} '/keepwarm 8h')", r.stdout)
+        self.assertFalse(pathlib.Path(expected_settings).exists())  # dry run stages no hook file
         self.assertIn("wait for 'keepwarm on for' in its transcript", r.stdout)
         self.assertNotIn("--resume", r.stdout)
         self.assertNotIn("stop", r.stdout)
@@ -838,7 +842,8 @@ class TestLaunch(LaunchCase):
         self.assertNotIn("/keepwarm", r.stdout)
         self.assertIn("the message went as the launch prompt", r.stdout)
         r, _ = self.launch("orc-7", "-w", "--dry-run", "--keepwarm")
-        self.assertIn("--remote-control orc-7 '/keepwarm 8h')", r.stdout)
+        expected_settings = str(self.root / "agy-state" / "claude-hooks" / "orc-7.json")
+        self.assertIn(f"--remote-control orc-7 --settings {expected_settings} '/keepwarm 8h')", r.stdout)
 
     def test_refusals_and_failures(self):
         r, calls = self.launch("orc-99", "-w", ok=False)
@@ -923,16 +928,17 @@ class TestLaunch(LaunchCase):
         (self.state / "LOCAL.md").write_text(local)
         git(self.state, "commit", "-qam", "strict mcp on")
         dry, _ = self.launch("orc-7", "-w", "--dry-run")
-        self.assertIn("--remote-control orc-7 --strict-mcp-config '/keepwarm 8h'", dry.stdout)
+        expected_settings = str(self.root / "agy-state" / "claude-hooks" / "orc-7.json")
+        self.assertIn(f"--remote-control orc-7 --strict-mcp-config --settings {expected_settings} '/keepwarm 8h'", dry.stdout)
         dry_no_kw, _ = self.launch("orc-7-2", "--in", str(self.jobdir), "--no-keepwarm", "--dry-run")
-        self.assertIn("--remote-control orc-7-2 --strict-mcp-config ", dry_no_kw.stdout)
+        self.assertIn("--remote-control orc-7-2 --strict-mcp-config --settings ", dry_no_kw.stdout)
         self.process(500, tasks=SID_T)
         _, calls = self.launch("orc-7", "-w")
         started = [c for c in calls if c["args"][0] != "agents"]
         self.assertEqual(started[0]["args"], ["--bg", "-n", "orc-7", "-w", "orc-7", "--model",
                                               "claude-opus-5-5", "--effort", "medium", "--permission-mode", "auto",
                                               "--remote-control", "orc-7", "--strict-mcp-config",
-                                              "/keepwarm 8h"])
+                                              "--settings", expected_settings, "/keepwarm 8h"])
 
 
 class TestLaunchVendorNames(LaunchCase):
@@ -3152,6 +3158,46 @@ class TestAccountSwitch(AccountCase):
         self.assertIn(f"- Claude config folder: `{self.a}`", self.local())
         self.assertIn(f"- Earlier Claude config folders: `{self.b}`\n", self.local())
         self.assertEqual(self.local().count("Earlier Claude config folders"), 1)
+
+    def test_run_board_closes_stdin_even_on_a_tty(self):
+        import pty
+        master, slave = pty.openpty()
+        saved = os.dup(0)
+        try:
+            os.write(master, b"y\n")
+            os.dup2(slave, 0)
+            r = self.switch(self.b, ok=False)
+        finally:
+            os.dup2(saved, 0)
+            os.close(saved)
+            os.close(slave)
+            os.close(master)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Not switched: not agreed", r.stdout + r.stderr)
+        self.assertIn(f"- Claude config folder: `{self.a}`", self.local())
+
+    def test_switch_under_c_locale_with_non_ascii_local(self):
+        # Under LC_ALL=C (Python 3.6), switching with a non-ASCII LOCAL.md must not crash after stopping workers.
+        local_p = self.state / "LOCAL.md"
+        local_p.write_text(local_p.read_text(encoding="utf-8") + "\n- Note: café — résumé\n", encoding="utf-8")
+        git(self.state, "commit", "-qam", "non-ascii local")
+        self.idle_worker()
+        cenv = {k: v for k, v in os.environ.items()
+                if not k.startswith(("LC_", "LANG", "PYTHONUTF8", "PYTHONIOENCODING", "ANTIGRAVITY_", "CLAUDE_CODE_"))}
+        cenv.update(self.env)
+        cenv.update(LC_ALL="C", LANG="C", PYTHONUTF8="0", PYTHONCOERCECLOCALE="0")
+        r = subprocess.run(
+            [sys.executable, str(KIT / "board.py"), "--board", str(self.state / "BOARD.md"),
+             "account", "switch", str(self.b), "--stop", "--yes"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, env=cenv,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
+        updated = local_p.read_text(encoding="utf-8")
+        self.assertIn("café — résumé", updated)
+        self.assertIn(f"- Claude config folder: `{self.b}`", updated)
+        self.assertIn(f"- Earlier Claude config folders: `{self.a}`", updated)
+        self.assertIn(f"\nCLAUDE_CONFIG_DIR={self.b}\n", (self.state / "account.env").read_text(encoding="utf-8"))
+        self.assertEqual(git(self.state, "status", "--porcelain"), "")
 
     def test_every_refusal_is_listed_and_nothing_changes(self):
         self.process(500, ID7, config=self.a)      # working

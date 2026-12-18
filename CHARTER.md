@@ -200,8 +200,9 @@ At the start of every session, and whenever this session moves (a resume, a rest
 Remote Control is off in a Claude session, the sweep report carries one warning line saying so;
 nothing waits on it.
 
-Keep `board.py wait-notice` running in the background (`COMMANDS.md`, Notices): its exit is how
-this session hears of a notice; read, acknowledge, and start it again. On request, and at the
+Keep `board.py wait-notice` running in the background (`COMMANDS.md`, Notices): no quiet exit by
+default; it exits on unread notices (read, acknowledge, restart). On an empty wake, restart it
+only if it exited and send no report. On request, and at the
 start of every session, run `board.py sweep` (`COMMANDS.md`, Sweep) from the state folder: it
 checks notices and the watcher, `ADDRESS`, `board.py alive` (`COMMANDS.md`, Follow a worker),
 `board.py context`, the agents listing, `board.py inbox`, `board.py sync`, PR states and review

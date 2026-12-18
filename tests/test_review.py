@@ -71,6 +71,8 @@ if sc.get("hardlink"):
 git = sorted(k for k in os.environ if k.startswith("GIT_"))
 copilot_env = {k.decode("utf-8", "replace"): v.decode("utf-8", "replace")
                for k, v in os.environb.items() if k.startswith(b"COPILOT_")}
+review_env = {k.decode("utf-8", "replace"): v.decode("utf-8", "replace")
+              for k, v in os.environb.items() if k in (b"BOARD_REVIEW_STATE", b"BOARD_REVIEW_ROW")}
 blocked = sorted(int(s) for s in signal.pthread_sigmask(signal.SIG_BLOCK, []))
 if sc.get("usage_file") is not None and "--usage-output-file" in args:
     u_path = args[args.index("--usage-output-file") + 1]
@@ -78,7 +80,7 @@ if sc.get("usage_file") is not None and "--usage-output-file" in args:
         json.dump(sc["usage_file"], fh, ensure_ascii=False)
 with open(record + ".tmp", "w", encoding="utf-8") as fh:
     json.dump({"argv": args, "cwd": os.getcwd(), "child": child, "git": git,
-               "copilot_env": copilot_env, "blocked": blocked}, fh, ensure_ascii=False)
+               "copilot_env": copilot_env, "review_env": review_env, "blocked": blocked}, fh, ensure_ascii=False)
 os.rename(record + ".tmp", record)
 time.sleep(sc.get("sleep", 0))
 out = sc["raw"] if "raw" in sc else json.dumps(sc["json"], ensure_ascii=False)
@@ -124,17 +126,21 @@ class ReviewCase(unittest.TestCase):
         self.env = dict(os.environ, BOARD_AGY=fake, BOARD_CLAUDE=fake, BOARD_COPILOT=fake)
         self.env.pop("BOARD_AGY_REVIEW_PROJECT", None)
         self.env.pop("BOARD_AGY_PROJECTS", None)
+        self.env.pop("BOARD_REVIEW_STATE", None)
+        self.env.pop("BOARD_REVIEW_ROW", None)
         self.out_dir = self.root / "run.review"
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def review(self, *extra, vendor="agy", folder=None, prompt=None, env=None):
+    def review(self, *extra, vendor="agy", folder=None, prompt=None, env=None, cwd=None, timeout=None):
         cmd = [sys.executable, str(REVIEW), "--vendor", vendor,
                "--folder", str(self.run_dir if folder is None else folder),
                "--prompt-file", str(prompt or self.prompt)] + list(extra)
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              env=env or self.env)
+                              env=env or self.env,
+                              cwd=str(self.fixtures if cwd is None else cwd),
+                              timeout=timeout)
         return proc.returncode, proc.stdout.decode("utf-8"), proc.stderr.decode("utf-8")
 
     def answer(self, data=None, raw=None, exit=0, stderr="", **extra):
@@ -1283,10 +1289,10 @@ class TestProjectAndTitle(ReviewCase):
         self.assertEqual(self.review("--project", "Clean Meta")[0], 0)
 
     def test_title_prepended_and_validated(self):
-        code, _, err = self.review("--title", "PR #12 (abc1234)")
+        code, _, err = self.review("--title", "PR #101 (1498d445)")
         self.assertEqual(code, 0, err)
         sent = self.recorded()["argv"][-1]
-        self.assertTrue(sent.startswith("PR #12 (abc1234)\n\nRead diff.patch"), sent)
+        self.assertTrue(sent.startswith("PR #101 (1498d445)\n\nRead diff.patch"), sent)
         # Invalid titles refused without starting the agent.
         for arg, frag in (("--title=", "is empty"), ("--title=   ", "is empty"), ("--title=a\nb", "one plain line"),
                           ("--title=a\r", "one plain line"), ("--title=-flag", "must not start"),
@@ -1413,6 +1419,8 @@ class TestCopilot(ReviewCase):
         env = dict(os.environ)
         env.pop("BOARD_COPILOT", None)
         env.pop("BOARD_AGY_REVIEW_PROJECT", None)
+        env.pop("BOARD_REVIEW_STATE", None)
+        env.pop("BOARD_REVIEW_ROW", None)
         env["PATH"] = str(stub_bin) + os.pathsep + env.get("PATH", "")
         env["COPILOT_ALLOW_ALL"] = "true"
         env["COPILOT_ASSISTED_APPROVAL"] = "true"
@@ -1803,6 +1811,503 @@ class TestCopilot(ReviewCase):
         self.assertEqual(sorted(os.listdir(str(self.out_dir))),
                          ["review_agy.json", "review_agy.md", "review_copilot.json",
                           "review_copilot.md"])
+
+
+class TestUsageLogging(ReviewCase):
+    """Persistent <state>/review-usage.jsonl logging across vendors, auto-discovery, and safety."""
+
+    def make_state(self, with_git=True):
+        state = self.fixtures / "state"
+        state.mkdir(exist_ok=True)
+        (state / "BOARD.md").write_text("# Board\n")
+        (state / "LOCAL.md").write_text("# Local\n")
+        if with_git and not (state / ".git").exists():
+            subprocess.run(["git", "init", "-q", str(state)], check=True)
+        return state
+
+    def read_lines(self, state):
+        path = state / "review-usage.jsonl"
+        self.assertTrue(path.is_file(), "review-usage.jsonl was not written")
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def test_claude_logs_tokens_cost_turns_and_excludes_in_state_git(self):
+        state = self.make_state(with_git=True)
+        data = {
+            "type": "result", "subtype": "success", "is_error": False,
+            "num_turns": 18, "total_cost_usd": 2.720098,
+            "usage": {
+                "input_tokens": 8, "output_tokens": 34160,
+                "cache_read_input_tokens": 59530, "cache_creation_input_tokens": 83858,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 83858},
+            },
+            "modelUsage": {
+                "claude-fable-5-2": {
+                    "inputTokens": 8, "outputTokens": 34160,
+                    "cacheReadInputTokens": 59530, "cacheCreationInputTokens": 83858,
+                    "cacheCreationEphemeral5mInputTokens": 0,
+                    "cacheCreationEphemeral1hInputTokens": 83858,
+                    "costUSD": 2.720098,
+                }
+            },
+            "result": "Looks good.\n\nVerdict: approve\n",
+        }
+        self.answer(data)
+        code, out, err = self.review(
+            "--model", "claude-fable-5-2", "--effort", "high",
+            "--state", str(state), "--row", "orc-deck-agy",
+            vendor="claude",
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        self.assertEqual(self.recorded()["review_env"], {})
+        [rec] = self.read_lines(state)
+        self.assertRegex(rec["date"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+        self.assertEqual(rec["row"], "orc-deck-agy")
+        self.assertEqual(rec["vendor"], "claude")
+        self.assertEqual(rec["model"], "claude-fable-5-2")
+        self.assertEqual(rec["effort"], "high")
+        self.assertEqual(rec["status"], "ok")
+        self.assertEqual(rec["verdict"], "approve")
+        self.assertEqual(rec["turns"], 18)
+        self.assertEqual(rec["input_tokens"], 8)
+        self.assertEqual(rec["output_tokens"], 34160)
+        self.assertEqual(rec["cache_read_tokens"], 59530)
+        self.assertEqual(rec["cache_creation_tokens"], 83858)
+        self.assertEqual(rec["cache_creation_5m_tokens"], 0)
+        self.assertEqual(rec["cache_creation_1h_tokens"], 83858)
+        self.assertAlmostEqual(rec["cost_usd"], 2.720098)
+        # Both log and lock are excluded in <state>/.git/info/exclude (git status stays clean).
+        excl = (state / ".git" / "info" / "exclude").read_text(encoding="utf-8").splitlines()
+        self.assertIn("review-usage.jsonl", excl)
+        self.assertIn(".review-usage.jsonl.*", excl)
+        st = subprocess.check_output(["git", "-C", str(state), "status", "--porcelain",
+                                      "--", "review-usage.jsonl", ".review-usage.jsonl.lock"],
+                                     universal_newlines=True)
+        self.assertEqual(st.strip(), "")
+
+    def test_claude_usage_extraction_multi_model_and_fallback_and_bad_values(self):
+        mod = load_review()
+        # Multi-model sums across modelUsage entries.
+        multi = mod.claude_usage_of({
+            "num_turns": 5,
+            "modelUsage": {
+                "claude-opus-5-5": {
+                    "inputTokens": 10, "outputTokens": 200, "cacheReadInputTokens": 1000,
+                    "cacheCreationInputTokens": 500, "costUSD": 0.12,
+                },
+                "claude-haiku-5-5": {
+                    "inputTokens": 5, "outputTokens": 50, "cacheReadInputTokens": 200,
+                    "cacheCreationInputTokens": 100, "costUSD": 0.01,
+                },
+            },
+        })
+        self.assertEqual(multi["turns"], 5)
+        self.assertEqual(multi["input_tokens"], 15)
+        self.assertEqual(multi["output_tokens"], 250)
+        self.assertEqual(multi["cache_read_tokens"], 1200)
+        self.assertEqual(multi["cache_creation_tokens"], 600)
+        self.assertAlmostEqual(multi["cost_usd"], 0.13)
+        self.assertNotIn("cache_creation_5m_tokens", multi)
+
+        # Fallback to top-level usage and rejection of bool/negative/NaN values.
+        fb = mod.claude_usage_of({
+            "num_turns": True,
+            "total_cost_usd": float("nan"),
+            "usage": {
+                "input_tokens": 12, "output_tokens": -3,
+                "cache_read_input_tokens": False, "cache_creation_input_tokens": 44,
+                "cache_creation": {"ephemeral_5m_input_tokens": 44, "ephemeral_1h_input_tokens": 0},
+            },
+        })
+        self.assertNotIn("turns", fb)
+        self.assertNotIn("cost_usd", fb)
+        self.assertEqual(fb["input_tokens"], 12)
+        self.assertNotIn("output_tokens", fb)
+        self.assertNotIn("cache_read_tokens", fb)
+        self.assertEqual(fb["cache_creation_tokens"], 44)
+        self.assertEqual(fb["cache_creation_5m_tokens"], 44)
+        self.assertEqual(fb["cache_creation_1h_tokens"], 0)
+
+    def test_copilot_and_agy_log_and_strip_env(self):
+        state = self.make_state(with_git=False)
+        env = dict(self.env, BOARD_REVIEW_STATE=str(state), BOARD_REVIEW_ROW="orc-42-agy")
+        # Copilot via --usage-output-file
+        events = [
+            {"type": "session.start", "data": {"sessionId": "s1"}},
+            {"type": "assistant.message", "data": {"content": "Verdict: approve", "toolRequests": []}},
+            {"type": "result", "exitCode": 0},
+        ]
+        self.answer(raw="\n".join(json.dumps(e) for e in events) + "\n",
+                    usage_file={"totalNanoAiu": 125000000})
+        code, _, err = self.review("--model", "gpt-6.3-astra", "--effort", "high", vendor="copilot", env=env)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.recorded()["review_env"], {})
+
+        # agy with usage dict
+        self.answer({"status": "SUCCESS", "response": "Verdict: request changes\n",
+                     "usage": {"input_tokens": 1200, "output_tokens": 300, "total_tokens": 1500}})
+        code, _, err = self.review(vendor="agy", env=env)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.recorded()["review_env"], {})
+
+        lines = self.read_lines(state)
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0]["vendor"], "copilot")
+        self.assertEqual(lines[0]["row"], "orc-42-agy")
+        self.assertEqual(lines[0]["model"], "gpt-6.3-astra")
+        self.assertEqual(lines[0]["effort"], "high")
+        self.assertEqual(lines[0]["context"], "long_context")
+        self.assertAlmostEqual(lines[0]["ai_credits"], 0.125)
+        self.assertEqual(lines[1]["vendor"], "agy")
+        self.assertEqual(lines[1]["verdict"], "request changes")
+        self.assertEqual(lines[1]["input_tokens"], 1200)
+        self.assertEqual(lines[1]["output_tokens"], 300)
+        self.assertEqual(lines[1]["total_tokens"], 1500)
+
+    def test_auto_discovery_from_worker_report_json_and_state_dir_and_claude_worktree(self):
+        state = self.make_state(with_git=False)
+        # 1. agy worker worktree (invoked from a nested subdirectory)
+        wt = self.fixtures / "wt_agy"
+        sub = wt / "nested" / "sub"
+        sub.mkdir(parents=True)
+        (wt / ".agy-kit").mkdir()
+        (wt / ".agy-kit" / "report.json").write_text(json.dumps({
+            "name": "orc-9-agy-2",
+            "inbox": str(wt / "INBOX_orc-9-agy.md"),
+            "address": str(state / "ADDRESS"),
+        }))
+        self.answer({"type": "result", "subtype": "success", "is_error": False,
+                     "num_turns": 3, "usage": {"input_tokens": 5, "output_tokens": 90},
+                     "result": "Verdict: approve"})
+        code, _, err = self.review(vendor="claude", cwd=sub)
+        self.assertEqual(code, 0, err)
+
+        # 2. Orchestrator running directly from state folder
+        self.answer({"status": "SUCCESS", "response": "Verdict: approve\n"})
+        code, _, err = self.review(vendor="agy", cwd=state)
+        self.assertEqual(code, 0, err)
+
+        # 3. Claude worker worktree (.claude/worktrees/<name>) with BOARD_REVIEW_STATE set
+        cwt = self.fixtures / "repo" / ".claude" / "worktrees" / "orc-77-cld"
+        cwt.mkdir(parents=True)
+        (cwt / ".git").write_text("gitdir: /nowhere\n")
+        self.answer({"type": "result", "subtype": "success", "is_error": False,
+                     "num_turns": 2, "usage": {"input_tokens": 4, "output_tokens": 20},
+                     "result": "Verdict: approve"})
+        code, _, err = self.review(vendor="claude", env=dict(self.env, BOARD_REVIEW_STATE=str(state)), cwd=cwt)
+        self.assertEqual(code, 0, err)
+
+        lines = self.read_lines(state)
+        self.assertEqual([r["row"] for r in lines],
+                         ["orc-9-agy", "orchestrator", "orc-77-cld"])
+
+    def test_failed_run_with_usage_logs_error_while_dry_run_and_pre_refusal_log_nothing(self):
+        state = self.make_state(with_git=False)
+        # Dry run writes nothing
+        code, _, err = self.review("--dry-run", "--state", str(state), "--row", "r1", vendor="claude")
+        self.assertEqual(code, 0, err)
+        self.assertFalse((state / "review-usage.jsonl").exists())
+
+        # Pre-run refusal (forbid match) writes nothing
+        forbid = self.fixtures / "forbid.txt"
+        forbid.write_text("hello\n")
+        self.assertRefused(self.review("--forbid-file", str(forbid), "--state", str(state), vendor="claude"),
+                           "matches forbidden pattern")
+        self.assertFalse((state / "review-usage.jsonl").exists())
+
+        # Post-run refusal (missing verdict) with Claude tokens logs status=error
+        self.answer({"type": "result", "subtype": "success", "is_error": False,
+                     "num_turns": 6, "total_cost_usd": 0.42,
+                     "usage": {"input_tokens": 10, "output_tokens": 500, "cache_read_input_tokens": 4000},
+                     "result": "No verdict line here."})
+        self.assertRefused(self.review("--state", str(state), "--row", "r1", vendor="claude"), "last non-empty line")
+        # Post-run refusal (non-zero exit) with Copilot --usage-output-file logs status=error
+        self.answer(raw="", exit=1, usage_file={"totalNanoAiu": 50000000})
+        self.assertRefused(self.review("--state", str(state), "--row", "r1", vendor="copilot"), "exited with 1")
+
+        lines = self.read_lines(state)
+        self.assertEqual(len(lines), 2)
+        self.assertEqual((lines[0]["vendor"], lines[0]["status"], lines[0]["verdict"], lines[0]["turns"]),
+                         ("claude", "error", None, 6))
+        self.assertAlmostEqual(lines[0]["cost_usd"], 0.42)
+        self.assertEqual((lines[1]["vendor"], lines[1]["status"], lines[1]["verdict"]),
+                         ("copilot", "error", None))
+        self.assertAlmostEqual(lines[1]["ai_credits"], 0.05)
+
+    def test_invalid_state_or_row_refused_and_write_failure_warns_without_failing_review(self):
+        # Explicit --state missing or symlink refuses before agent runs
+        self.assertRefused(self.review("--state", str(self.fixtures / "nope"), vendor="claude"),
+                           "--state")
+        target = self.make_state(with_git=False)
+        link = self.fixtures / "state_link"
+        os.symlink(str(target), str(link))
+        self.assertRefused(self.review("--state", str(link), vendor="claude"), "is a symlink")
+        self.assertRefused(self.review("--row", "bad\nrow", vendor="claude"), "--row")
+        self.assertFalse(self.record.exists())
+
+        # Symlinked review-usage.jsonl warns on stderr without failing the completed review
+        outside = self.fixtures / "outside.jsonl"
+        outside.write_text("")
+        os.symlink(str(outside), str(target / "review-usage.jsonl"))
+        self.answer({"type": "result", "subtype": "success", "is_error": False,
+                     "num_turns": 1, "usage": {"input_tokens": 2, "output_tokens": 5},
+                     "result": "Verdict: approve"})
+        code, out, err = self.review("--state", str(target), "--row", "r1", vendor="claude")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Verdict: approve", out)
+        self.assertIn("review: warning: could not log usage", err)
+        self.assertEqual(outside.read_text(), "")
+
+    def test_state_inside_run_or_output_folder_refused_and_auto_discovery_skips_it(self):
+        # Explicit --state equal to <D>, inside <D>, or inside <D>.review is refused before agent runs.
+        sub_in_d = self.run_dir / "nested_state"
+        sub_in_d.mkdir()
+        self.out_dir.mkdir()
+        for bad_state in (self.run_dir, sub_in_d, self.out_dir):
+            with self.subTest(bad_state=str(bad_state)):
+                self.assertRefused(self.review("--state", str(bad_state), vendor="claude"),
+                                   "must not be inside")
+        self.assertRefused(self.review(vendor="claude", env=dict(self.env, BOARD_REVIEW_STATE=str(self.run_dir))),
+                           "must not be inside")
+        self.assertFalse(self.record.exists())
+        sub_in_d.rmdir()
+
+        # Auto-discovery when cwd is <D> (holding BOARD.md + LOCAL.md) must NOT write into <D>.
+        (self.run_dir / "BOARD.md").write_text("# Board\n")
+        (self.run_dir / "LOCAL.md").write_text("# Local\n")
+        self.answer({"type": "result", "subtype": "success", "is_error": False,
+                     "num_turns": 1, "usage": {"input_tokens": 2, "output_tokens": 5},
+                     "result": "Verdict: approve"})
+        code, out, err = self.review(vendor="claude", cwd=self.run_dir)
+        self.assertEqual(code, 0, err)
+        self.assertFalse((self.run_dir / "review-usage.jsonl").exists())
+        self.assertFalse((self.run_dir / ".review-usage.jsonl.lock").exists())
+
+    def test_fifo_does_not_hang_and_failed_review_saves_raw_before_logging_warning(self):
+        state = self.make_state(with_git=False)
+        fifo = state / "review-usage.jsonl"
+        os.mkfifo(str(fifo))
+        # Success with FIFO at log path: returns within bounded timeout, warns, review succeeds.
+        self.answer({"type": "result", "subtype": "success", "is_error": False,
+                     "num_turns": 2, "usage": {"input_tokens": 3, "output_tokens": 7},
+                     "result": "Verdict: approve"})
+        code, out, err = self.review("--state", str(state), "--row", "r1", vendor="claude", timeout=10)
+        self.assertEqual(code, 0, err)
+        self.assertIn("Verdict: approve", out)
+        self.assertIn("review: warning: could not log usage", err)
+
+        # Post-run refusal with FIFO: raw output is saved, stderr still starts with REVIEW FAILED.
+        self.answer({"type": "result", "subtype": "success", "is_error": False,
+                     "num_turns": 2, "usage": {"input_tokens": 3, "output_tokens": 7},
+                     "result": "Missing verdict."})
+        code, out, err = self.review("--state", str(state), "--row", "r1", vendor="claude", timeout=10)
+        self.assertEqual(code, 2)
+        self.assertTrue(err.startswith("REVIEW FAILED: "), err)
+        self.assertIn("review: warning: could not log usage", err)
+        self.assertTrue((self.out_dir / "review_claude.raw.txt").is_file())
+
+        # FIFO at lock path also returns immediately with warning and never hangs.
+        state_lock_fifo = self.fixtures / "state_lock_fifo"
+        state_lock_fifo.mkdir()
+        os.mkfifo(str(state_lock_fifo / ".review-usage.jsonl.lock"))
+        self.answer({"type": "result", "subtype": "success", "is_error": False,
+                     "num_turns": 1, "usage": {"input_tokens": 1, "output_tokens": 2},
+                     "result": "Verdict: approve"})
+        code, out, err = self.review("--state", str(state_lock_fifo), "--row", "r1", vendor="claude", timeout=10)
+        self.assertEqual(code, 0, err)
+        self.assertIn("Verdict: approve", out)
+        self.assertIn("review: warning: could not log usage", err)
+
+    def test_git_exclude_preserves_non_utf8_bytes_and_aborts_when_exclude_unwritable(self):
+        state = self.make_state(with_git=True)
+        excl = state / ".git" / "info" / "exclude"
+        raw_pre = b"# raw bytes \xff\xfe\nkeep-last-line"
+        excl.write_bytes(raw_pre)
+        self.answer({"type": "result", "subtype": "success", "is_error": False,
+                     "num_turns": 1, "usage": {"input_tokens": 1, "output_tokens": 2},
+                     "result": "Verdict: approve"})
+        code, _, err = self.review("--state", str(state), "--row", "r1", vendor="claude")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        raw_post = excl.read_bytes()
+        self.assertTrue(raw_post.startswith(b"# raw bytes \xff\xfe\nkeep-last-line\n"), raw_post)
+        self.assertIn(b"\nreview-usage.jsonl\n", raw_post)
+        self.assertIn(b"\n.review-usage.jsonl.*\n", raw_post)
+
+        # Symlinked exclude refuses to create an unignored review-usage.jsonl AND leaves git status clean.
+        state2 = self.fixtures / "state_bad_excl"
+        state2.mkdir()
+        subprocess.run(["git", "init", "-q", str(state2)], check=True)
+        excl2 = state2 / ".git" / "info" / "exclude"
+        if excl2.exists():
+            excl2.unlink()
+        outside = self.fixtures / "outside_excl"
+        outside.write_text("")
+        os.symlink(str(outside), str(excl2))
+        code, out, err = self.review("--state", str(state2), "--row", "r1", vendor="claude")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Verdict: approve", out)
+        self.assertIn("review: warning: could not log usage", err)
+        self.assertFalse((state2 / "review-usage.jsonl").exists())
+        st2 = subprocess.check_output(["git", "-C", str(state2), "status", "--porcelain"], universal_newlines=True)
+        self.assertEqual(st2.strip(), "", st2)
+
+    def test_concurrent_appends_and_lock_timeout(self):
+        import concurrent.futures
+        import fcntl
+        mod = load_review()
+        state = self.make_state(with_git=True)
+
+        def write_one(i):
+            return mod.append_review_usage(str(state), {"idx": i, "vendor": "claude"})
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            errs = list(pool.map(write_one, range(6)))
+        self.assertEqual(errs, [None] * 6)
+        lines = self.read_lines(state)
+        self.assertEqual(sorted(r["idx"] for r in lines), list(range(6)))
+
+        # Held lock times out cleanly without hanging or raising.
+        lock_path = mod.review_usage_lock_path(str(state))
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with mock.patch.object(mod, "USAGE_LOCK_WAIT_SECONDS", 0.05):
+                err = mod.append_review_usage(str(state), {"idx": 99})
+            self.assertIsNotNone(err)
+            self.assertIn("timed out waiting for lock", err)
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    def test_board_md_row_matching_copilot_discovery_c_locale_and_deleted_cwd(self):
+        state = self.make_state(with_git=False)
+        checkout = self.fixtures / "repo_main"
+        other_repo = self.fixtures / "repo_other"
+        orch_dir = self.fixtures / "orch_seat"
+        ext_wt = self.fixtures / "external_wt"
+        rel_wt = checkout / ".claude" / "worktrees" / "orc-55-cld-2"
+        num_wt = checkout / ".claude" / "worktrees" / "orc-66-cld-2"
+        sub_rel = rel_wt / "pkg"
+        sub_ext = ext_wt / "sub"
+        for p in (other_repo, orch_dir, sub_rel, sub_ext, num_wt):
+            p.mkdir(parents=True)
+        (checkout / ".git").mkdir()
+        (rel_wt / ".git").write_text("gitdir: /nowhere\n")
+        (num_wt / ".git").write_text("gitdir: /nowhere\n")
+        (ext_wt / ".git").write_text("gitdir: /nowhere\n")
+        # Repos table has reordered headers and an empty first Checkout -> must fall back to
+        # `- Main checkout:`, NOT to repo 2! Also sets `- Orchestrator folder:`.
+        (state / "LOCAL.md").write_text(
+            f"# Local\n\n- Main checkout: `{checkout}`\n- Orchestrator folder: `{orch_dir}`\n\n"
+            "## Repos\n\n"
+            "| GitHub | Name | Checkout |\n|---|---|---|\n"
+            "| org/scope | scope | — |\n"
+            f"| org/other | other | `{other_repo}` |\n"
+        )
+        # Escaped pipe in Kind, branch backticks before worktree path, multi-word Session cell,
+        # and a main-checkout row that must NOT swallow linked worktrees.
+        (state / "BOARD.md").write_text(
+            "# Board\n\n## Active\n\n"
+            "| Session | Kind | Model / effort | Worktree / branch | State |\n"
+            "|---|---|---|---|---|\n"
+            f"| `orc-root` | a \\| b | opus | `{checkout}` | running |\n"
+            "| `orc-55-cld` (extra) | a \\| b | opus | `mybranch`; `.claude/worktrees/orc-55-cld-2` | running |\n"
+            "| `orc-66-cld` | issue | opus | `.claude/worktrees/orc-66-cld` | running |\n"
+            f"| `orc-ext-cld` | free | opus | `ext-br`; `{ext_wt}` | running |\n"
+        )
+        self.answer({"type": "result", "subtype": "success", "is_error": False,
+                     "num_turns": 1, "usage": {"input_tokens": 1, "output_tokens": 1},
+                     "result": "Verdict: approve"})
+        env = dict(self.env, BOARD_REVIEW_STATE=str(state))
+        # 1. Claude replacement worktree with escaped pipe + branch-before-path + multi-word session
+        code, _, err = self.review(vendor="claude", env=env, cwd=sub_rel)
+        self.assertEqual(code, 0, err)
+        # 2. Claude external --in worktree matches BOARD.md row
+        code, _, err = self.review(vendor="claude", env=env, cwd=sub_ext)
+        self.assertEqual(code, 0, err)
+        # 3. Numbered worktree orc-66-cld-2 whose row still names old worktree maps to canonical orc-66-cld,
+        #    and is NOT swallowed by orc-root's main-checkout path!
+        code, _, err = self.review(vendor="claude", env=env, cwd=num_wt)
+        self.assertEqual(code, 0, err)
+        # 4. Inherited BOARD_REVIEW_ROW=orchestrator inside a worker worktree is overridden by the worker row,
+        #    while explicit --row orchestrator still wins.
+        inh_env = dict(env, BOARD_REVIEW_ROW="orchestrator")
+        code, _, err = self.review(vendor="claude", env=inh_env, cwd=sub_rel)
+        self.assertEqual(code, 0, err)
+        code, _, err = self.review("--row", "orchestrator", vendor="claude", env=inh_env, cwd=sub_rel)
+        self.assertEqual(code, 0, err)
+        # 5. Claude orchestrator running from Orchestrator folder with BOARD_REVIEW_STATE only resolves orchestrator.
+        code, _, err = self.review(vendor="claude", env=env, cwd=orch_dir)
+        self.assertEqual(code, 0, err)
+        # 6. Copilot worker .copilot-kit/report.json auto-discovery
+        cop_wt = self.fixtures / "wt_cop"
+        (cop_wt / ".copilot-kit").mkdir(parents=True)
+        (cop_wt / ".copilot-kit" / "report.json").write_text(json.dumps({
+            "name": "orc-88-cop",
+            "inbox": str(cop_wt / "INBOX_orc-88-cop.md"),
+            "address": str(state / "ADDRESS"),
+            "vendor": "copilot",
+        }))
+        code, _, err = self.review(vendor="claude", cwd=cop_wt)
+        self.assertEqual(code, 0, err)
+
+        lines = self.read_lines(state)
+        self.assertEqual([r["row"] for r in lines], [
+            "orc-55-cld", "orc-ext-cld", "orc-66-cld",
+            "orc-55-cld", "orchestrator", "orchestrator",
+            "orc-88-cop",
+        ])
+
+        # 7. Unpaired Unicode surrogate in report.json does not crash discovery.
+        bad_wt = self.fixtures / "wt_surrogate"
+        (bad_wt / ".agy-kit").mkdir(parents=True)
+        (bad_wt / ".agy-kit" / "report.json").write_text(
+            '{"name": "bad\\ud800row", "address": "/tmp/\\ud800/ADDRESS"}\n', encoding="utf-8")
+        mod = load_review()
+        self.assertEqual(mod.discover_review_context(str(bad_wt)), (None, None))
+
+        # 8. C-locale non-ASCII report.json state path and model argument do not crash or turn into '?'.
+        non_ascii_state = os.path.join(os.fsencode(str(self.fixtures)), "état".encode("utf-8"))
+        os.makedirs(non_ascii_state)
+        with open(os.path.join(non_ascii_state, b"BOARD.md"), "wb") as fh:
+            fh.write(b"# Board\n")
+        wt_c = self.fixtures / "wt_c_locale"
+        (wt_c / ".agy-kit").mkdir(parents=True)
+        (wt_c / ".agy-kit" / "report.json").write_bytes(json.dumps({
+            "name": "orc-c",
+            "inbox": str(wt_c / "INBOX_orc-c.md"),
+            "address": (os.path.join(non_ascii_state, b"ADDRESS")).decode("utf-8"),
+        }, ensure_ascii=False).encode("utf-8"))
+        cenv = dict(self.env, LC_ALL="C", LANG="C")
+        cenv.pop("PYTHONIOENCODING", None)
+        cenv.pop("PYTHONUTF8", None)
+        self.answer({"type": "result", "subtype": "success", "is_error": False,
+                     "num_turns": 1, "usage": {"input_tokens": 1, "output_tokens": 2},
+                     "result": "Verdict: approve"})
+        code, _, err = self.review("--model", "claude-café".encode("utf-8"), vendor="claude", env=cenv, cwd=wt_c)
+        self.assertEqual(code, 0, err)
+        log_bytes = open(os.path.join(non_ascii_state, b"review-usage.jsonl"), "rb").read()
+        rec_c = json.loads(log_bytes.decode("utf-8").strip())
+        self.assertEqual(rec_c["model"], "claude-café")
+        self.assertEqual(rec_c["row"], "orc-c")
+
+        # 9. Deleted cwd: discover_review_context and main() do not crash when os.getcwd() raises OSError.
+        self.assertEqual(mod.discover_review_context(None), (None, None))
+        gone = self.fixtures / "gone_cwd"
+        gone.mkdir()
+        # Run a quick python snippet that chdirs into gone, removes it, and invokes bin/review with abs paths.
+        code_del = subprocess.run(
+            [sys.executable, "-c",
+             "import os, subprocess, sys\n"
+             "os.chdir(sys.argv[1]); os.rmdir(sys.argv[1])\n"
+             "r = subprocess.run(sys.argv[2:], stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n"
+             "sys.stdout.buffer.write(r.stdout); sys.stderr.buffer.write(r.stderr); sys.exit(r.returncode)\n",
+             str(gone), sys.executable, str(REVIEW), "--vendor", "claude",
+             "--folder", str(self.run_dir), "--prompt-file", str(self.prompt)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env, timeout=15,
+        )
+        self.assertEqual(code_del.returncode, 0, code_del.stderr.decode("utf-8", "replace"))
 
 
 if __name__ == "__main__":

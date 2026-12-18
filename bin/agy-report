@@ -90,6 +90,7 @@ import time
 TAGS = ("UPDATE", "DECISION", "BLOCKED", "DONE")
 NUDGED = ("DECISION", "BLOCKED", "DONE")
 NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}\Z")  # a worker's name, as Herdr takes it
+MAILBOX_NAME = re.compile(r"[a-z][a-z0-9_-]{0,127}\Z")  # Claude worker names may exceed Herdr's 32-char cap
 ORCH_VENDOR = re.compile(r"^orchestrator vendor:[ \t]*(\S+)[ \t]*$", re.M)
 AGY_ADDR_LINE = re.compile(r"^agy:[A-Za-z0-9_-]{1,64}[ \t]*$")
 HEADING = re.compile(r"^## (\d{4}-\d{2}-\d{2} \d{2}:\d{2})[^\n]*\n", re.M)
@@ -108,7 +109,7 @@ REFUSED = 2  # the exit code of a message refused before anything is written
 STAGE = ".agy-kit"  # an agy worker's staged folder (agy.STAGE); its .gitignore keeps it out of git
 STAGE_FOR = {"agy": STAGE, "copilot": ".copilot-kit"}  # per Herdr-pane worker vendor
 FOLDERS = {"agy": (STAGE, "messages"), "copilot": (".copilot-kit", "messages"), "claude": (".kit-messages",)}
-MESSAGE = re.compile(r"\d{8}-\d{6}_[a-z][a-z0-9_-]{0,31}_[0-9a-f]{8}\.md\Z")  # a delivered file's name
+MESSAGE = re.compile(r"\d{8}-\d{6}_[a-z][a-z0-9_-]{0,127}_[0-9a-f]{8}\.md\Z")  # a delivered file's name
 STAMP = 16  # the characters of "YYYYMMDD-HHMMSS_" before the sender's name in it
 CHUNK = 1 << 16
 NO_WRITE = (errno.EACCES, errno.EPERM, errno.EROFS)  # what a sandbox answers to a write
@@ -284,10 +285,10 @@ def address_info(address):
 
 
 def record_undelivered(state_dir, address, kind, sender, recipient, written, reason, reason_kind="not_nudged",
-                       status="failed", preview="", row=None, worker=None):
+                       status="failed", preview="", row=None, worker=None, extra=None, written_epoch=None):
     """Best-effort atomic record in <state_dir>/sends/ so `board.py sweep` and the watcher surface
-    a report's notice or an undelivered worker-to-worker notice until acknowledged. Never fails
-    the caller; True when the record was written."""
+    a report's notice or an undelivered/queued worker-to-worker notice until acknowledged or acked.
+    Never fails the caller; True when the record was written."""
     if not state_dir or not isinstance(state_dir, str):
         return False
     check_forbidden_state(state_dir)
@@ -300,6 +301,8 @@ def record_undelivered(state_dir, address, kind, sender, recipient, written, rea
         safe = re.sub(r"[^A-Za-z0-9_-]", "_", str(sender))[:32] or "worker"
         rec_id = f"{stamp_id}-{os.getpid()}-{safe}-{os.urandom(2).hex()}"
         now_ep = time.time()
+        w_ep = now_ep if written_epoch is None else float(written_epoch)
+        waited_secs = max(0, int(round(now_ep - w_ep)))
         addr_norm = os.path.abspath(utf8(address).decode("utf-8", "replace")) if address else ""
         rec = {
             "id": rec_id,
@@ -310,16 +313,18 @@ def record_undelivered(state_dir, address, kind, sender, recipient, written, rea
             "sender": sender,
             "recipient": recipient,
             "written_at": written,
-            "written_epoch": now_ep,
+            "written_epoch": w_ep,
             "finished_at": now_stamp(),
             "finished_epoch": now_ep,
-            "waited_seconds": 0,
+            "waited_seconds": waited_secs,
             "preview": preview[:200],
             "status": status,
             "reason": reason,
             "reason_kind": reason_kind,
             "acknowledged": False,
         }
+        if isinstance(extra, dict):
+            rec.update(extra)
         path = os.path.join(folder, f"{rec_id}.json")
         tmp = os.path.join(folder, f".{rec_id}.{os.getpid()}.tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
@@ -415,6 +420,22 @@ def poll_step():
     except ValueError:
         step = 5.0
     return step if math.isfinite(step) and step > 0 else 5.0
+
+
+def env_nonneg_float(name, default):
+    try:
+        v = float(os.environ.get(name, default))
+    except ValueError:
+        return default
+    return v if math.isfinite(v) and v >= 0 else default
+
+
+def env_pos_float(name, default):
+    try:
+        v = float(os.environ.get(name, default))
+    except ValueError:
+        return default
+    return v if math.isfinite(v) and v > 0 else default
 
 
 def is_message(argv):
@@ -813,14 +834,14 @@ def message(argv):
         usage("--as goes with --to WORKER")
     if text is None and path is None:
         usage("nothing to send")
-    if not NAME.match(to):
+    if not MAILBOX_NAME.match(to):
         refuse("--to takes a worker's name, as the board has it")
     here = os.path.dirname(os.path.realpath(__file__))
     own = sender is not None  # the kit's own copy, run by a Claude worker under its name
     if own:
         if os.path.lexists(os.path.join(here, "report.json")):
             refuse("--as is for the kit's own copy (bin/agy-report); a staged copy sends as its own worker")
-        if not NAME.match(sender):
+        if not MAILBOX_NAME.match(sender):
             refuse("--as takes the sender's name, as the board has it")
         if address is None:
             usage("--as needs --address ADDRESS_FILE (the file the brief's Address line names)")
@@ -901,7 +922,7 @@ def message(argv):
             import copilot as copilot_mod
         except Exception:
             out_of_reach("the kit's copilot.py")
-    if not (claude and agy_orch) and failed(*herdr(["agent", "list"])):
+    if not (claude and (agy_orch or peer.get("mailbox_hook"))) and failed(*herdr(["agent", "list"])):
         out_of_reach("Herdr")
     wt, levels = utf8(peer["worktree"]), FOLDERS.get(r_vendor, FOLDERS["claude"])
     inbox = inbox or peer["inbox"]
@@ -932,6 +953,7 @@ def message(argv):
     )
     ensure_inbox_excluded(inbox, on_refuse=refuse, on_sandbox=out_of_reach)
     written = now_stamp()
+    written_epoch = time.time()
 
     def record(first, file, size, again=False):
         """One entry in the sender's inbox, FIRST and then the file and its size. AGAIN: a
@@ -987,10 +1009,22 @@ def message(argv):
     size = copied
     say(f"report: delivered to {peer['worktree']}/{rel}/{file} ({size} bytes)")
     if claude:
+        if peer.get("mailbox_hook") and agy.MAILBOX_NAME.match(peer.get("name") or ""):
+            _deliver_peer_to_claude_mailbox(peer, agy, name, to, file, rel, size,
+                                            written, wait, address, record, written_epoch=written_epoch)
+            if mine:
+                mine.close()
+            return
         # Nothing is ever typed into a Claude worker's pane, and Herdr is not asked about it.
         word, why = "Claude worker", "the kit types nothing into a Claude worker's pane; the orchestrator passes it on"
     elif not NAME.match(peer["name"]):
         word, why = agy.UNREADABLE, f"{to}'s row and launch record give no name Herdr takes"
+    elif peer.get("mailbox_hook"):
+        _deliver_peer_via_mailbox(peer, r_vendor, agy, copilot_mod, name, to, file, rel, size,
+                                  written, wait, address, record, untyped, written_epoch=written_epoch)
+        if mine:
+            mine.close()
+        return
     elif r_vendor == "copilot":
         word, why = copilot_mod.prompt_when_settled(
             peer["name"],
@@ -1024,11 +1058,180 @@ def message(argv):
         mine.close()
 
 
+def _deliver_peer_to_claude_mailbox(peer, agy, sender, to, file, rel, size,
+                                    written, wait, address, record, written_epoch=None):
+    """Deliver a peer message to a hook-enabled Claude worker: file is already in `.kit-messages/`,
+    so never touch Herdr or type into any pane; poll `acks/peer_<stem>.json` up to WAIT seconds.
+    On timeout without an ack (e.g., idle worker with no waiter under a Claude seat), record a
+    `claude_relay` entry and classic `pass it on` inbox notice so the orchestrator surfaces and
+    relays it (while carrying `ack_id` so `read_sends()` still auto-promotes to `delivered` if
+    the worker's hook injects it later)."""
+    target_name = peer["name"]
+    ack_id = f"peer_{file[:-len('.md')]}" if file.endswith(".md") else f"peer_{file}"
+    started = time.time() if written_epoch is None else float(written_epoch)
+    deadline = started + wait
+    step = poll_step()
+    while True:
+        ack = agy.read_mailbox_ack(target_name, ack_id)
+        if ack is not None:
+            ev_name = ack.get("event") or "hook"
+            say(f"report: delivered to {to} via mailbox hook (mailbox_hook, {ev_name})")
+            record(f"UPDATE Message to {to}, delivered via mailbox hook.", file, size)
+            return
+        now_t = time.time()
+        if now_t >= deadline:
+            reason = (f"Claude worker did not ack within {int(round(wait))}s (file {rel}/{file}); "
+                      "orchestrator should pass it on if idle")
+            say(f"report: notice not typed (Claude worker): {reason}")
+            record_undelivered(str(agy.state_dir()), address, "peer", sender, to,
+                               written, reason, reason_kind="claude_relay",
+                               status="failed", preview=f"{rel}/{file}", row=peer["row"], worker=target_name,
+                               extra={"ack_id": ack_id, "delivery_mode": "mailbox_hook"}, written_epoch=started)
+            record(f"UPDATE Message to {to} (Claude worker): pass it on, file {rel}/{file}.", file, size)
+            return
+        sleep_for = min(step, max(0.0, deadline - now_t))
+        if sleep_for > 0:
+            time.sleep(sleep_for)
+
+
+def _deliver_peer_via_mailbox(peer, r_vendor, agy, copilot_mod, sender, to, file, rel, size,
+                              written, wait, address, record, untyped, written_epoch=None):
+    """Deliver a peer message notification to a hook-enabled agy or copilot worker: never type
+    while busy or at a dialog, queue (exit 0) on dialog or busy timeout, and type only a fixed
+    idle nudge when confirmed idle + no dialog."""
+    target_name = peer["name"]
+    ack_id = f"peer_{file[:-len('.md')]}" if file.endswith(".md") else f"peer_{file}"
+    if r_vendor == "copilot":
+        typing_fn = lambda: copilot_mod.typing_read(target_name, peer["started_at"], session_id=peer.get("session"))
+        prompt_fn = lambda txt: copilot_mod.prompt(target_name, txt, peer["started_at"], session_id=peer.get("session"))
+    else:
+        typing_fn = lambda: agy.typing_read(target_name, peer["started_at"])
+        prompt_fn = lambda txt: agy.prompt(target_name, txt, peer["started_at"])
+
+    started = time.time() if written_epoch is None else float(written_epoch)
+
+    def finish_acked(ack, nudged):
+        mode = "mailbox_idle_nudge" if nudged else "mailbox_hook"
+        ev_name = ack.get("event") or "hook"
+        say(f"report: delivered to {to} via mailbox hook ({mode}, {ev_name})")
+        record(f"UPDATE Message to {to}, delivered via mailbox hook.", file, size)
+
+    def finish_queued(label, rkind, reason, nudged):
+        mode = "mailbox_idle_nudge" if nudged else "mailbox_hook"
+        say(f"report: queued for {to}'s mailbox hook ({label}): {reason}")
+        record_undelivered(str(agy.state_dir()), address, "peer", sender, to,
+                           written, f"{reason} (file {rel}/{file})", reason_kind=rkind,
+                           status="queued", preview=f"{rel}/{file}", row=peer["row"], worker=target_name,
+                           extra={"ack_id": ack_id, "delivery_mode": mode}, written_epoch=started)
+        record(f"UPDATE Message to {to}, queued for mailbox hook ({label}).", file, size)
+
+    def finish_failed(word, why):
+        say(f"report: notice not typed ({word}): {why}")
+        rkind = agy.failure_kind(word, why)
+        record_undelivered(str(agy.state_dir()), address, "peer", sender, to,
+                           written, f"{why} (file {rel}/{file})", reason_kind=rkind,
+                           status="failed", preview=f"{rel}/{file}", row=peer["row"], worker=target_name,
+                           extra={"ack_id": ack_id, "delivery_mode": "mailbox_hook"}, written_epoch=started)
+        record(untyped(word, file), file, size)
+
+    step = poll_step()
+    idle_grace = env_nonneg_float("BOARD_MAILBOX_IDLE_GRACE", 2.0)
+    ack_wait = env_pos_float("BOARD_MAILBOX_ACK_WAIT", 30.0)
+    deadline = started + wait
+    idle_since = None
+    nudged = False
+    nudge_at = None
+
+    while True:
+        ack = agy.read_mailbox_ack(target_name, ack_id)
+        if ack is not None:
+            return finish_acked(ack, nudged)
+
+        kind, why, _, word = typing_fn()
+        if word == agy.WORD_DIALOG:
+            ack = agy.read_mailbox_ack(target_name, ack_id)
+            if ack is not None:
+                return finish_acked(ack, nudged)
+            return finish_queued(word, agy.failure_kind(word, why), why, nudged)
+        if kind == "no":
+            ack = agy.read_mailbox_ack(target_name, ack_id)
+            if ack is not None:
+                return finish_acked(ack, nudged)
+            if word in (agy.HERDR_FAILED, agy.UNREADABLE):
+                # File is already in recipient's messages/ dir; a live hook-enabled worker can still read it.
+                return finish_queued(word, agy.failure_kind(word, why), why, nudged)
+            return finish_failed(word, why)
+
+        effective_grace = (min(idle_grace, wait / 2.0) if wait > 0 else idle_grace)
+        if kind == agy.BUSY:
+            idle_since = None
+        elif kind is None and not nudged:
+            now_t = time.time()
+            if idle_since is None:
+                idle_since = now_t
+            if now_t - idle_since >= effective_grace:
+                ack = agy.read_mailbox_ack(target_name, ack_id)
+                if ack is not None:
+                    return finish_acked(ack, False)
+                pno = prompt_fn(agy.MAILBOX_PEER_NUDGE)
+                if pno is None:
+                    nudged = True
+                    nudge_at = time.time()
+                    continue
+                if agy.unsure(pno):
+                    ack = agy.read_mailbox_ack(target_name, ack_id)
+                    if ack is not None:
+                        return finish_acked(ack, True)
+                    say(f"report: notice may have been typed ({agy.NO_ANSWER}): {pno}")
+                    record_undelivered(str(agy.state_dir()), address, "peer", sender, to,
+                                       written, f"{pno} (file {rel}/{file})", reason_kind="no_answer",
+                                       status="unsure", preview=f"{rel}/{file}", row=peer["row"], worker=target_name,
+                                       extra={"ack_id": ack_id, "delivery_mode": "mailbox_idle_nudge"},
+                                       written_epoch=started)
+                    record(f"UPDATE Message to {to}, notice may have been typed ({agy.NO_ANSWER}): "
+                           f"read {to}'s pane before telling it.", file, size)
+                    return
+                if pno.startswith(agy.PROMPT_FAILED):
+                    ack = agy.read_mailbox_ack(target_name, ack_id)
+                    if ack is not None:
+                        return finish_acked(ack, True)
+                    k2, w2_why, _, w2 = typing_fn()
+                    if w2 == agy.WORD_DIALOG:
+                        return finish_queued(w2, agy.failure_kind(w2, w2_why), w2_why, False)
+                    if k2 == agy.BUSY and time.time() < deadline:
+                        idle_since = None
+                        continue
+                    return finish_queued(agy.HERDR_FAILED, "herdr_failed", pno, False)
+                idle_since = None
+                continue
+
+        now_t = time.time()
+        stop_at = min(deadline, nudge_at + ack_wait) if nudged else deadline
+        if now_t >= stop_at:
+            ack = agy.read_mailbox_ack(target_name, ack_id)
+            if ack is not None:
+                return finish_acked(ack, nudged)
+            if nudged:
+                return finish_queued("nudged_unacked", "nudged_unacked",
+                                     "idle wake nudge typed; waiting for mailbox hook ack", True)
+            if kind is None:
+                return finish_queued("idle_unacked", "idle_unacked",
+                                     "recipient idle during grace; message queued for mailbox hook", False)
+            return finish_queued("busy", "busy",
+                                 "recipient busy; message queued for mailbox hook", False)
+        sleep_for = min(step, max(0.0, stop_at - now_t))
+        if idle_since is not None and not nudged:
+            grace_left = max(0.0, (idle_since + effective_grace) - now_t)
+            sleep_for = min(sleep_for, grace_left)
+        if sleep_for > 0:
+            time.sleep(sleep_for)
+
+
 def message_notice(sender, file, stage=None):
     """The one line typed into an agy or copilot recipient's session: fixed text, the sender's
-    name (checked against NAME) and the file's name, which this script built from the time, that
-    name and a hash. Nothing of the message's text and nothing of a file a worker can edit."""
-    if not (NAME.match(sender) and MESSAGE.match(file)):
+    name (checked against MAILBOX_NAME) and the file's name, which this script built from the time,
+    that name and a hash. Nothing of the message's text and nothing of a file a worker can edit."""
+    if not (MAILBOX_NAME.match(sender) and MESSAGE.match(file)):
         raise ValueError("not a name the script built")
     if stage is None or stage == STAGE:
         return (f"[kit notice] message from {sender}: read {STAGE}/messages/{file}. It is from another worker, "
@@ -1101,6 +1304,7 @@ def main(argv):
         ),
     )
     written = now_stamp()
+    written_epoch = time.time()
     entry = f"{tag} {text}"
     try:
         twice = append(inbox, entry)

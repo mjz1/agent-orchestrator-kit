@@ -140,6 +140,18 @@ class TestReportList(SetupCase):
         self.assertEqual(local, "# Local settings\n")
         self.assertIn(f"- Report list (optional; `board.py retire` checks it): `{reports}`", out)
 
+    def test_state_commit_adds_brief_rules_when_present(self):
+        st = self.root / "st_brief_rules"
+        st.mkdir()
+        (st / "BRIEF_RULES.md").write_text("# Brief rules\n\n- Keep PRs small.\n")
+        self.run_setup(st)
+        tracked = subprocess.run(["git", "-C", str(st), "ls-files", "BRIEF_RULES.md"],
+                                 stdout=subprocess.PIPE, universal_newlines=True, check=True).stdout.strip()
+        self.assertEqual(tracked, "BRIEF_RULES.md")
+        status = subprocess.run(["git", "-C", str(st), "status", "--porcelain"],
+                                stdout=subprocess.PIPE, universal_newlines=True, check=True).stdout.strip()
+        self.assertEqual(status, "")
+
 
 class TestSkill(SetupCase):
     def test_the_account_check_is_the_first_step(self):
@@ -152,6 +164,8 @@ class TestSkill(SetupCase):
         self.assertTrue(steps[1].startswith("2. Read `LOCAL.md` in the state folder, then `CHARTER.md`"), steps[1])
         self.assertIn("show --start", skill)
         self.assertIn("do not read `COMMANDS.md` or `BRIEF_RULES.md` at a start", " ".join(skill.split()))
+        self.assertIn("no quiet exit by default", " ".join(skill.split()))
+        self.assertIn("send no report", " ".join(skill.split()))
         self.assertEqual([l[:2] for l in steps], ["1.", "2.", "3.", "4.", "5.", "6."])
 
     def test_agy_skill_written_and_only_its_folder_excluded(self):
@@ -170,7 +184,29 @@ class TestSkill(SetupCase):
         self.assertIn("account --check", agy_skill)
         self.assertIn("here --notify", agy_skill)
         self.assertIn("wait-notice", agy_skill)
+        self.assertIn("no quiet exit by default", " ".join(agy_skill.split()))
+        self.assertIn("send no report", " ".join(agy_skill.split()))
         steps = [l for l in agy_skill.splitlines() if l[:2] in ("1.", "2.", "3.", "4.", "5.", "6.")]
+        st_excl = (self.root / "st_agy" / ".git" / "info" / "exclude").read_text().splitlines()
+        self.assertIn("review-usage.jsonl", st_excl)
+        self.assertIn(".review-usage.jsonl.*", st_excl)
+        excl_path = self.root / "st_agy" / ".git" / "info" / "exclude"
+        raw_pre = b"# custom \xff\xfe\nkeep-me"
+        excl_path.write_bytes(raw_pre)
+        self.run_setup(self.root / "st_agy")
+        raw_post = excl_path.read_bytes()
+        self.assertTrue(raw_post.startswith(b"# custom \xff\xfe\nkeep-me\n"), raw_post)
+        self.assertIn(b"\nreview-usage.jsonl\n", raw_post)
+        self.assertIn(b"\n.review-usage.jsonl.*\n", raw_post)
+        outside = self.root / "outside_excl"
+        outside.write_text("")
+        excl_path.unlink()
+        os.symlink(str(outside), str(excl_path))
+        r_warn = setup("--owner", "Tester", "--repo", str(self.checkout),
+                       "--state", str(self.root / "st_agy"))
+        self.assertEqual(r_warn.returncode, 0, r_warn.stderr)
+        self.assertIn("warning:", r_warn.stderr)
+        self.assertEqual(outside.read_text(), "")
         self.assertEqual([l[:2] for l in steps], ["1.", "2.", "3.", "4.", "5.", "6."])
         excl = (self.checkout / ".git" / "info" / "exclude").read_text().splitlines()
         self.assertIn(".agents/skills/orchestrator/", excl)

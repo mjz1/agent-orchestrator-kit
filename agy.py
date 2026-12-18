@@ -8,8 +8,9 @@ attaches by opening the pane. Everything here is off until the owner's LOCAL.md 
 `stop` refuse, read-only verbs print for such a row what the kit printed before agy workers
 existed, and only destructive row/worktree teardown (`retire`, `done`, or a replacement Claude
 `launch` clearing an old launch record) asks Herdr to verify the worker is stopped first. A worker
-still running when the line is removed is stopped in its pane (`/exit`), or with `board.py stop`
-after the line is put back.
+still running
+when the line is removed is stopped in its pane (`/exit`), or with `board.py stop` after the
+line is put back.
 
 What the settings hold (`settings`), each tested by hand on agy 1.5.26 (TESTED.md, Workers in `agy`):
 - trustedWorkspaces: the worktree's real path. agy trusts an exact launch path only; given
@@ -146,13 +147,20 @@ from herdr_workers import (  # noqa: E402, F401
     ESC_UNSURE,
     HERDR_FAILED,
     LINE_SEPS,
+    MAILBOX_IDLE_NUDGE,
+    MAILBOX_NAME,
+    MAILBOX_PEER_NUDGE,
+    MAX_CLAUDE_WAKE_ARG_BYTES,
+    MAX_MAILBOX_JSON_BYTES,
     NAME,
     NO_ANSWER,
+    ORCHESTRATOR,
     PANE_ID,
     PID_STAMP,
     PROMPT_FAILED,
     RECORD,
     SESSION_ID,
+    RESERVED_STATE_NAMES,
     SETTLED,
     STALE,
     STOPPED,
@@ -163,23 +171,50 @@ from herdr_workers import (  # noqa: E402, F401
     WORD_DIALOG,
     _argv_is_agy,
     _argv_is_claude,
+    _fs_path,
     _norm_path,
+    _read_regular_json,
     _safe_send_id,
     ack_sends,
+    acks_dir,
+    claude_has_mailbox_hook,
+    claude_hooks_root,
+    claude_meta_path,
+    claude_settings_path,
+    clear_claude_pending_ups,
+    deliver_mailbox_message,
+    ensure_claude_hooks,
     error_code,
     esc_unsure,
     failure,
     failure_kind,
+    forget_claude_hooks,
+    forget_claude_meta,
     forget_inbox_seen,
+    forget_mailbox,
     forget_ready,
     forget_sends,
     format_duration,
     git_common_dir,
     herdr,
     inbox_seen_path,
+    is_reserved_record_name,
+    live_worker_reservations,
     locale_refusal,
+    mailbox_dir,
+    mailbox_lock_path,
+    mailbox_message_pending,
+    mailbox_read_dir,
+    mailbox_seen_path,
+    mailbox_seen_peer_dir,
+    migrate_inbox_inodes,
     new_send_id,
+    normalize_utf8_text,
     number,
+    open_claude_send_lock,
+    open_claude_session_lock,
+    open_launch_lock,
+    orch_dir,
     panes_for_session,
     proc_alive,
     proc_ancestors,
@@ -188,15 +223,23 @@ from herdr_workers import (  # noqa: E402, F401
     proc_start_time,
     proc_stat,
     put,
+    read_claude_meta,
     read_inbox_inodes,
     read_inbox_seen,
+    read_inbox_state,
     read_json,
+    read_mailbox_ack,
     read_sends,
     ready_left,
     ready_path,
     record_path,
     record_problem,
+    release_worker_reservation,
+    remove_mailbox_message,
     rename_prompt,
+    reserve_worker_name,
+    restore_claude_dropped_wake,
+    seed_seen_peer,
     send_record_path,
     sends_dir,
     stamp_header,
@@ -205,6 +248,8 @@ from herdr_workers import (  # noqa: E402, F401
     status_path,
     unread,
     unsure,
+    update_inbox_seen,
+    write_claude_meta,
     write_inbox_seen,
     write_json,
     write_send,
@@ -226,7 +271,6 @@ REMOTE_SWITCH = "agy remote control"  # the LOCAL.md line that starts workers wi
 PROJECT_KEY = "agy project"  # optional LOCAL.md line naming the agy project for workers
 REVIEW_PROJECT_KEY = "agy review project"  # optional LOCAL.md line naming the agy project for reviews
 REVIEW_PROJECT_ENV = "BOARD_AGY_REVIEW_PROJECT"  # exported in the worker shell for bin/review --vendor agy
-ORCHESTRATOR = "orchestrator"  # launch record and status file name for an agy orchestrator
 ORCHESTRATOR_VENDOR_KEY = "Orchestrator vendor"  # optional LOCAL.md line: claude (default) or agy
 ORCHESTRATOR_AGY_MODEL_KEY = "Orchestrator agy model"
 ORCHESTRATOR_AGY_EFFORT_KEY = "Orchestrator agy effort"
@@ -656,6 +700,146 @@ def resolve_project(spec, for_review=False):
         if why:
             raise ValueError(f"agy review project {spec!r} (id {pid}) cannot be used for reviews: {why}")
     return pid, pname
+
+
+def hooks_dir(name):
+    """Worker-scoped agy hooks directory outside the worktree (sibling to mailbox/):
+    `<state_dir>/agy-hooks/<name>`."""
+    if not isinstance(name, str) or not NAME.match(name):
+        raise ValueError(f"invalid worker name for agy hooks: {name!r}")
+    return state_dir() / "agy-hooks" / name
+
+
+def ensure_hooks(name, kit, wt=None):
+    """Stage `<state_dir>/agy-hooks/<name>/.agents/hooks.json` pointing `PreInvocation` and
+    `Stop` at `<kit>/bin/kit-mailbox-hook`. Passed to `agy` via `--add-dir` (outside the
+    worktree and sibling to `mailbox/`). Refuses symlinks at any level. Returns the hooks
+    directory Path."""
+    hdir = hooks_dir(name)
+    root_b = os.fsencode(str(hdir.parent))
+    hdir_b = os.fsencode(str(hdir))
+    agents_b = os.path.join(hdir_b, b".agents")
+    for folder_b, label in ((root_b, hdir.parent), (hdir_b, hdir), (agents_b, hdir / ".agents")):
+        if os.path.islink(folder_b):
+            raise OSError(f"{label} is a symlink: refusing to stage agy mailbox hooks")
+        os.makedirs(folder_b, exist_ok=True)
+        if os.path.islink(folder_b) or not os.path.isdir(folder_b):
+            raise OSError(f"{label} is not a real directory")
+
+    hook_script = os.path.abspath(os.path.join(str(kit), "bin", "kit-mailbox-hook"))
+    py = sys.executable or "python3"
+    parts = [hook_script, "--vendor", "agy", "--worker", name, "--state", str(state_dir()), "--python", py]
+    if wt:
+        parts += ["--peer", os.path.abspath(os.path.join(str(wt), STAGE, "messages"))]
+    cmd = " ".join(shlex.quote(p) for p in parts)
+
+    hooks = {
+        "kit-mailbox": {
+            "PreInvocation": [
+                {
+                    "type": "command",
+                    "command": cmd,
+                    "timeout": 10,
+                }
+            ],
+            "Stop": [
+                {
+                    "type": "command",
+                    "command": cmd,
+                    "timeout": 10,
+                }
+            ],
+        }
+    }
+    put(agents_b, b"hooks.json", (json.dumps(hooks, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    return hdir
+
+
+def forget_hooks(name):
+    """Remove the files staged by ensure_hooks(NAME) without recursive deletion of unknown
+    paths or following symlinks. Returns paths that could not be removed."""
+    if not isinstance(name, str) or not NAME.match(name):
+        return []
+    hdir = hooks_dir(name)
+    if os.path.islink(str(hdir.parent)) or os.path.islink(str(hdir)):
+        return []
+    kept = []
+    hj = hdir / ".agents" / "hooks.json"
+    if not os.path.islink(str(hdir / ".agents")):
+        try:
+            os.unlink(str(hj))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            kept.append(hj)
+    for folder in (hdir / ".agents", hdir, hdir.parent):
+        if os.path.islink(str(folder)):
+            continue
+        try:
+            os.rmdir(str(folder))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+    return kept
+
+
+def with_add_dir(args, directory, replace_dir=None):
+    """ARGS (a launch's agy arguments) with `--add-dir DIRECTORY` ensured (inserted before
+    `--conversation` or `--` when absent). Walks VALUE_FLAGS so flag values are untouched.
+    When REPLACE_DIR is given and differs from DIRECTORY, removes `--add-dir REPLACE_DIR`."""
+    directory = str(directory)
+    replace_dir = str(replace_dir) if replace_dir and str(replace_dir) != directory else None
+    out, tail = [], []
+    has_dir = False
+    i, n = 0, len(args)
+    while i < n:
+        a = args[i]
+        if a == "--":
+            tail = list(args[i:])
+            break
+        if a == "--add-dir":
+            if i + 1 >= n:
+                raise ValueError("the launch's arguments hold a dangling --add-dir")
+            val = args[i + 1]
+            if replace_dir and val == replace_dir:
+                i += 2
+                continue
+            if val == directory:
+                has_dir = True
+            out += [a, val]
+            i += 2
+            continue
+        if a.startswith("--add-dir="):
+            val = a[len("--add-dir="):]
+            if replace_dir and val == replace_dir:
+                i += 1
+                continue
+            if val == directory:
+                has_dir = True
+            out.append(a)
+            i += 1
+            continue
+        if a in VALUE_FLAGS:
+            out.append(a)
+            if i + 1 < n:
+                out.append(args[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        out.append(a)
+        i += 1
+    if not has_dir:
+        pos = len(out)
+        j = 0
+        while j < len(out):
+            if out[j] == "--conversation":
+                pos = j
+                break
+            j += 2 if out[j] in VALUE_FLAGS and j + 1 < len(out) else 1
+        out[pos:pos] = ["--add-dir", directory]
+    return out + tail
 
 
 def agy_args(model, effort, settings_, add_dirs, conversation=None, remote_control=False,

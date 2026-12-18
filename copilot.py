@@ -58,6 +58,8 @@ from herdr_workers import (  # noqa: E402, F401
     BUSY,
     ESC_UNSURE,
     HERDR_FAILED,
+    MAILBOX_IDLE_NUDGE,
+    MAILBOX_PEER_NUDGE,
     NAME,
     NO_ANSWER,
     PROMPT_FAILED,
@@ -68,20 +70,25 @@ from herdr_workers import (  # noqa: E402, F401
     UNSURE,
     WORD_BUSY,
     WORD_DIALOG,
+    deliver_mailbox_message,
     esc_unsure,
     failure,
     failure_kind,
+    forget_mailbox,
     forget_ready,
     forget_sends,
     format_duration,
     git_common_dir,
     herdr,
+    mailbox_dir,
     number,
     put,
     read_json,
+    read_mailbox_ack,
     ready_path,
     record_path,
     record_problem,
+    remove_mailbox_message,
     rename_prompt,
     state_dir,
     unread,
@@ -158,10 +165,11 @@ def plugin_dir(name):
     return state_dir() / "copilot-plugins" / name
 
 
-def ensure_plugin(name, kit):
+def ensure_plugin(name, kit, wt=None):
     """Stage `<state_dir>/copilot-plugins/<name>/` with `plugin.json` and `hooks/hooks.json`
-    pointing `preToolUse` at `<kit>/bin/copilot-guard`. Never follows symlinks and never touches
-    `~/.copilot` or the worker's worktree. Returns the plugin directory Path."""
+    pointing `preToolUse` at `<kit>/bin/copilot-guard` and `postToolUse`, `agentStop`, and
+    `userPromptSubmitted` at `<kit>/bin/kit-mailbox-hook`. Never follows symlinks and never
+    touches `~/.copilot` or the worker's worktree. Returns the plugin directory Path."""
     pdir = plugin_dir(name)
     root_b = os.fsencode(str(pdir.parent))
     pdir_b = os.fsencode(str(pdir))
@@ -177,13 +185,21 @@ def ensure_plugin(name, kit):
     os.makedirs(hooks_b, exist_ok=True)
 
     guard = os.path.abspath(os.path.join(str(kit), "bin", "copilot-guard"))
+    hook_script = os.path.abspath(os.path.join(str(kit), "bin", "kit-mailbox-hook"))
     py = sys.executable or "python3"
     cmd = f"{shlex.quote(py)} {shlex.quote(guard)}"
+
+    def mailbox_cmd(ev_name):
+        parts = [hook_script, "--vendor", "copilot", "--worker", name,
+                 "--state", str(state_dir()), "--event", ev_name, "--python", py]
+        if wt:
+            parts += ["--peer", os.path.abspath(os.path.join(str(wt), STAGE, "messages"))]
+        return " ".join(shlex.quote(p) for p in parts)
 
     manifest = {
         "name": f"kit-copilot-worker-{name}",
         "version": "0.1.0",
-        "description": "Orchestrator kit worker-scoped preToolUse guard",
+        "description": "Orchestrator kit worker-scoped preToolUse guard and mailbox hooks",
         "hooks": "hooks/hooks.json",
     }
     hooks = {
@@ -196,7 +212,28 @@ def ensure_plugin(name, kit):
                     "matcher": "bash|write_bash|shell|powershell|sh|zsh",
                     "timeoutSec": 15,
                 }
-            ]
+            ],
+            "postToolUse": [
+                {
+                    "type": "command",
+                    "bash": mailbox_cmd("postToolUse"),
+                    "timeoutSec": 10,
+                }
+            ],
+            "agentStop": [
+                {
+                    "type": "command",
+                    "bash": mailbox_cmd("agentStop"),
+                    "timeoutSec": 10,
+                }
+            ],
+            "userPromptSubmitted": [
+                {
+                    "type": "command",
+                    "bash": mailbox_cmd("userPromptSubmitted"),
+                    "timeoutSec": 10,
+                }
+            ],
         },
     }
     put(pdir_b, b"plugin.json", (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"))

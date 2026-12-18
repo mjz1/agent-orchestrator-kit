@@ -1,0 +1,84 @@
+#!/bin/sh
+# kit-mailbox-hook: POSIX sh fast-path wrapper (~2-3 ms empty check) for mailbox_hook.py.
+# Scans <state>/mailbox/<worker>/orch/*.json and unseen <peer>/*.md (matching PEER_FILE_RE
+# shape, via seen-peer/) skipping symlinks and dangling entries; only runs Python when an
+# unread file exists. Streams Python stdout directly to the caller (true emit-before-ack)
+# while guaranteeing fail-open exit 0 with `{}` on interpreter startup failure.
+
+state=""
+worker=""
+peer=""
+py="python3"
+prev=""
+
+for arg in "$@"; do
+    case "$prev" in
+        --state)  state="$arg"; prev=""; continue ;;
+        --worker) worker="$arg"; prev=""; continue ;;
+        --peer)   peer="$arg"; prev=""; continue ;;
+        --python) py="$arg"; prev=""; continue ;;
+    esac
+    case "$arg" in
+        --state|--worker|--peer|--python) prev="$arg" ;;
+    esac
+done
+
+if [ -n "$state" ] && [ -n "$worker" ]; then
+    mb_root="$state/mailbox"
+    mb="$mb_root/$worker"
+    orch="$mb/orch"
+    seen_peer="$mb/seen-peer"
+    has_unread=0
+    if [ ! -L "$mb_root" ] && [ ! -L "$mb" ] && [ -d "$orch" ] && [ ! -L "$orch" ]; then
+        for f in "$orch"/*.json; do
+            [ -L "$f" ] && continue
+            [ -e "$f" ] || continue
+            has_unread=1
+            break
+        done
+    fi
+    if [ "$has_unread" -eq 0 ] && [ ! -L "$mb_root" ] && [ ! -L "$mb" ] && [ -n "$peer" ] && [ -d "$peer" ] && [ ! -L "$peer" ]; then
+        for f in "$peer"/*.md; do
+            [ -L "$f" ] && continue
+            [ -e "$f" ] || continue
+            base="${f##*/}"
+            case "$base" in
+                [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]_*_[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].md) ;;
+                *) continue ;;
+            esac
+            if [ ! -e "$seen_peer/$base" ]; then
+                has_unread=1
+                break
+            fi
+        done
+    fi
+    if [ "$has_unread" -eq 0 ]; then
+        cat >/dev/null 2>&1 || true
+        printf '{}\n'
+        exit 0
+    fi
+fi
+
+script_dir="${0%/*}"
+case "$script_dir" in
+    "$0") script_dir="." ;;
+    "")   script_dir="/" ;;
+esac
+kit_dir="${script_dir%/*}"
+if [ ! -f "$kit_dir/mailbox_hook.py" ]; then
+    kit_dir=$(CDPATH= cd -- "$script_dir/.." 2>/dev/null && pwd)
+fi
+
+if [ -f "$kit_dir/mailbox_hook.py" ]; then
+    runner=""
+    if command -v "$py" >/dev/null 2>&1; then
+        runner="$py"
+    elif command -v python3 >/dev/null 2>&1; then
+        runner="python3"
+    fi
+    if [ -n "$runner" ]; then
+        "$runner" -B "$kit_dir/mailbox_hook.py" "$@" 2>/dev/null && exit 0
+    fi
+fi
+printf '{}\n'
+exit 0

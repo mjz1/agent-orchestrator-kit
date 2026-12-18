@@ -684,6 +684,38 @@ if args[:2] == ["agent", "prompt"]:
     st["prompts"].append({"name": name, "text": text})
     if text.strip() == "/exit":
         st["agents"].pop(name, None)
+    elif not st.get("no_hook_ack") and not text.startswith("/rename "):
+        astate = os.environ.get("BOARD_AGY_STATE")
+        if astate:
+            agent_kind = st["agents"].get(name, {}).get("agent")
+            if agent_kind == "copilot":
+                hj = pathlib.Path(astate) / "copilot-plugins" / name / "hooks" / "hooks.json"
+                if hj.is_file():
+                    try:
+                        hdata = json.loads(hj.read_text(encoding="utf-8"))
+                        hcmd = hdata["hooks"]["userPromptSubmitted"][0]["bash"]
+                        ev = {"sessionId": st["agents"].get(name, {}).get("session_id", ""), "prompt": text}
+                        hr = subprocess.run(["/bin/sh", "-c", hcmd],
+                                            input=json.dumps(ev).encode("utf-8"),
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                        hout = json.loads(hr.stdout.decode("utf-8", "replace") or "{}")
+                        st.setdefault("hook_outputs", []).append({"name": name, "event": "userPromptSubmitted", "out": hout})
+                    except Exception:
+                        pass
+            elif agent_kind == "agy":
+                hj = pathlib.Path(astate) / "agy-hooks" / name / ".agents" / "hooks.json"
+                if hj.is_file():
+                    try:
+                        hdata = json.loads(hj.read_text(encoding="utf-8"))
+                        hcmd = hdata["kit-mailbox"]["PreInvocation"][0]["command"]
+                        ev = {"hookEventName": "PreInvocation", "invocationNum": 0}
+                        hr = subprocess.run(["/bin/sh", "-c", hcmd],
+                                            input=json.dumps(ev).encode("utf-8"),
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                        hout = json.loads(hr.stdout.decode("utf-8", "replace") or "{}")
+                        st.setdefault("hook_outputs", []).append({"name": name, "event": "PreInvocation", "out": hout})
+                    except Exception:
+                        pass
     out({"result": {"type": "agent_prompted"}})
 
 if args[:2] == ["agent", "send-keys"]:
@@ -795,6 +827,8 @@ class CopilotBoardCase(unittest.TestCase):
             BOARD_CLAUDE=str(self.stubbin / "claude"),
             BOARD_GH=str(self.stubbin / "gh"),
             BOARD_POLL="0.01",
+            BOARD_MAILBOX_IDLE_GRACE="0.01",
+            BOARD_MAILBOX_ACK_WAIT="0.5",
             HERDR_ENV="1",
         )
         self.env = base_env
@@ -869,6 +903,8 @@ class TestCopilotBoard(CopilotBoardCase):
         self.assertIn("--deny-tool 'shell(herdr)'", dry)
         self.assertIn("--sync-session=off", dry)
         self.assertIn("COPILOT_AUTO_UPDATE=false COPILOT_BACKGROUND_COMPACTION_THRESHOLD=0.95", dry)
+        self.assertIn(f"BOARD_REVIEW_STATE={self.state.resolve()}", dry)
+        self.assertIn("BOARD_REVIEW_ROW=alpha-1-cop", dry)
         self.assertNotIn("COPILOT_ALLOW_ALL=true", dry)
 
         # Full launch
@@ -911,19 +947,21 @@ class TestCopilotBoard(CopilotBoardCase):
         sweep_off = self.run_board("sweep", env=off_herdr).stdout
         self.assertIn("not read outside Herdr (copilot): alpha-1-cop [copilot]", sweep_off)
 
-        # Send when settled succeeds and stamps message.
+        # Send when settled succeeds via mailbox (fixed idle nudge only; hook injects body).
         sent = self.run_board("send", "alpha-1-cop", "Check tests.", "--wait", "5").stdout
-        self.assertIn("sent to alpha-1-cop", sent)
-        self.assertIn("Check tests.", self.hs()["prompts"][-1]["text"])
-        self.assertIn("[from orchestrator -> alpha-1-cop |", self.hs()["prompts"][-1]["text"])
+        self.assertIn("sent to alpha-1-cop via mailbox (mailbox_idle_nudge, userPromptSubmitted", sent)
+        self.assertEqual(self.hs()["prompts"][-1]["text"], copilot.MAILBOX_IDLE_NUDGE)
+        self.assertIn("[ORCHESTRATOR MAILBOX |", self.hs()["hook_outputs"][-1]["out"]["additionalContext"])
+        self.assertIn("Check tests.", self.hs()["hook_outputs"][-1]["out"]["additionalContext"])
 
-        # Open permission dialog in events.jsonl -> send & stop & stop --interrupt all refuse!
+        # Open permission dialog in events.jsonl -> send queues (exit 0, zero typing!), stop --interrupt refuses!
         with open(str(evp), "a", encoding="utf-8") as f:
             f.write(json.dumps({"type": "permission.requested", "data": {"requestId": "dlg-1"}}) + "\n")
         self.assertIn("A PERMISSION DIALOG IS OPEN", self.run_board("alive").stdout)
-        r_send = self.run_board("send", "alpha-1-cop", "Should refuse", "--wait", "2", ok=False)
-        self.assertNotEqual(r_send.returncode, 0)
-        self.assertIn("permission dialog", r_send.stderr)
+        n_prompts_dlg = len(self.hs()["prompts"])
+        r_send = self.run_board("send", "alpha-1-cop", "Should queue", "--wait", "2")
+        self.assertIn("queued in mailbox for alpha-1-cop (unread, permission_dialog", r_send.stdout)
+        self.assertEqual(len(self.hs()["prompts"]), n_prompts_dlg)
         r_stop_int = self.run_board("stop", "alpha-1-cop", "--interrupt", "--wait", "2", ok=False)
         self.assertNotEqual(r_stop_int.returncode, 0)
         self.assertIn("no Esc was sent", r_stop_int.stderr)
@@ -954,6 +992,8 @@ class TestCopilotBoard(CopilotBoardCase):
         wdry = self.run_board("wake", "alpha-1-cop", "--dry-run").stdout
         self.assertIn(f"--resume {sid}", wdry)
         self.assertIn("COPILOT_ALLOW_ALL=true", wdry)
+        self.assertIn(f"BOARD_REVIEW_STATE={self.state.resolve()}", wdry)
+        self.assertIn("BOARD_REVIEW_ROW=alpha-1-cop", wdry)
         self.assertIn("--sync-session=on", wdry)
         wout = self.run_board("wake", "alpha-1-cop", "--wait", "5").stdout
         self.assertIn("alpha-1-cop: woken in pane", wout)
@@ -966,11 +1006,11 @@ class TestCopilotBoard(CopilotBoardCase):
         dest.mkdir()
         r_ret = self.run_board("retire", "alpha-1-cop", "--to", str(dest), ok=False)
         self.assertIn("copilot worker alpha-1-cop is live in Herdr", r_ret.stderr)
-        # Even when `- copilot workers: on` is turned off in LOCAL.md, retire still refuses outside
-        # Herdr and while live inside Herdr rather than removing a live worker's worktree.
+        # Even when `- copilot workers: on` is turned off in LOCAL.md, retire refuses outside Herdr
+        # and while live inside Herdr rather than removing a live worker's worktree.
         git(wt, "push", "-q", "origin", "HEAD")
-        local_before = (self.state / "LOCAL.md").read_text()
-        (self.state / "LOCAL.md").write_text(local_before.replace("- copilot workers: on\n", ""))
+        local_before = (self.state / "LOCAL.md").read_text(encoding="utf-8")
+        (self.state / "LOCAL.md").write_text(local_before.replace("- copilot workers: on\n", ""), encoding="utf-8")
         git(self.state, "commit", "-qam", "copilot off")
         r_off_out = self.run_board("retire", "alpha-1-cop", "--to", str(dest), ok=False,
                                    env=dict(self.env, HERDR_ENV=""))
@@ -979,7 +1019,8 @@ class TestCopilotBoard(CopilotBoardCase):
         self.assertTrue(wt.exists())
         r_off_live = self.run_board("retire", "alpha-1-cop", "--to", str(dest), ok=False)
         self.assertIn("copilot worker alpha-1-cop is live in Herdr", r_off_live.stderr)
-        (self.state / "LOCAL.md").write_text(local_before)
+        self.assertIn("/exit", r_off_live.stderr)
+        (self.state / "LOCAL.md").write_text(local_before, encoding="utf-8")
         git(self.state, "commit", "-qam", "copilot on")
         self.run_board("stop", "alpha-1-cop", "--wait", "5")
         ret_dry = self.run_board("retire", "alpha-1-cop", "--to", str(dest),
@@ -1034,14 +1075,16 @@ class TestCopilotPeerMessaging(CopilotBoardCase):
         self.assertTrue(any("copilot worker alpha-1-cop reported DONE" in p.read_text(encoding="utf-8")
                             for p in sends), sends)
 
-        # 2. copilot -> copilot
+        # 2. copilot -> copilot (hook-enabled: idle nudge + mailbox hook delivery)
         out_cc = run_rep(wt1 / ".copilot-kit" / "report", wt1, "--to", "alpha-2-cop", "Hello copilot peer").stdout
-        self.assertIn("notice typed into alpha-2-cop's session", out_cc)
+        self.assertIn("delivered to alpha-2-cop via mailbox hook", out_cc)
         msgs2 = list((wt2 / ".copilot-kit" / "messages").glob("*_alpha-1-cop_*.md"))
         self.assertEqual(len(msgs2), 1)
-        self.assertIn(".copilot-kit/messages/", self.hs()["prompts"][-1]["text"])
+        self.assertEqual(self.hs()["prompts"][-1]["text"], copilot.MAILBOX_PEER_NUDGE)
+        self.assertIn("[PEER WORKER NOTICE from alpha-1-cop | NOT A GO-AHEAD",
+                      self.hs()["hook_outputs"][-1]["out"]["additionalContext"])
 
-        # 3. copilot -> agy
+        # 3. copilot -> agy (legacy record without mailbox_hook: falls back to legacy notice typed)
         out_ca = run_rep(wt1 / ".copilot-kit" / "report", wt1, "--to", "alpha-3-agy", "Hello agy peer").stdout
         self.assertIn("notice typed into alpha-3-agy's session", out_ca)
         msgs3 = list((wt3 / ".agy-kit" / "messages").glob("*_alpha-1-cop_*.md"))
@@ -1056,13 +1099,13 @@ class TestCopilotPeerMessaging(CopilotBoardCase):
         msgs4 = list((wt4 / ".kit-messages").glob("*_alpha-1-cop_*.md"))
         self.assertEqual(len(msgs4), 1)
 
-        # 5. claude (--as) -> copilot
+        # 5. claude (--as) -> copilot (hook-enabled)
         out_lc = run_rep(KIT / "bin" / "agy-report", wt4, "--as", "alpha-4-cld",
                          "--address", str(self.state / "ADDRESS"), "--to", "alpha-1-cop", "From claude").stdout
-        self.assertIn("notice typed into alpha-1-cop's session", out_lc)
+        self.assertIn("delivered to alpha-1-cop via mailbox hook", out_lc)
         msgs1 = list((wt1 / ".copilot-kit" / "messages").glob("*_alpha-4-cld_*.md"))
         self.assertEqual(len(msgs1), 1)
-        self.assertIn(".copilot-kit/messages/", self.hs()["prompts"][-1]["text"])
+        self.assertEqual(self.hs()["prompts"][-1]["text"], copilot.MAILBOX_PEER_NUDGE)
 
         # 6. copilot worker using --as is refused cleanly.
         r_ref = run_rep(KIT / "bin" / "agy-report", wt1, "--as", "alpha-1-cop",
@@ -1070,14 +1113,14 @@ class TestCopilotPeerMessaging(CopilotBoardCase):
         self.assertEqual(r_ref.returncode, 2)
         self.assertIn("python3 .copilot-kit/report --to", r_ref.stderr)
 
-        # 7. copilot -> copilot with open dialog in recipient events.jsonl refuses typing and records failure.
+        # 7. copilot -> copilot with open dialog in recipient events.jsonl queues (zero typing!).
         rec2 = json.loads((self.agystate / "alpha-2-cop.json").read_text(encoding="utf-8"))
         ev2 = self.cophome / "session-state" / rec2["session_id"] / "events.jsonl"
         with open(str(ev2), "a", encoding="utf-8") as f:
             f.write(json.dumps({"type": "permission.requested", "data": {"requestId": "peer-dlg"}}) + "\n")
         n_before = len(self.hs()["prompts"])
         out_dlg = run_rep(wt1 / ".copilot-kit" / "report", wt1, "--to", "alpha-2-cop", "Dialog test msg").stdout
-        self.assertIn("notice not typed (dialog)", out_dlg)
+        self.assertIn("queued for alpha-2-cop's mailbox hook (dialog)", out_dlg)
         self.assertEqual(len(self.hs()["prompts"]), n_before)
 
     def test_worktree_exclusivity_done_and_here_notify(self):
@@ -1179,6 +1222,14 @@ class TestCopilotPeerMessaging(CopilotBoardCase):
                 board_mod.await_copilot_events("alpha-1-cop", sid, "w1:p1", 0.2, "wake",
                                                started_at=t_start, require_settled=True)
             self.assertIn("before events.jsonl settled", str(cm2.exception))
+
+    def test_copilot_shell_line_always_unsets_allow_all_when_off(self):
+        self.run_board("row", "alpha-clean-cop", "kind=issue-bound", "model=copilot gpt-6.2-sol high",
+                       "worktree=`.claude/worktrees/alpha-clean-cop`; `worktree-alpha-clean-cop`", "state=running")
+        dry = self.launch_cop("alpha-clean-cop", "--dry-run").stdout
+        self.assertIn("unset COPILOT_ALLOW_ALL", dry)
+        self.assertNotIn("COPILOT_ALLOW_ALL=true", dry)
+
 
     def test_unset_allow_all_and_refuse_tracked_staging_before_writing(self):
         self.run_board("row", "alpha-clean-cop", "kind=issue-bound", "model=copilot gpt-6.2-sol high",

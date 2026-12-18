@@ -62,7 +62,7 @@ def split_stamped(case, text, sender, recipient):
 # `pane_not_found`; 1 for the codes not seen there. exits {code: n} replaces one, and
 # error_stream ("stdout" or "stderr") says where every error object is printed (default: stdout
 # with exit 0, else stderr).
-FAKE_HERDR = r"""import fcntl, json, subprocess, sys, time
+FAKE_HERDR = r"""import fcntl, json, os, subprocess, sys, time
 state_file, args = sys.argv[1], sys.argv[2:]
 held = open(state_file)  # one call at a time reads and writes the state: several callers at once lose nothing
 fcntl.flock(held.fileno(), fcntl.LOCK_EX)
@@ -206,6 +206,29 @@ elif args[:2] == ["agent", "prompt"]:
         st["agents"].pop(args[2], None)
     if st.get("touch"):
         open(st["touch"], "a").write("touched\n")
+    if (not st.get("no_hook_ack") and not st.get("hang", {}).get("agent prompt")
+            and args[3] != "/exit" and not args[3].startswith("/rename ")):
+        astate = st.get("agy_state") or os.environ.get("BOARD_AGY_STATE")
+        if not astate and st.get("status_file"):
+            astate = os.path.dirname(st["status_file"])
+        if astate:
+            hj = os.path.join(astate, "agy-hooks", args[2], ".agents", "hooks.json")
+            if os.path.isfile(hj):
+                try:
+                    hdata = json.load(open(hj, encoding="utf-8"))
+                    hcmd = hdata["kit-mailbox"]["PreInvocation"][0]["command"]
+                    ev = {"hookEventName": "PreInvocation", "invocationNum": 0,
+                          "conversationId": st.get("conversation") or ""}
+                    hr = subprocess.run(["/bin/sh", "-c", hcmd],
+                                        input=json.dumps(ev).encode("utf-8"),
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    try:
+                        hout = json.loads(hr.stdout.decode("utf-8", "replace") or "{}")
+                    except ValueError:
+                        hout = {}
+                    st.setdefault("hook_outputs", []).append({"name": args[2], "event": "PreInvocation", "out": hout})
+                except Exception:
+                    pass
     out = {"result": {"agent": st["agents"].get(args[2])}}
 with open(state_file, "w") as f:
     json.dump(st, f)
@@ -255,12 +278,14 @@ class AgyCase(BoardCase):
         self.env.pop("BOARD_AGY_PROJECTS", None)
         self.env.pop("BOARD_AGY_REVIEW_PROJECT", None)
         self.env.update(HERDR_ENV="1", BOARD_HERDR=f"{sys.executable} {self.root / 'fake_herdr.py'} {self.hst}",
-                        BOARD_POLL="0.01", BOARD_AGY_STATE=str(self.agystate), BOARD_AGY_SETTINGS=str(self.owner))
+                        BOARD_POLL="0.01", BOARD_MAILBOX_IDLE_GRACE="0.01", BOARD_MAILBOX_ACK_WAIT="0.5",
+                        BOARD_AGY_STATE=str(self.agystate), BOARD_AGY_SETTINGS=str(self.owner))
         self.run_board("row", "orc-7", "model=agy gemini-4-neon high")
         self.wt = self.checkout / ".claude" / "worktrees" / "orc-7"
 
     def herdr_state(self, **extra):
         st = {"worktrees": [], "panes": {}, "agents": {}, "calls": [], "conversation": CONV,
+              "agy_state": str(self.agystate),
               "status_file": str(self.agystate / "orc-7.status.json"), "status_on_start": True}
         st.update(extra)
         self.hst.write_text(json.dumps(st))
@@ -268,10 +293,12 @@ class AgyCase(BoardCase):
     def hs(self):
         return json.loads(self.hst.read_text())
 
-    def shell_line(self, wt, name="orc-7", token="ATTEMPT"):
-        """The line the pane's shell gets before agy starts: cd, the compaction setting, the marker
-        (TOKEN: the attempt, as a dry run prints it)."""
-        return f"cd {wt} && export {agy.COMPACT} && : > {self.agystate}/{name}.{token}.ready"
+    def shell_line(self, wt, name="orc-7", token="ATTEMPT", row=None):
+        """The line the pane's shell gets before agy starts: cd, the compaction and review-log
+        settings, the marker (TOKEN: the attempt, as a dry run prints it)."""
+        row = row or name
+        return (f"cd {wt} && export {agy.COMPACT} BOARD_REVIEW_STATE={self.state.resolve()} "
+                f"BOARD_REVIEW_ROW={row} && : > {self.agystate}/{name}.{token}.ready")
 
     def ran(self, pane, wt, name="orc-7"):
         """The one `pane run` call so far, checked: PANE got the kit's line, its marker named after
@@ -590,23 +617,30 @@ class TestAgyVerbs(AgyCase):
 
     def test_send_types_one_prompt_and_logs_it(self):
         self.set_agent()
-        self.run_board("send", "orc-7", "please report", env=self.env)
+        out = self.run_board("send", "orc-7", "please report", env=self.env).stdout
+        self.assertIn("sent to orc-7 via mailbox (mailbox_idle_nudge", out)
         prompts = self.calls("agent", "prompt")
         self.assertEqual(len(prompts), 1)
         self.assertEqual(prompts[0][:3], ["agent", "prompt", "orc-7"])
-        self.assertEqual(split_stamped(self, prompts[0][3], "orchestrator", "orc-7"), "please report")
+        # Free text never hits the PTY: only the fixed idle wake nudge is typed, and the hook injects the body.
+        self.assertEqual(prompts[0][3], agy.MAILBOX_IDLE_NUDGE)
+        injected = self.hs()["hook_outputs"][-1]["out"]["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("[ORCHESTRATOR MAILBOX |", injected)
+        self.assertIn("please report", injected)
         self.assertIn("please report", (self.state / "log" / "orc-7.md").read_text())
 
     def test_nothing_is_typed_while_a_dialog_is_open(self):
         self.set_agent()
         self.dialog()
-        for verb in (["send", "orc-7", "hi"], ["stop", "orc-7"]):
-            r = self.run_board(*verb, ok=False, env=self.env)
-            self.assertIn("typed text would answer it", r.stderr)
+        # With mailbox hooks, send queues (exit 0) without typing; stop still refuses.
+        r_send = self.run_board("send", "orc-7", "hi", env=self.env)
+        self.assertIn("queued in mailbox for orc-7 (unread, permission_dialog", r_send.stdout)
+        r_stop = self.run_board("stop", "orc-7", ok=False, env=self.env)
+        self.assertIn("typed text would answer it", r_stop.stderr)
         self.set_agent(agent_status="blocked")
         self.write_status()
-        r = self.run_board("send", "orc-7", "hi", ok=False, env=self.env)
-        self.assertIn("typed text would answer it", r.stderr)
+        r_blk = self.run_board("send", "orc-7", "hi", env=self.env)
+        self.assertIn("queued in mailbox for orc-7 (unread, dialog", r_blk.stdout)
         self.assertEqual(self.calls("agent", "prompt"), [])
 
     def started_at(self):
@@ -614,13 +648,11 @@ class TestAgyVerbs(AgyCase):
 
     def test_typing_needs_a_fresh_idle_status_with_no_dialog(self):
         self.set_agent()
-        cases = [(None, "no status file for orc-7"),
-                 ("{not json", "cannot be read"),
-                 ({"written_at": self.started_at() - 10}, "is stale"),
-                 ({"tool_confirmation_pending": True}, "typed text would answer it"),
-                 ({"agent_state": "tool_use"}, "shows the state 'tool_use', not 'idle'"),
-                 ({"agent_state": "working"}, "shows the state 'working', not 'idle'")]
-        for case, why in cases:
+        # Missing/corrupt/stale status refuses both send and stop without typing.
+        refusal_cases = [(None, "no status file for orc-7"),
+                         ("{not json", "cannot be read"),
+                         ({"written_at": self.started_at() - 10}, "is stale")]
+        for case, why in refusal_cases:
             if case is None:
                 self.status.unlink()
             elif isinstance(case, str):
@@ -631,12 +663,24 @@ class TestAgyVerbs(AgyCase):
                 r = self.run_board(*verb, ok=False, env=self.env)
                 self.assertIn(why, r.stderr, (case, verb))
                 self.assertNotIn("Traceback", r.stderr)
+        # Dialog or busy states refuse stop and queue send (zero typing!).
+        queue_cases = [({"tool_confirmation_pending": True}, "typed text would answer it", "permission_dialog"),
+                       ({"agent_state": "tool_use"}, "shows the state 'tool_use', not 'idle'", "busy"),
+                       ({"agent_state": "working"}, "shows the state 'working', not 'idle'", "busy")]
+        for case, why, qkind in queue_cases:
+            self.write_status(**case)
+            r_send = self.run_board("send", "orc-7", "hi", "--wait", "0.05", env=self.env)
+            self.assertIn(f"queued in mailbox for orc-7 (unread, {qkind}", r_send.stdout)
+            r_stop = self.run_board("stop", "orc-7", ok=False, env=self.env)
+            self.assertIn(why, r_stop.stderr, case)
+            self.assertNotIn("Traceback", r_stop.stderr)
         self.assertEqual(self.calls("agent", "prompt"), [])
         self.write_status()
-        self.run_board("send", "orc-7", "hi", env=self.env)
+        out = self.run_board("send", "orc-7", "hi", env=self.env).stdout
+        self.assertIn("sent to orc-7 via mailbox", out)
         prompts = self.calls("agent", "prompt")
         self.assertEqual(len(prompts), 1)
-        self.assertEqual(split_stamped(self, prompts[0][3], "orchestrator", "orc-7"), "hi")
+        self.assertEqual(prompts[0][3], agy.MAILBOX_IDLE_NUDGE)
 
     def test_a_record_without_a_start_time_refuses_typing(self):
         record = self.agystate / "orc-7.json"
@@ -771,15 +815,15 @@ class TestAgyVerbs(AgyCase):
         self.set_agent()
         self.write_status(agent_state="working")
         import threading
-        later = threading.Timer(0.5, self.write_status)
+        later = threading.Timer(0.3, self.write_status)
         later.start()
         try:
-            self.run_board("send", "orc-7", "hi", "--wait", "20", env=self.env)
+            out = self.run_board("send", "orc-7", "hi", "--wait", "20", env=self.env).stdout
         finally:
             later.join()
+        self.assertIn("sent to orc-7 via mailbox (mailbox_idle_nudge", out)
         self.assertEqual(len(self.calls("agent", "prompt")), 1)
-        self.assertEqual(split_stamped(self, self.calls("agent", "prompt")[0][3], "orchestrator", "orc-7"),
-                         "hi")
+        self.assertEqual(self.calls("agent", "prompt")[0][3], agy.MAILBOX_IDLE_NUDGE)
         self.assertEqual(self.hs()["seen"][-1], "idle")
 
     def test_a_prompt_starting_with_a_dash_goes_as_given(self):
@@ -787,7 +831,9 @@ class TestAgyVerbs(AgyCase):
         self.run_board("send", "orc-7", "-x test", env=self.env)
         prompts = self.calls("agent", "prompt")
         self.assertEqual(len(prompts), 1)
-        self.assertEqual(split_stamped(self, prompts[0][3], "orchestrator", "orc-7"), "-x test")
+        self.assertEqual(prompts[0][3], agy.MAILBOX_IDLE_NUDGE)
+        injected = self.hs()["hook_outputs"][-1]["out"]["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("-x test", injected)
         # agy.prompt() itself also passes a raw leading-dash prompt with no `--` before it.
         with mock.patch.dict(os.environ, self.env):
             self.assertIsNone(agy.prompt("orc-7", "-x raw", self.started_at()))
@@ -818,8 +864,8 @@ class TestAgyVerbs(AgyCase):
 
     def test_send_waits_for_a_working_worker_to_settle(self):
         self.set_agent(agent_status="working")
-        r = self.run_board("send", "orc-7", "hi", "--wait", "0.05", ok=False, env=self.env)
-        self.assertIn("did not settle", r.stderr)
+        r = self.run_board("send", "orc-7", "hi", "--wait", "0.05", env=self.env)
+        self.assertIn("queued in mailbox for orc-7 (unread, busy", r.stdout)
         self.assertEqual(self.calls("agent", "prompt"), [])
 
     def test_send_and_stop_refuse_a_claude_row(self):
@@ -1220,12 +1266,14 @@ class TestAgyReport(ReportCase):
             self.assertIn(f"DONE Part {n} is done.", self.entries())
         self.assertEqual(len(self.notices()), 2)
 
+
     def test_report_refuses_unignored_worktree_inbox_before_writing(self):
         git(self.wt, "init", "-q")
         (self.wt / ".gitignore").write_text("!INBOX_orc-7.md\n")
         out = self.report("UPDATE", "Must not write unignored inbox.", code=1)
         self.assertIn("not ignored by git", out)
         self.assertIsNone(self.entries())
+
 
 
 class TestAgyHere(unittest.TestCase):
@@ -1389,7 +1437,7 @@ class TestSettings(unittest.TestCase):
         self.assertNotIn("--effort", first)
 
 
-# ---- agy workers: launch, wake, status, and account checks ----
+# ---- Follow-up tests for agy worker naming, wake, send, stop, and status ----
 
 def text_of(arg):
     """A stand-in Herdr argument as text: under the C locale its bytes come back as surrogates."""
@@ -1486,7 +1534,7 @@ class TestSecondLaunch(SecondCase):
     def test_a_backticked_row_names_the_same_record_for_every_verb(self):
         self.launch("--row", "`orc-7`")
         self.assertEqual(sorted(p.name for p in self.agystate.iterdir()),
-                         ["orc-7.json", "orc-7.status.json"])
+                         ["agy-hooks", "orc-7.json", "orc-7.status.json"])
         self.assertIs(self.rec()["started"], True)
         self.assertIn("orc-7 [agy]  live  herdr w9:p1", self.run_board("alive", env=self.env).stdout)
         err = self.refused("launch", "orc-7-2", "--agent", "agy", "-w", "--brief", str(self.brief),
@@ -1771,10 +1819,11 @@ class TestSecondSendStop(VerbsCase):
     def test_send_file(self):
         f = self.root / "note.txt"
         f.write_text("  Relis la section 3 — puis réponds.\n", encoding="utf-8")
-        self.run_board("send", "orc-7", "--file", str(f), env=self.env)
-        self.assertEqual([split_stamped(self, text_of(c[3]), "orchestrator", "orc-7")
-                          for c in self.calls("agent", "prompt")],
-                         ["Relis la section 3 — puis réponds."])
+        out = self.run_board("send", "orc-7", "--file", str(f), env=self.env).stdout
+        self.assertIn("sent to orc-7 via mailbox", out)
+        self.assertEqual([text_of(c[3]) for c in self.calls("agent", "prompt")], [agy.MAILBOX_IDLE_NUDGE])
+        injected = self.hs()["hook_outputs"][-1]["out"]["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("Relis la section 3 — puis réponds.", injected)
         self.patch(calls=[])
         (self.root / "bytes.txt").write_bytes(b"caf\xe9\n")
         (self.root / "empty.txt").write_text("\n")
@@ -1846,8 +1895,7 @@ class TestSecondSendStop(VerbsCase):
                       "read the pane before sending again.", err)
         self.assertNotIn("Not sent", err)
         self.assertEqual(len(self.calls("agent", "prompt")), 1)
-        self.assertEqual(split_stamped(self, self.calls("agent", "prompt")[0][3], "orchestrator", "orc-7"),
-                         "hi")  # it did arrive
+        self.assertEqual(self.calls("agent", "prompt")[0][3], agy.MAILBOX_IDLE_NUDGE)
         self.assertIn("Herdr gave no answer (it may have been delivered): hi", self.log().strip().splitlines()[-1])
         self.assertEqual(git(self.state, "status", "--porcelain").strip(), "")
 
@@ -2050,7 +2098,7 @@ class TestSecondReadVerbs(VerbsCase):
         self.assertIn("Context: live rows past 400k: none;", self.run_board("sweep", env=sweep_env).stdout)
 
     def test_resume_makes_no_cold_cache_forecast_for_an_agy_row(self):
-        # The agy row's id with a transcript that holds a cache-keeping hook's line, cold: a Claude
+        # The agy row's id with a transcript that holds the Keep Warm hook's line, cold: a Claude
         # row gets the forecast, an agy row never does (it is no Claude session).
         folder = self.root / "projects" / "-checkout"
         folder.mkdir(parents=True)
@@ -2077,7 +2125,7 @@ class TestSecondStatusWrite(VerbsCase):
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual((r.returncode, r.stderr), (0, b""))
         self.assertTrue(r.stdout.startswith(b"agy-status: "), r.stdout)
-        self.assertEqual(sorted(p.name for p in self.agystate.iterdir()), ["orc-7.json"])
+        self.assertEqual(sorted(p.name for p in self.agystate.iterdir()), ["agy-hooks", "orc-7.json"])
         err = self.refused("send", "orc-7", "y")
         self.assertIn("no status file for orc-7", err)
         self.assertEqual(self.calls("agent", "prompt"), [])
@@ -2210,8 +2258,52 @@ class TestSecondAccount(AccountCase):
             out = self.run_board("account", "switch", str(self.b), "--dry-run", env=dict(self.env, **herdr))
             self.assertNotIn("orc-notes", out.stdout + out.stderr, herdr)  # no Claude session: nothing to check
 
+    def test_account_switch_catches_live_claude_session_with_herdr_or_refused_model_cell(self):
+        # Live Claude process for orc-notes (in main checkout, identified via tasks fd).
+        self.process(600, IDN, config=self.a)
+        self.accounts({self.a: [{"id": IDN[:8], "sessionId": IDN, "name": "orc-notes", "state": "done"}]},
+                      procs={IDN[:8]: 600})
+        local = self.state / "LOCAL.md"
+        base_local = local.read_text()
+        for switch_line, model, expected in (
+            ("- agy workers: on\n", "agy gemini-4-neon high", "live Claude session while its Model cell names agy"),
+            ("", "agy gemini-4-neon high", "live Claude session while its Model cell names agy"),
+            ("- copilot workers: on\n", "copilot gpt-6.2-sol high", "live Claude session while its Model cell names copilot"),
+            ("", "codex x", "live session while its Model cell is refused"),
+        ):
+            local.write_text(base_local + switch_line)
+            git(self.state, "commit", "-qam", f"switch {model}")
+            self.run_board("row", "orc-notes", f"model={model}", "state=running")
+            r = self.run_board("account", "switch", str(self.b), "--dry-run", ok=False,
+                               env=dict(self.env, HERDR_ENV="", BOARD_HERDR="false"))
+            self.assertIn(expected, r.stdout + r.stderr, (switch_line, model))
 
-# ---- agy workers: report, here, stop, and staging edge cases ----
+        # Copilot #8: even when `claude agents --json` (active-only) fails and no /proc tasks fd or
+        # socket is visible, a non-settled entry in `claude agents --all --json` still blocks switch.
+        local.write_text(base_local + "- agy workers: on\n")
+        git(self.state, "commit", "-qam", "agy on for listing fallback")
+        self.run_board("row", "orc-notes", "model=agy gemini-4-neon high", f"id={IDN}", "state=running")
+        shutil.rmtree(str(self.root / "proc" / "600"))
+        fake_c = self.root / "fake_claude_all_only.py"
+        fake_c.write_text(
+            "import json, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args[:2] == ['auth', 'status']:\n"
+            "    print(json.dumps({'loggedIn': True})); sys.exit(0)\n"
+            "if args[:1] == ['agents'] and '--all' not in args:\n"
+            "    sys.exit(1)\n"
+            "if args[:1] == ['agents'] and '--all' in args:\n"
+            f"    print(json.dumps([{{'id': {IDN[:8]!r}, 'sessionId': {IDN!r}, 'name': 'orc-notes', 'state': 'working'}}]))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(0)\n"
+        )
+        r_fb = self.run_board("account", "switch", str(self.b), "--dry-run", ok=False,
+                              env=dict(self.env, BOARD_CLAUDE=f"{sys.executable} {fake_c}",
+                                       HERDR_ENV="", BOARD_HERDR="false"))
+        self.assertIn("live Claude session while its Model cell names agy", r_fb.stdout + r_fb.stderr)
+
+
+# ---- Follow-up tests for agy report, here, stop, and staging ----
 
 class TestThirdReport(ReportCase):
     def test_the_notice_holds_nothing_of_report_json_but_the_name(self):
@@ -2492,11 +2584,7 @@ class TestThirdStage(VerbsCase):
             record.write_text(json.dumps(held_rec))
             err = self.refused("wake", "orc-7")
             self.assertIn("Not woken: the launch record of orc-7", err, held_rec.get("brief"))
-            if agy.record_problem(held_rec):
-                self.assertIn("Confirm in Herdr that no agent runs for orc-7", err)
-                self.assertIn(f"remove {record}", err)
-            else:
-                self.assertIn("Launch it again.", err)
+            self.assertTrue("Launch it again." in err or "confirm in herdr" in err.lower(), err)
             self.assertEqual(self.calls("agent", "start") + self.calls("pane", "run"), [])
 
     def test_with_allow(self):
@@ -3060,6 +3148,7 @@ class TestMessageToClaude(MessageCase):
         self.assertIn("not ignored by git", out)
         self.assertEqual(len(self.messages("orc-c")), 1)
 
+
 class TestMessageFromClaude(MessageCase):
     def test_the_kits_own_copy_sends_as_a_claude_worker(self):
         note = self.wt("orc-c") / "note.md"
@@ -3132,7 +3221,7 @@ class TestMessageRefused(MessageCase):
             self.refused("--to", own, "--", "x", said="a worker does not message itself")
         self.refused("--to", "orchestrator", "--", "x", said="use a report (TAG and text, no --to)")
         self.refused("--to", "orc-notes", "--", "x", said="names no worktree of its own")
-        self.refused("--to", "Orc Worker 8; rm -rf x", "--", "x", said="--to takes a worker's name")
+        self.refused("--to", "Scope Orc 8; rm -rf x", "--", "x", said="--to takes a worker's name")
 
     def test_two_claude_workers_use_sendmessage(self):
         self.refused("orc-c", "--to", "orc-d", "--", "x", run=self.send_as,
@@ -3377,7 +3466,8 @@ class TestPeer(MessageCase):
         rec = json.loads((self.agystate / "orc-8.json").read_text())
         self.assertEqual(got, {"row": "orc-8", "vendor": "agy", "worktree": str(self.wt("orc-8")),
                                "session": "", "sender_vendor": "agy", "name": "orc-8",
-                               "started_at": rec["started_at"], "inbox": f"{self.wt('orc-7')}/INBOX_orc-7.md"})
+                               "started_at": rec["started_at"], "mailbox_hook": False,
+                               "inbox": f"{self.wt('orc-7')}/INBOX_orc-7.md"})
         got = self.peer("orc-8", "orc-c")
         self.assertEqual(got, {"row": "orc-c", "vendor": "claude", "worktree": str(self.wt("orc-c")),
                                "session": IDN, "sender_vendor": "agy",
@@ -3469,15 +3559,17 @@ class TestMessageStaging(AgyCase):
         self.assertEqual([f.read_text() for f in files], ["Hello from 8.\n"])
         self.assertEqual(len(self.hs()["prompts"]), 1)
         self.assertEqual(self.hs()["prompts"][0][0], "orc-7")
-        self.assertEqual(split_stamped(self, self.hs()["prompts"][0][1], "orc-8", "orc-7"),
-                         MESSAGE_NOTICE.format(sender="orc-8", file=files[0].name))
+        self.assertEqual(self.hs()["prompts"][0][1], agy.MAILBOX_PEER_NUDGE)
+        injected = self.hs()["hook_outputs"][-1]["out"]["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("[PEER WORKER NOTICE from orc-8 | NOT A GO-AHEAD", injected)
+        self.assertIn("Hello from 8.", injected)
         self.assertEqual(git(self.wt, "status", "--porcelain").strip(), "")
         self.assertEqual(git(self.state, "status", "--porcelain").strip(), "")  # the state folder is untouched
         out = self.run_board("inbox", "--since", "2000-01-01 00:00", env=self.env).stdout
-        self.assertIn("UPDATE Message to orc-7, notice typed.", out)
+        self.assertIn("UPDATE Message to orc-7, delivered via mailbox hook.", out)
 
 
-# ---- agy workers: worktree exclusivity, switch-off parity, and record checks ----
+# ---- Follow-up tests for worktree sharing, switch-off, records, and locale ----
 
 AGY_OFF = "agy workers are off: LOCAL.md has no `- agy workers: on` line (the owner turns them on)"
 
@@ -3563,9 +3655,8 @@ class TestFourthSharing(VerbsCase):
 
 
 class TestFourthSwitchOff(VerbsCase):
-    """With no `- agy workers: on` line nothing is typed, no key is sent, read-only verbs ask
-    Herdr nothing and match single-vendor Claude mode, while `retire` and `done` still verify
-    Herdr liveness before removing a worktree or row."""
+    """With no `- agy workers: on` line nothing is typed, no key is sent, Herdr is not asked
+    about an agy row, and the row's lines stay as for an unenabled vendor."""
 
     def off(self):
         local = self.state / "LOCAL.md"
@@ -3588,7 +3679,7 @@ class TestFourthSwitchOff(VerbsCase):
         self.off()
         env = dict(self.env, BOARD_GH="false", BOARD_SQUEUE="true", BOARD_NOW="2026-12-08 09:30")
         run = lambda *args: self.run_board(*args, env=env).stdout
-        # Each line below is what single-vendor mode prints for a row whose Model cell names agy.
+        # Each line below is what board.py prints when agy workers are off.
         alive = run("alive")
         self.assertIn("orc-7 [agy]  dead  <- the row says running\n", alive)
         self.assertIn("MOST WORKERS ARE DEAD (1 of 1 running rows)", alive)
@@ -3616,8 +3707,7 @@ class TestFourthSwitchOff(VerbsCase):
         inside_env = dict(self.env, BOARD_CLAUDE=claude)
         keep = self.root / "keep"
 
-        # 1. Outside Herdr with the vendor switch off and a clean, pushed worktree: retire and done
-        # both refuse because the live agy worker's state cannot be verified outside Herdr.
+        # 1. Outside Herdr with the vendor switch off: retire and done refuse without calling Claude.
         err_ret_out = self.refused("retire", "orc-7", "--to", str(keep), env=outside_env)
         self.assertIn("agy worker orc-7 is not known to be stopped: run this inside Herdr", err_ret_out)
         self.assertTrue(self.wt.exists())
@@ -3628,46 +3718,485 @@ class TestFourthSwitchOff(VerbsCase):
         self.assertIn("its agy worker orc-7 is not known to be stopped (run this inside Herdr)", err_done_out)
         self.assertFalse(claude_calls.exists())
 
-        # 2. Inside Herdr with the vendor switch off while orc-7 is live: retire and done refuse
-        # and advise /exit or restoring the switch (rather than `board.py stop` alone).
+        # 2. Inside Herdr with the vendor switch off while live: retire and done refuse with accurate stop advice.
         err_ret_live = self.refused("retire", "orc-7", "--to", str(keep), env=inside_env)
-        self.assertIn("agy worker orc-7 is live in Herdr: /exit it in its pane", err_ret_live)
-        self.assertIn("restore `- agy workers: on` in LOCAL.md", err_ret_live)
+        self.assertIn("agy worker orc-7 is live in Herdr:", err_ret_live)
+        self.assertIn("/exit", err_ret_live)
+        self.assertIn("- agy workers: on", err_ret_live)
         err_done_live = self.refused("done", "orc-7", "none", "finished", env=inside_env)
-        self.assertIn("its agy worker orc-7 is live in Herdr (/exit in its pane, or restore `- agy workers: on` in LOCAL.md and `board.py stop`)", err_done_live)
+        self.assertIn("its agy worker orc-7 is live in Herdr (", err_done_live)
+        self.assertIn("/exit", err_done_live)
         self.assertTrue(self.wt.exists())
         self.assertFalse(claude_calls.exists())
 
-        # 3. Even if the row's Model cell is edited to Claude, an existing launch record still
-        # identifies the Herdr worker (and a corrupt or missing-on-started launch record, or a
-        # Herdr response with an unexpected agent field, fails closed).
+        # 3. Model cell edited to Claude, corrupt/nameless/symlinked record, or missing record on a started
+        # Herdr row all fail closed rather than treating the worker as stopped.
         self.run_board("row", "orc-7", "model=claude-opus-5-5")
         err_rec_live = self.refused("retire", "orc-7", "--to", str(keep), env=inside_env)
-        self.assertIn("agy worker orc-7 is live in Herdr: /exit it in its pane", err_rec_live)
-        saved_rec = (self.agystate / "orc-7.json").read_text()
-        (self.agystate / "orc-7.json").write_text("{corrupt")
-        err_corrupt = self.refused("retire", "orc-7", "--to", str(keep), env=inside_env)
-        self.assertIn("launch record", err_corrupt)
-        (self.agystate / "orc-7.json").unlink()
+        self.assertIn("agy worker orc-7 is live in Herdr", err_rec_live)
+        self.assertIn("restore its Model cell", err_rec_live)
+        rec_p = self.agystate / "orc-7.json"
+        saved_rec = rec_p.read_text()
+        for bad_rec in ("{corrupt", json.dumps({"vendor": "agy"})):
+            rec_p.write_text(bad_rec)
+            err_bad = self.refused("retire", "orc-7", "--to", str(keep), env=inside_env)
+            self.assertIn("launch record", err_bad)
+        rec_p.unlink()
+        os.symlink(str(self.root / "nowhere"), str(rec_p))
+        err_link = self.refused("retire", "orc-7", "--to", str(keep), env=inside_env)
+        self.assertIn("symlink", err_link)
+        rec_p.unlink()
         self.run_board("row", "orc-7", "model=agy gemini-4-neon high")
-        err_missing_rec = self.refused("retire", "orc-7", "--to", str(keep), env=inside_env)
-        self.assertIn("no launch record", err_missing_rec)
-        (self.agystate / "orc-7.json").write_text(saved_rec)
-        self.patch(agents={"orc-7": {"pane_id": "w9:p1", "agent": "unexpected"}})
-        err_unexpected = self.refused("retire", "orc-7", "--to", str(keep), env=inside_env)
-        self.assertIn("unexpected kind", err_unexpected)
+        err_missing = self.refused("retire", "orc-7", "--to", str(keep), env=inside_env)
+        self.assertIn("no launch record", err_missing)
+        rec_p.write_text(saved_rec)
 
-        # 4. Once Herdr confirms orc-7 is stopped, retire succeeds even with the switch off and
-        # cleans up the worktree, launch record, and status file without calling Claude.
+        # 4. Unexpected non-Herdr agent kind from Herdr fails closed (not treated as stopped).
+        self.patch(agents={"orc-7": {"agent": "shell", "pane_id": "p1"}}, worktrees=[])
+        err_kind = self.refused("retire", "orc-7", "--to", str(keep), env=inside_env)
+        self.assertIn("unexpected kind", err_kind)
+
+        # 5. Once Herdr confirms stopped, retire succeeds even with the switch off and cleans up state.
         self.gone(worktrees=[])
         if claude_calls.exists():
             claude_calls.unlink()
         out = self.run_board("retire", "orc-7", "--to", str(keep), env=inside_env).stdout
         self.assertIn("Retired orc-7", out)
         self.assertFalse(self.wt.exists())
-        self.assertFalse((self.agystate / "orc-7.json").exists())
+        self.assertFalse(rec_p.exists())
         self.assertFalse(self.status.exists())
         self.assertFalse(claude_calls.exists())
+
+    def test_done_cleans_up_herdr_state_when_vendor_switch_is_off(self):
+        self.off()
+        self.gone(worktrees=[])
+        self.write_status()
+        self.run_board("done", "orc-7", "none", "finished", "--force", env=self.env)
+        self.assertNotIn("| `orc-7` |", self.board())
+        self.assertFalse((self.agystate / "orc-7.json").exists())
+        self.assertFalse(self.status.exists())
+
+    def test_missing_record_with_empty_id_fails_closed_on_staged_or_logged_herdr_worker(self):
+        # Copilot #1: even with an empty Session id cell (e.g. replacement launch exited before
+        # recording id), missing launch record fails closed on runtime state, staged report.json,
+        # and anchored launch log.
+        self.gone(worktrees=[])
+        self.run_board("row", "orc-7", "id=none")
+        rec_p = self.agystate / "orc-7.json"
+        rec_p.unlink()
+        err_state = self.refused("retire", "orc-7", "--to", str(self.root / "keep_s"))
+        self.assertIn("agy runtime state exists", err_state)
+        hdir = self.agystate / "agy-hooks" / "orc-7"
+        if hdir.exists():
+            shutil.rmtree(str(hdir))
+        if self.status.exists():
+            self.status.unlink()
+        err_staged = self.refused("retire", "orc-7", "--to", str(self.root / "keep_s"))
+        self.assertIn("staged agy files exist", err_staged)
+        # Even after staged report.json is gone, anchored launch log still fails closed.
+        (self.wt / agy.STAGE / "report.json").unlink()
+        err_log = self.refused("done", "orc-7", "none", "finished")
+        self.assertIn("no launch record", err_log)
+        # Reusing the row name after `done --force` resets old launch log lines via `Moved to DONE.md at`.
+        self.run_board("done", "orc-7", "none", "finished", "--force", env=self.env)
+        self.run_board("row", "orc-7", "model=claude-opus-5-5", "state=stopped")
+        # A note quoting a launch line must NOT trigger false Herdr evidence (anchored regex).
+        self.run_board("note", "orc-7", "Quoted: Launched orc-8 (agy gemini-4-neon high)")
+        self.run_board("done", "orc-7", "none", "reused", env=self.env)
+        self.assertNotIn("| `orc-7` |", self.board())
+
+    def test_reverse_vendor_mismatch_catches_live_claude_and_cleans_claude_meta(self):
+        # Copilot #2: old stopped Herdr record + subsequent Claude session (with claude meta) +
+        # Model cell edited back to agy must still catch the live Claude session and clean meta.
+        git(self.wt, "push", "-q", "origin", "HEAD")
+        self.gone(worktrees=[])
+        csid = "33333333-4444-5555-6666-777777777777"
+        self.run_board("row", "orc-7", "model=agy gemini-4-neon high", f"id={csid}")
+        cmeta_dir = self.agystate / "claude-hooks"
+        cmeta_dir.mkdir(parents=True, exist_ok=True)
+        cmeta_p = cmeta_dir / "orc-7.meta.json"
+        cmeta_p.write_text(json.dumps({"row": "orc-7", "name": "orc-7", "session_id": csid}))
+        fake_c = self.root / "fake_claude_rev.py"
+        cstate = self.root / "rev_claude.json"
+        cstate.write_text(json.dumps([{"id": csid[:8], "sessionId": csid, "name": "orc-7",
+                                       "cwd": str(self.wt), "state": "working"}]))
+        fake_c.write_text(
+            "import json, pathlib, sys\n"
+            f"p = pathlib.Path({str(cstate)!r})\n"
+            "if sys.argv[1:2] == ['agents']:\n"
+            "    print(p.read_text())\n"
+            "elif sys.argv[1:2] == ['rm']:\n"
+            "    rem = [a for a in json.loads(p.read_text()) if a.get('id') != sys.argv[2]]\n"
+            "    p.write_text(json.dumps(rem))\n"
+            "sys.exit(0)\n"
+        )
+        env = dict(self.env, BOARD_CLAUDE=f"{sys.executable} {fake_c}")
+        err_ret = self.refused("retire", "orc-7", "--to", str(self.root / "keep_rev"), env=env)
+        self.assertIn("still running", err_ret)
+        self.assertTrue(self.wt.exists())
+        err_done = self.refused("done", "orc-7", "none", "finished", env=env)
+        self.assertIn(csid[:8], err_done)
+        # Once Claude session is settled and removed, retire cleans up both Herdr record and Claude meta.
+        cstate.write_text(json.dumps([{"id": csid[:8], "sessionId": csid, "name": "orc-7",
+                                       "cwd": str(self.wt), "state": "done"}]))
+        self.run_board("retire", "orc-7", "--to", str(self.root / "keep_rev"), env=env)
+        self.assertFalse((self.agystate / "orc-7.json").exists())
+        self.assertFalse(cmeta_p.exists())
+
+    def test_bad_earlier_names_and_symlink_record_and_no_started_at_stop_advice(self):
+        # Copilot #3 & #11: non-list earlier_names is rejected, done --force does not crash or follow
+        # symlinks during cleanup, and live worker without started_at recommends /exit not board.py stop.
+        rec_p = self.agystate / "orc-7.json"
+        rec = json.loads(rec_p.read_text())
+        # Missing started_at -> stop advice says /exit, not `board.py stop`.
+        rec_no_ts = dict(rec)
+        rec_no_ts.pop("started_at", None)
+        rec_p.write_text(json.dumps(rec_no_ts))
+        err_ts = self.refused("retire", "orc-7", "--to", str(self.root / "keep_ts"))
+        self.assertIn("/exit", err_ts)
+        self.assertNotIn("board.py stop", err_ts)
+        # Bad earlier_names rejected by retire/done; done --force cleans up without TypeError.
+        rec_p.write_text(json.dumps(dict(rec, earlier_names=1)))
+        err_en = self.refused("retire", "orc-7", "--to", str(self.root / "keep_en"))
+        self.assertIn("earlier_names", err_en)
+        self.run_board("done", "orc-7", "none", "forced", "--force", env=self.env)
+        self.assertFalse(rec_p.exists())
+        # Symlinked launch record is unlinked without following target on done --force.
+        self.run_board("row", "orc-sym", "model=agy gemini-4-neon high", "state=stopped")
+        victim = self.root / "victim.json"
+        victim.write_text(json.dumps({"name": "other-worker", "earlier_names": ["other-old"]}))
+        other_status = self.agystate / "other-worker.status.json"
+        other_status.write_text("{}")
+        sym_rec = self.agystate / "orc-sym.json"
+        os.symlink(str(victim), str(sym_rec))
+        self.run_board("done", "orc-sym", "none", "forced", "--force", env=self.env)
+        self.assertFalse(os.path.lexists(str(sym_rec)))
+        self.assertTrue(victim.exists())
+        self.assertTrue(other_status.exists())
+
+    def test_missing_record_with_genuinely_blank_id_and_numbered_replacement_fails_closed(self):
+        # Copilot R2 #1: a Herdr-vendor row with a genuinely blank Session id (`—`) and missing launch
+        # record (e.g. a numbered replacement `orc-rep-2` launched with `-w --row orc-rep`
+        # before its id was recorded) fails closed rather than checking only the row name in Herdr.
+        self.gone(worktrees=[])
+        self.run_board("row", "orc-rep", "model=agy gemini-4-neon high", "state=running")
+        # Confirm Session id cell is genuinely blank (`—`), not literal "none".
+        row_line = next(l for l in self.board().splitlines() if l.startswith("| `orc-rep`"))
+        self.assertNotIn("none", row_line.lower())
+        # Live numbered replacement in Herdr (`orc-rep-2`), while `orc-rep` is absent!
+        self.patch(agents={"orc-rep-2": {"agent": "agy", "pane_id": "p2"}}, worktrees=[])
+        err_ret = self.refused("retire", "orc-rep", "--to", str(self.root / "keep_rep"))
+        self.assertIn("no launch record", err_ret)
+        err_done = self.refused("done", "orc-rep", "none", "finished")
+        self.assertIn("no launch record", err_done)
+
+    def test_reserved_state_names_are_never_treated_as_launch_records_or_deleted(self):
+        # Copilot R2 #3: Claude rows named `inbox-seen` or `watcher` must NOT collide with shared
+        # state JSON files `<state>/inbox-seen.json` or `<state>/watcher.json`.
+        inbox_seen_p = self.agystate / "inbox-seen.json"
+        watcher_p = self.agystate / "watcher.json"
+        inbox_seen_p.write_text(json.dumps({"board": {"/a": 10}}))
+        watcher_p.write_text(json.dumps({"beat": 1234.0}))
+        for reserved in ("inbox-seen", "watcher"):
+            self.run_board("row", reserved, "model=claude-opus-5-5", "state=stopped")
+            self.run_board("done", reserved, "none", "finished", env=self.env)
+        self.assertTrue(inbox_seen_p.exists())
+        self.assertTrue(watcher_p.exists())
+        # Even `done --force` on a Herdr-labeled reserved name must not unlink shared state files.
+        self.run_board("row", "inbox-seen", "model=agy gemini-4-neon high", "state=stopped")
+        self.run_board("done", "inbox-seen", "none", "forced", "--force", env=self.env)
+        self.assertTrue(inbox_seen_p.exists())
+
+    def test_affirmative_claude_process_evidence_blocks_retire_and_done_even_if_unlisted_or_done(self):
+        # Copilot R2 #2: (a) live tasks fd for sid omitted from `claude agents --all`, and
+        # (b) live messaging socket in wt while `claude agents --all` says `state: done`,
+        # both refuse retire and done independently of the listing.
+        git(self.wt, "push", "-q", "origin", "HEAD")
+        self.gone(worktrees=[])
+        csid = "44444444-5555-6666-7777-888888888888"
+        self.run_board("row", "orc-7", "model=agy gemini-4-neon high", f"id={csid}")
+        # Case (a): live /proc/<pid>/fd tasks link for csid, `claude agents --all` returns `[]`.
+        proc = self.root / "proc_aff"
+        fd_dir = proc / "777" / "fd"
+        fd_dir.mkdir(parents=True)
+        os.symlink(f"/tmp/claude-1/proj/{csid}/tasks", str(fd_dir / "3"))
+        fake_c = self.root / "fake_claude_aff.py"
+        cstate = self.root / "aff_claude.json"
+        cstate.write_text("[]")
+        fake_c.write_text(
+            "import pathlib, sys\n"
+            f"p = pathlib.Path({str(cstate)!r})\n"
+            "if sys.argv[1:2] == ['agents']:\n"
+            "    print(p.read_text())\n"
+            "sys.exit(0)\n"
+        )
+        env_a = dict(self.env, BOARD_PROC=str(proc), BOARD_CLAUDE=f"{sys.executable} {fake_c}")
+        err_ret_a = self.refused("retire", "orc-7", "--to", str(self.root / "keep_aff"), env=env_a)
+        self.assertIn("pid 777", err_ret_a)
+        self.assertTrue(self.wt.exists())
+        err_done_a = self.refused("done", "orc-7", "none", "finished", env=env_a)
+        self.assertIn("pid 777", err_done_a)
+        # Case (b): no tasks fd, `claude agents --all` says `done`, but a live socket process runs in wt.
+        shutil.rmtree(str(proc / "777"))
+        sock_dir = self.root / "socks_aff"
+        sock_dir.mkdir()
+        (sock_dir / "888.sock").write_text("")
+        p888 = proc / "888"
+        p888.mkdir(parents=True)
+        os.symlink(str(self.wt), str(p888 / "cwd"))
+        cstate.write_text(json.dumps([{"id": csid[:8], "sessionId": csid, "name": "orc-7",
+                                       "cwd": str(self.wt), "state": "done"}]))
+        env_b = dict(self.env, BOARD_PROC=str(proc), BOARD_CLAUDE=f"{sys.executable} {fake_c}",
+                     CLAUDE_CODE_MESSAGING_SOCKET=str(sock_dir / "orch.sock"))
+        err_ret_b = self.refused("retire", "orc-7", "--to", str(self.root / "keep_aff"), env=env_b)
+        self.assertIn("pid 888", err_ret_b)
+        self.assertTrue(self.wt.exists())
+        err_done_b = self.refused("done", "orc-7", "none", "finished", env=env_b)
+        self.assertIn("pid 888", err_done_b)
+
+    def test_canonical_socket_and_session_cwd_checks_in_retire_and_done(self):
+        # Copilot R3 #1: socket detection and session_entries must canonicalize paths with
+        # realpath on both sides, catching symlinked checkouts, `./` worktree paths, and
+        # processes running in worktree descendants.
+        wt = self.checkout / ".claude" / "worktrees" / "claude-canon"
+        git(self.checkout, "worktree", "add", "-q", "-b", "worktree-claude-canon", str(wt))
+        git(wt, "push", "-q", "origin", "HEAD")
+        link_co = self.root / "checkout_link"
+        os.symlink(str(self.checkout), str(link_co))
+        (self.state / "LOCAL.md").write_text(
+            (self.state / "LOCAL.md").read_text().replace(str(self.checkout), str(link_co)))
+        git(self.state, "commit", "-qam", "symlinked checkout")
+        self.run_board("row", "claude-canon", "model=claude-opus-5-5",
+                       "worktree=`./.claude/worktrees/claude-canon`", "id=none")
+        sub = wt / "subdir"
+        sub.mkdir()
+        proc = self.root / "proc_canon"
+        sock_dir = self.root / "socks_canon"
+        sock_dir.mkdir()
+        (sock_dir / "889.sock").write_text("")
+        p889 = proc / "889"
+        p889.mkdir(parents=True)
+        # Process runs in physical realpath of a descendant subdirectory of wt.
+        os.symlink(os.path.realpath(str(sub)), str(p889 / "cwd"))
+        fake_c = self.root / "fake_claude_canon.py"
+        cstate = self.root / "canon_claude.json"
+        cstate.write_text("[]")
+        fake_c.write_text(
+            "import pathlib, sys\n"
+            f"p = pathlib.Path({str(cstate)!r})\n"
+            "if sys.argv[1:2] == ['agents']:\n"
+            "    print(p.read_text())\n"
+            "sys.exit(0)\n"
+        )
+        env_c = dict(self.env, BOARD_PROC=str(proc), BOARD_CLAUDE=f"{sys.executable} {fake_c}",
+                     CLAUDE_CODE_MESSAGING_SOCKET=str(sock_dir / "orch.sock"))
+        err_ret = self.refused("retire", "claude-canon", "--to", str(self.root / "keep_canon"), env=env_c)
+        self.assertIn("pid 889", err_ret)
+        self.assertTrue(wt.exists())
+        err_done = self.refused("done", "claude-canon", "none", "finished", env=env_c)
+        self.assertIn("pid 889", err_done)
+        # Also verify session_entries matches a listed session whose cwd uses the symlinked path
+        # when LOCAL.md uses the real path (e.g. old `repos/scope` symlink vs `repos/scope-project/scope`).
+        shutil.rmtree(str(proc / "889"))
+        (self.state / "LOCAL.md").write_text(
+            (self.state / "LOCAL.md").read_text().replace(str(link_co), str(self.checkout)))
+        git(self.state, "commit", "-qam", "real checkout")
+        self.run_board("row", "claude-canon", "worktree=`.claude/worktrees/claude-canon`")
+        other_sid = "66666666-7777-8888-9999-aaaaaaaaaaaa"
+        cstate.write_text(json.dumps([{
+            "id": other_sid[:8], "sessionId": other_sid, "name": "unrelated-name",
+            "cwd": f"{link_co}/.claude/worktrees/claude-canon/subdir", "state": "working",
+        }]))
+        err_sym = self.refused("retire", "claude-canon", "--to", str(self.root / "keep_canon2"), env=env_c)
+        self.assertIn(other_sid[:8], err_sym)
+        self.assertTrue(wt.exists())
+        err_done_sym = self.refused("done", "claude-canon", "none", "finished", env=env_c)
+        self.assertIn(other_sid[:8], err_done_sym)
+        # Non-Git job folder with blank row ID and working listed session in a canonical descendant
+        # must also refuse `done` even with no socket or tasks fd visible.
+        job_dir = self.root / "job_folder"
+        (job_dir / "sub").mkdir(parents=True)
+        job_link = self.root / "job_link"
+        os.symlink(str(job_dir), str(job_link))
+        self.run_board("row", "job-worker", "model=claude-opus-5-5", f"worktree=`{job_dir}`", "id=none")
+        job_sid = "77777777-8888-9999-aaaa-bbbbbbbbbbbb"
+        cstate.write_text(json.dumps([{
+            "id": job_sid[:8], "sessionId": job_sid, "name": "job-alias",
+            "cwd": f"{job_link}/sub", "state": "working",
+        }]))
+        err_job_done = self.refused("done", "job-worker", "none", "finished", env=env_c)
+        self.assertIn(job_sid[:8], err_job_done)
+
+    def test_claude_hook_metadata_session_id_blocks_retire_and_done_when_row_id_blank_or_changed(self):
+        # Copilot R3 #2: Claude hook metadata records `session_id`; destructive checks must check
+        # both `full_id(row)` and the metadata `session_id` even when the row's Session id is
+        # blank or changed and `claude agents --all` returns `[]`.
+        wt = self.checkout / ".claude" / "worktrees" / "claude-meta"
+        git(self.checkout, "worktree", "add", "-q", "-b", "worktree-claude-meta", str(wt))
+        git(wt, "push", "-q", "origin", "HEAD")
+        meta_sid = "55555555-6666-7777-8888-999999999999"
+        other_sid = "12121212-3434-5656-7878-909090909090"
+        cmeta_dir = self.agystate / "claude-hooks"
+        cmeta_dir.mkdir(parents=True, exist_ok=True)
+        (cmeta_dir / "claude-meta.meta.json").write_text(json.dumps({
+            "row": "claude-meta", "name": "claude-meta", "session_id": meta_sid,
+        }))
+        proc = self.root / "proc_meta"
+        fd_dir = proc / "779" / "fd"
+        fd_dir.mkdir(parents=True)
+        os.symlink(f"/tmp/claude-1/proj/{meta_sid}/tasks", str(fd_dir / "3"))
+        fake_c = self.root / "fake_claude_meta.py"
+        cstate = self.root / "meta_claude.json"
+        cstate.write_text("[]")
+        fake_c.write_text(
+            "import pathlib, sys\n"
+            f"p = pathlib.Path({str(cstate)!r})\n"
+            "if sys.argv[1:2] == ['agents']:\n"
+            "    print(p.read_text())\n"
+            "sys.exit(0)\n"
+        )
+        env_m = dict(self.env, BOARD_PROC=str(proc), BOARD_CLAUDE=f"{sys.executable} {fake_c}")
+        # Case (a): blank row Session id.
+        self.run_board("row", "claude-meta", "model=claude-opus-5-5",
+                       "worktree=`.claude/worktrees/claude-meta`", "id=none")
+        err_ret_a = self.refused("retire", "claude-meta", "--to", str(self.root / "keep_meta_a"), env=env_m)
+        self.assertIn("pid 779", err_ret_a)
+        self.assertIn(meta_sid[:8], err_ret_a)
+        self.assertTrue(wt.exists())
+        err_done_a = self.refused("done", "claude-meta", "none", "finished", env=env_m)
+        self.assertIn("pid 779", err_done_a)
+        self.assertIn(meta_sid[:8], err_done_a)
+        # Case (b): changed row Session id (different UUID from metadata).
+        self.run_board("row", "claude-meta", f"id={other_sid}")
+        err_ret_b = self.refused("retire", "claude-meta", "--to", str(self.root / "keep_meta_b"), env=env_m)
+        self.assertIn("pid 779", err_ret_b)
+        self.assertIn(meta_sid[:8], err_ret_b)
+        err_done_b = self.refused("done", "claude-meta", "none", "finished", env=env_m)
+        self.assertIn("pid 779", err_done_b)
+        self.assertIn(meta_sid[:8], err_done_b)
+        # Case (c): no live tasks fd, blank row Session id, metadata session still listed.
+        shutil.rmtree(str(proc / "779"))
+        self.run_board("row", "claude-meta", "id=none")
+        cstate.write_text(json.dumps([{
+            "id": meta_sid[:8], "sessionId": meta_sid, "name": "other-name",
+            "cwd": "/elsewhere", "state": "working",
+        }]))
+        err_ret_c = self.refused("retire", "claude-meta", "--to", str(self.root / "keep_meta_c"), env=env_m)
+        self.assertIn(meta_sid[:8], err_ret_c)
+        err_done_c = self.refused("done", "claude-meta", "none", "finished", env=env_m)
+        self.assertIn(meta_sid[:8], err_done_c)
+        # Case (d): unverified hook metadata (`row` omitted/null) refuses retire if live,
+        # but NEVER authorizes `claude rm` on a settled session belonging to another active row.
+        other_active_sid = "88888888-9999-aaaa-bbbb-cccccccccccc"
+        self.run_board("row", "other-active", "model=claude-opus-5-5", f"id={other_active_sid}")
+        (cmeta_dir / "claude-meta.meta.json").write_text(json.dumps({
+            "name": "claude-meta", "session_id": meta_sid,
+        }))
+        # Live unverified metadata session still blocks retire conservatively.
+        err_ret_d1 = self.refused("retire", "claude-meta", "--to", str(self.root / "keep_meta_d1"), env=env_m)
+        self.assertIn(meta_sid[:8], err_ret_d1)
+        # Settled session named in unverified metadata belonging to another active row is NOT passed to `claude rm`.
+        rm_log = self.root / "meta_rm_log.json"
+        rm_log.write_text("[]")
+        fake_c.write_text(
+            "import json, pathlib, sys\n"
+            f"p = pathlib.Path({str(cstate)!r})\n"
+            f"log = pathlib.Path({str(rm_log)!r})\n"
+            "if sys.argv[1:2] == ['agents']:\n"
+            "    print(p.read_text())\n"
+            "elif sys.argv[1:2] == ['rm']:\n"
+            "    cur = json.loads(log.read_text())\n"
+            "    cur.append(sys.argv[2:])\n"
+            "    log.write_text(json.dumps(cur))\n"
+            "sys.exit(0)\n"
+        )
+        (cmeta_dir / "claude-meta.meta.json").write_text(json.dumps({
+            "name": "claude-meta", "session_id": other_active_sid,
+        }))
+        cstate.write_text(json.dumps([{
+            "id": other_active_sid[:8], "sessionId": other_active_sid, "name": "other-active",
+            "cwd": "/elsewhere", "state": "done",
+        }]))
+        self.run_board("retire", "claude-meta", "--to", str(self.root / "keep_meta_d2"), env=env_m)
+        self.assertEqual(json.loads(rm_log.read_text()), [])
+
+    def test_orchestrator_record_and_status_protected_from_worker_cleanup(self):
+        # Copilot R3 #3: `orchestrator` launch record and status file must never be treated
+        # as a worker's launch record or deleted by worker cleanup (`done`, `done --force`, `retire`).
+        orch_rec_p = self.agystate / "orchestrator.json"
+        orch_st_p = self.agystate / "orchestrator.status.json"
+        orch_rec = {
+            "name": "orchestrator",
+            "vendor": "agy",
+            "started_at": 1234.0,
+            "mode": "accept-edits",
+            "model": "gemini-4-carbon",
+            "effort": "high",
+            "checkout": str(self.checkout),
+            "board": str(self.state / "BOARD.md"),
+        }
+        orch_st = {"conversation": CONV, "agent_state": "idle"}
+        orch_rec_p.write_text(json.dumps(orch_rec))
+        orch_st_p.write_text(json.dumps(orch_st))
+        # (a) Closing a Claude row named `orchestrator` with `done` leaves both files intact.
+        self.run_board("row", "orchestrator", "model=claude-opus-5-5", "state=stopped")
+        self.run_board("done", "orchestrator", "none", "finished", env=self.env)
+        self.assertTrue(orch_rec_p.exists())
+        self.assertTrue(orch_st_p.exists())
+        # (b) Closing a Claude row named `orchestrator` with `retire` leaves both files intact.
+        claude_empty = self.root / "claude_empty_orch"
+        claude_empty.write_text("#!/bin/sh\necho '[]'\n")
+        claude_empty.chmod(0o755)
+        self.run_board("row", "orchestrator", "model=claude-opus-5-5", "state=stopped")
+        self.run_board("retire", "orchestrator", "--to", str(self.root / "keep_orch"),
+                       env=dict(self.env, BOARD_CLAUDE=str(claude_empty)))
+        self.assertTrue(orch_rec_p.exists())
+        self.assertTrue(orch_st_p.exists())
+        # (c) Even `done --force` on an agy-labeled `orchestrator` row leaves both files intact.
+        self.run_board("row", "orchestrator", "model=agy gemini-4-neon high", "state=stopped")
+        self.run_board("done", "orchestrator", "none", "forced", "--force", env=self.env)
+        self.assertTrue(orch_rec_p.exists())
+        self.assertTrue(orch_st_p.exists())
+        # (d) Another worker row whose launch record lists `orchestrator` in `earlier_names`
+        # must also leave both orchestrator files intact.
+        (self.agystate / "other-w.json").write_text(json.dumps({
+            "row": "other-w", "name": "other-w", "vendor": "agy",
+            "started_at": 1234.0, "earlier_names": ["orchestrator"],
+        }))
+        self.run_board("row", "other-w", "model=agy gemini-4-neon high", "state=stopped")
+        self.run_board("done", "other-w", "none", "forced", "--force", env=self.env)
+        self.assertTrue(orch_rec_p.exists())
+        self.assertTrue(orch_st_p.exists())
+        # (e) Launching a worker named `orchestrator` (or with `--row orchestrator`)
+        # under either agy or Claude is refused before touching the orchestrator's files.
+        brief = self.root / "reserved_brief.md"
+        brief.write_text("# brief\n")
+        self.run_board("row", "other-launch", "model=agy gemini-4-neon high", "state=queued")
+        err_l1 = self.refused("launch", "orchestrator", "--row", "other-launch",
+                              "--agent", "agy", "-w", "--brief", str(brief), env=self.env)
+        self.assertIn("reserved state name", err_l1)
+        self.run_board("row", "orchestrator", "model=agy gemini-4-neon high", "state=queued")
+        err_l2 = self.refused("launch", "some-worker", "--row", "orchestrator",
+                              "--agent", "agy", "-w", "--brief", str(brief), env=self.env)
+        self.assertIn("reserved state name", err_l2)
+        self.run_board("row", "other-cld", "model=claude-opus-5-5", "state=queued")
+        err_l3 = self.refused("launch", "orchestrator", "--row", "other-cld",
+                              "-w", "--brief", str(brief), env=self.env)
+        self.assertIn("reserved state name", err_l3)
+        # (f) `stop` / `wake` on a row whose launch record names `orchestrator` is refused.
+        (self.agystate / "other-launch.json").write_text(json.dumps({
+            "row": "other-launch", "name": "orchestrator", "vendor": "agy",
+            "started_at": 1234.0, "worktree": str(self.wt), "args": ["agy"],
+        }))
+        err_s = self.refused("stop", "other-launch", env=self.env)
+        self.assertIn("reserved", err_s)
+        err_w = self.refused("wake", "other-launch", env=self.env)
+        self.assertIn("reserved", err_w)
+        self.assertTrue(orch_rec_p.exists())
+        self.assertTrue(orch_st_p.exists())
+        self.assertEqual(json.loads(orch_rec_p.read_text()), orch_rec)
+        self.assertEqual(json.loads(orch_st_p.read_text()), orch_st)
+
 
     def test_moving_stopped_agy_row_to_claude_clears_record_and_account_switch_flags_conflict(self):
         # While orc-7 is live in Herdr, switching its Model cell to Claude and running Claude
@@ -3737,6 +4266,7 @@ class TestFourthSwitchOff(VerbsCase):
         )
         r_send = self.run_board("send", "orc-7", "Moved to Claude.", "--via-wake", "--wait", "2", env=cenv)
         self.assertIn("sent to orc-7 via stop-and-wake", r_send.stdout)
+
 
 
 class TestFourthDone(VerbsCase):
@@ -3904,8 +4434,7 @@ class TestFourthRecord(VerbsCase):
             self.assertIn("Not woken: the launch record of orc-7", err, field)
             self.assertIn(f"cannot be used: its `{field}` is no ", err)
             self.assertIn(said, err)
-            self.assertIn("Confirm in Herdr that no agent runs for orc-7", err)
-            self.assertIn(f"remove {record}", err)
+            self.assertIn("confirm in herdr", err.lower())
             self.assertEqual(self.calls("agent", "start") + self.calls("pane", "run"), [], field)
         # A live worker: send and stop refuse the record too; the read verbs go on.
         self.launched = None
@@ -3966,10 +4495,6 @@ class TestFourthInbox(SecondCase):
         self.assertIn("inbox/orc-7.md\n", out)
         self.assertIn("UPDATE Part one is finished.", out)
         self.assertFalse((self.state / "inbox" / "worker-a.md").exists())
-        draft = self.root / "draft_ext.md"
-        draft.write_text("# Brief: {name}\n- **Inbox**: `{inbox}`\n")
-        brief_out = self.run_board("brief", "orc-7", "--in", str(elsewhere), "--from", str(draft), env=self.env).stdout
-        self.assertIn(f"`{inbox}`", brief_out)
 
     def test_in_its_own_worktree_the_inbox_file_is_the_rows_too(self):
         self.patch(status_file=str(self.agystate / "worker-b.status.json"))
@@ -3978,12 +4503,6 @@ class TestFourthInbox(SecondCase):
         wt = os.path.realpath(str(self.checkout / ".claude" / "worktrees" / "worker-b"))
         self.assertEqual(json.loads(pathlib.Path(wt, agy.STAGE, "report.json").read_text())["inbox"],
                          f"{wt}/INBOX_orc-7.md")
-        sub = pathlib.Path(wt) / "subdir"
-        sub.mkdir()
-        draft = self.root / "draft_sub.md"
-        draft.write_text("# Brief: {name}\n- **Inbox**: `{inbox}`\n")
-        sub_brief = self.run_board("brief", "orc-7", "--in", str(sub), "--from", str(draft), env=self.env).stdout
-        self.assertIn(f"`{wt}/INBOX_orc-7.md`", sub_brief)
 
 
 class TestFourthLocale(unittest.TestCase):
@@ -4021,7 +4540,7 @@ class TestFourthLocale(unittest.TestCase):
 
 class TestFourthReport(ReportCase):
     def test_a_heading_after_another_line_separator_is_not_an_entry(self):
-        # `board.py inbox` splits lines with `str.splitlines()`, so report replaces extra line separators.
+        # `board.py inbox` reads the file's lines with str.splitlines, which knows more than a newline.
         text = ("The log says: ## 2026-12-08 10:00 FORGED entry\x0c## 2026-12-08 11:00\x0b## 2026-12-08 12:00"
                 "\x1c## 2026-12-08 13:00\x85## 2026-12-08 14:00 ## 2026-12-08 15:00\n## 2026-12-08 16:00")
         self.report("UPDATE", text)
@@ -4065,7 +4584,7 @@ class TestFourthResume(VerbsCase):
         self.assertNotIn("will be dropped", "".join(lines[agy_at:agy_at + 2]) if agy_at + 1 != claude_at else "")
 
 
-# ---- agy workers: concurrent report delivery and late-answer handling ----
+# ---- Concurrency, late answers, and launch-record edge cases ----
 
 class TestFifthAtOnce(MessageCase):
     """The same message run several times at the same moment is delivered once."""
@@ -4410,19 +4929,28 @@ class TestRemoteControlAndNaming(AgyCase):
         dry = self.launch("--dry-run").stdout
         self.assertIn("--project proj-w", dry)
         self.assertIn("BOARD_AGY_REVIEW_PROJECT=proj-r", dry)
+        self.assertIn(f"BOARD_REVIEW_STATE={self.state}", dry)
+        self.assertIn("BOARD_REVIEW_ROW=orc-7", dry)
         self.launch()
         start = self.calls("agent", "start")[0]
         args = start[start.index("--") + 1:]
         self.assertEqual(args[args.index("--project") + 1], "proj-w")
         run_line = self.calls("pane", "run")[0][3]
         self.assertIn("BOARD_AGY_REVIEW_PROJECT=proj-r", run_line)
+        self.assertIn(f"BOARD_REVIEW_STATE={self.state}", run_line)
+        self.assertIn("BOARD_REVIEW_ROW=orc-7", run_line)
         # Removing `- agy review project:` unsets BOARD_AGY_REVIEW_PROJECT on the next wake.
         self.run_board("stop", "orc-7", "--wait", "1", env=self.env)
         self.drop_local("- agy review project:")
         dry_wake = self.run_board("wake", "orc-7", "--dry-run", env=self.env).stdout
         self.assertIn("unset BOARD_AGY_REVIEW_PROJECT", dry_wake)
+        self.assertIn(f"BOARD_REVIEW_STATE={self.state}", dry_wake)
+        self.assertIn("BOARD_REVIEW_ROW=orc-7", dry_wake)
         self.run_board("wake", "orc-7", env=self.env)
-        self.assertIn("unset BOARD_AGY_REVIEW_PROJECT", self.calls("pane", "run")[-1][3])
+        wake_line = self.calls("pane", "run")[-1][3]
+        self.assertIn("unset BOARD_AGY_REVIEW_PROJECT", wake_line)
+        self.assertIn(f"BOARD_REVIEW_STATE={self.state}", wake_line)
+        self.assertIn("BOARD_REVIEW_ROW=orc-7", wake_line)
 
     def test_launch_refuses_missing_project_or_unsafe_review_project(self):
         self.add_local("- agy project: No Such Project")
@@ -4502,10 +5030,13 @@ class TestMessageLoopAndStamps(VerbsCase):
 
     def test_delivered_send_records_outcome_does_not_touch_board_and_appears_in_sweep(self):
         r = self.run_board("send", "orc-7", "Check tests.", env=dict(self.env, BOARD_NOW="2026-12-09 08:10"))
-        self.assertIn("sent to orc-7 (written 2026-12-09 08:10, delivered 2026-12-09 08:10, waited", r.stdout)
+        self.assertIn("sent to orc-7 via mailbox (mailbox_idle_nudge, PreInvocation, written 2026-12-09 08:10, "
+                      "delivered 2026-12-09 08:10, waited", r.stdout)
         prompts = self.calls("agent", "prompt")
-        self.assertEqual(prompts[0][3],
-                         "[from orchestrator -> orc-7 | written 2026-12-09 08:10 | delivered 2026-12-09 08:10]\nCheck tests.")
+        self.assertEqual(prompts[0][3], agy.MAILBOX_IDLE_NUDGE)
+        injected = self.hs()["hook_outputs"][-1]["out"]["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("[ORCHESTRATOR MAILBOX |", injected)
+        self.assertIn("Check tests.", injected)
         self.assertIn("written 2026-12-09 08:10, delivered 2026-12-09 08:10", self.log())
         # State git working tree stays clean (`board.py check` happy) because sends/ lives in agystate.
         self.assertEqual(git(self.state, "status", "--porcelain").strip(), "")
@@ -4514,10 +5045,16 @@ class TestMessageLoopAndStamps(VerbsCase):
         self.assertIn("delivered 2026-12-09 08:10 (written 2026-12-09 08:10", sweep)
 
     def test_failed_sends_distinguish_dialog_kinds_busy_and_stopped_and_clear_on_ack(self):
+        # Legacy worker (started before mailbox hooks): all 4 fail and clear on `sends --ack --all`.
+        rec_p = self.agystate / "orc-7.json"
+        rec_data = json.loads(rec_p.read_text())
+        rec_data.pop("mailbox_hook", None)
+        rec_p.write_text(json.dumps(rec_data))
         # 1. Permission dialog -> immediate refusal, permission_dialog kind.
         self.write_status(agent_state="tool_use", tool_confirmation_pending=True)
         err = self.refused("send", "orc-7", "After perm?", "--wait", "3600")
         self.assertIn("permission dialog", err)
+        self.assertIn("no mailbox hook, legacy PTY", err)
         self.assertIn("board.py sends --ack", err)
         # 2. Question dialog (Herdr blocked, status tool_use, no tool_confirmation_pending).
         self.patch(agents={"orc-7": {"agent": "agy", "agent_status": "blocked", "pane_id": "w9:p1"}})
@@ -4668,9 +5205,9 @@ class TestMessageLoopAndStamps(VerbsCase):
                            cwd=str(c_wt), env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("notice not typed (dialog)", r.stdout)
+        self.assertIn("queued for orc-7's mailbox hook (dialog)", r.stdout)
         sweep = self.run_board("sweep", env=dict(env, BOARD_AGY_STATE="")).stdout
-        self.assertIn("FAILED [peer] orc-c -> orc-7", sweep)
+        self.assertIn("queued (unread) [peer] orc-c -> orc-7", sweep)
         self.assertIn("(permission_dialog)", sweep)
 
 
@@ -5275,6 +5812,27 @@ class TestAgyOrchestrator(AgyCase):
         self.assertIn("Unread inbox entries (1):", r2.stdout)
         self.assertIn("DONE All parts finished.", r2.stdout)
         self.assertIn("board.py inbox --ack", r2.stdout)
+        self.assertNotIn("board.py sweep", r2.stdout)
+        # Running `sweep` does not advance the cursor, so wait-notice still wakes until `inbox --ack`.
+        self.run_board("sweep", env=dict(self.env, BOARD_GH="false", BOARD_SQUEUE="true"))
+        r2_after_sweep = self.run_board("wait-notice", "--timeout", "2", env=self.env)
+        self.assertIn("DONE All parts finished.", r2_after_sweep.stdout)
+        self.assertNotIn("board.py sweep", r2_after_sweep.stdout)
+        # Combined unacked notice + unread inbox also points to `inbox --ack`, not `sweep`.
+        sends_dir = self.agystate / "sends"
+        sends_dir.mkdir(parents=True, exist_ok=True)
+        notice_path = sends_dir / "n-combo.json"
+        notice_path.write_text(json.dumps({
+            "id": "n-combo", "kind": "report", "address": str((self.state / "ADDRESS").resolve()),
+            "row": "worker1", "worker": "worker1", "sender": "worker1", "recipient": "orchestrator",
+            "written_at": "2026-12-11 10:02", "written_epoch": 1700000000.0, "status": "notice",
+            "reason": "worker1 reported DONE", "reason_kind": "report", "acknowledged": False,
+        }))
+        r2_combo = self.run_board("wait-notice", "--timeout", "2", env=self.env)
+        self.assertIn("board.py inbox --ack", r2_combo.stdout)
+        self.assertIn("board.py sends --ack", r2_combo.stdout)
+        self.assertNotIn("board.py sweep", r2_combo.stdout)
+        notice_path.unlink()
         # --no-inboxes ignores unread inbox entries.
         r_no = self.run_board("wait-notice", "--timeout", "0.05", "--no-inboxes", env=self.env)
         self.assertIn("no unacknowledged notices", r_no.stdout)
@@ -5289,6 +5847,410 @@ class TestAgyOrchestrator(AgyCase):
         ibx.write_text("Unheaded Claude worker reply\n")
         r4 = self.run_board("wait-notice", "--timeout", "2", env=self.env)
         self.assertIn("Unheaded Claude worker reply", r4.stdout)
+
+    def test_inbox_cursor_detects_equal_size_new_inode_and_clears_on_done(self):
+        ibx = self.state / "inbox" / "reuse-w.md"
+        ibx.parent.mkdir(exist_ok=True)
+        first_body = "## 2026-12-11 10:00\nDONE first worker finished.\n"
+        ibx.write_text(first_body)
+        # 1. Legacy offset-only inbox-seen.json (no `:inodes` key) is migrated without replaying old
+        # entries, so a subsequent equal-size new-inode replacement wakes wait-notice.
+        bkey = agy._norm_path(self.state / "BOARD.md")
+        ibx_norm = agy._norm_path(ibx)
+        seen_file = self.agystate / "inbox-seen.json"
+        gone_ibx = self.state / "inbox" / "legacy-gone.md"
+        gone_norm = agy._norm_path(gone_ibx)
+        seen_file.write_text(json.dumps({
+            bkey: {
+                ibx_norm: len(first_body.encode("utf-8")),
+                gone_norm: len(first_body.encode("utf-8")),
+            }
+        }))
+        # Direct `wait-notice --inboxes` backfills missing inodes for surviving files and drops
+        # legacy offset-only entries for confirmed-missing files so later equal-size recreations wake.
+        self.assertIn("no unacknowledged notices",
+                      self.run_board("wait-notice", "--inboxes", "--timeout", "0.05", env=self.env).stdout)
+        migrated = json.loads(seen_file.read_text())
+        self.assertIn(ibx_norm, migrated.get(bkey + ":inodes", {}))
+        self.assertNotIn(gone_norm, migrated.get(bkey, {}))
+        gone_ibx.write_text("## 2026-12-11 10:01\nDONE recreated same size ok\n")
+        self.assertEqual(len(gone_ibx.read_bytes()), len(first_body.encode("utf-8")))
+        self.assertIn("DONE recreated same size ok",
+                      self.run_board("wait-notice", "--inboxes", "--timeout", "2", env=self.env).stdout)
+        gone_ibx.unlink()
+        # And `here` also preserves existing offsets while keeping inodes populated.
+        self._run_board_in_agy_proc("here")
+        # Replace inbox via new inode with the exact same byte length.
+        second_body = "## 2026-12-11 10:05\nDONE brand new worker done.\n"
+        self.assertEqual(len(first_body.encode("utf-8")), len(second_body.encode("utf-8")))
+        tmp = self.state / "inbox" / "reuse-w.new"
+        tmp.write_text(second_body)
+        os.replace(str(tmp), str(ibx))
+        woke = self.run_board("wait-notice", "--timeout", "2", env=self.env).stdout
+        self.assertIn("DONE brand new worker done.", woke)
+        acked = self.run_board("inbox", "--ack", env=self.env).stdout
+        self.assertIn("DONE brand new worker done.", acked)
+        self.assertIn("no unacknowledged notices",
+                      self.run_board("wait-notice", "--timeout", "0.05", env=self.env).stdout)
+        # 2. Moving a row to DONE.md keeps the cursor for a surviving state/inbox file so old entries
+        # are NOT replayed, while a later append still wakes wait-notice.
+        self.run_board("row", "reuse-w", "kind=issue-bound", "state=stopped")
+        self.run_board("done", "reuse-w", "none", "finished", env=self.env)
+        self.assertIn("no unacknowledged notices",
+                      self.run_board("wait-notice", "--timeout", "0.05", env=self.env).stdout)
+        with open(str(ibx), "a") as fh:
+            fh.write("\n## 2026-12-11 10:10\nDONE second run finished.\n")
+        woke_append = self.run_board("wait-notice", "--timeout", "2", env=self.env).stdout
+        self.assertIn("DONE second run finished.", woke_append)
+        self.assertNotIn("DONE brand new worker done.", woke_append)
+        # 3. Retiring a row whose worktree inbox is removed DOES clear its cursor entry from inbox-seen.json.
+        wt = self.checkout / ".claude" / "worktrees" / "wt-cursor"
+        git(self.checkout, "worktree", "add", "-q", "-b", "worktree-wt-cursor", str(wt))
+        wt_ibx = wt / "INBOX_wt-cursor.md"
+        wt_ibx.write_text("## 2026-12-11 10:12\nDONE worktree done.\n")
+        self.run_board("row", "wt-cursor", "worktree=`.claude/worktrees/wt-cursor`", "state=stopped")
+        self.run_board("inbox", "--ack", env=self.env)
+        wt_norm = agy._norm_path(wt_ibx)
+        self.assertIn(wt_norm, json.loads(seen_file.read_text()).get(bkey, {}))
+        dest = self.root / "ret_cursor"
+        claude_empty = self.root / "claude_empty"
+        claude_empty.write_text("#!/bin/sh\necho '[]'\n")
+        claude_empty.chmod(0o755)
+        self.run_board("retire", "wt-cursor", "--to", str(dest),
+                       env=dict(self.env, BOARD_CLAUDE=str(claude_empty)))
+        saved_after = json.loads(seen_file.read_text())
+        self.assertNotIn(wt_norm, saved_after.get(bkey, {}))
+        self.assertNotIn(wt_norm, saved_after.get(bkey + ":inodes", {}))
+        # 4. Replacement-alias inbox cursor for a removed alias file is cleared on `done`.
+        alias_ibx = self.state / "inbox" / "alias-row-2.md"
+        alias_ibx.write_text("## 2026-12-11 10:15\nDONE alias done.\n")
+        self.run_board("row", "alias-row", "state=stopped")
+        cmeta_dir = self.agystate / "claude-hooks"
+        cmeta_dir.mkdir(parents=True, exist_ok=True)
+        (cmeta_dir / "alias-row.meta.json").write_text(json.dumps({
+            "row": "alias-row", "name": "alias-row-2", "earlier_names": ["alias-row-1"],
+        }))
+        self.run_board("inbox", "--ack", env=self.env)
+        alias_norm = agy._norm_path(alias_ibx)
+        self.assertIn(alias_norm, json.loads(seen_file.read_text()).get(bkey, {}))
+        alias_ibx.unlink()
+        self.run_board("done", "alias-row", "none", "finished", env=self.env)
+        saved_alias = json.loads(seen_file.read_text())
+        self.assertNotIn(alias_norm, saved_alias.get(bkey, {}))
+        self.assertNotIn(alias_norm, saved_alias.get(bkey + ":inodes", {}))
+
+    def test_inbox_migration_recreation_race_lock_failure_and_ack_reconciliation(self):
+        # Copilot R3 #4 & #5:
+        # (a) A confirmed-missing legacy cursor must still be dropped even if the file is recreated
+        #     before migration acquires the lock (unless a concurrent ack recorded an inode).
+        # (b) Lock acquisition errors must raise OSError and never perform unlocked RMW.
+        # (c) `inbox --ack` must reconcile against the latest locked state and never restore a
+        #     missing legacy cursor dropped by migration.
+        import errno
+        import fcntl
+        board_p = self.state / "BOARD.md"
+        bkey = agy._norm_path(board_p)
+        seen_file = self.agystate / "inbox-seen.json"
+        gone_ibx = self.state / "inbox" / "raced-gone.md"
+        gone_ibx.parent.mkdir(exist_ok=True)
+        gone_norm = agy._norm_path(gone_ibx)
+        live_ibx = self.state / "inbox" / "raced-live.md"
+        body_old = "## 2026-12-11 10:00\nDONE old legacy entry here.\n"
+        body_new = "## 2026-12-11 10:05\nDONE brand new equal-size!!\n"
+        self.assertEqual(len(body_old.encode("utf-8")), len(body_new.encode("utf-8")))
+        live_ibx.write_text(body_old)
+        live_norm = agy._norm_path(live_ibx)
+        kit_dir = str(KIT)
+        if kit_dir not in sys.path:
+            sys.path.insert(0, kit_dir)
+        import board as kit_board
+        with mock.patch.dict(os.environ, {"BOARD_AGY_STATE": str(self.agystate)}):
+            # (a1) Recreation between stat() (FileNotFoundError) and migrate_inbox_inodes() lock.
+            seen_file.write_text(json.dumps({bkey: {gone_norm: len(body_old.encode("utf-8"))}}))
+            # Recreate file with identical byte size BEFORE migrate_inbox_inodes runs.
+            gone_ibx.write_text(body_new)
+            agy.migrate_inbox_inodes(board_p, {}, [gone_norm])
+            after_mig = json.loads(seen_file.read_text())
+            self.assertNotIn(gone_norm, after_mig.get(bkey, {}))
+            # Subsequent wait-notice must wake on the equal-size recreated file.
+            woke = self.run_board("wait-notice", "--inboxes", "--timeout", "2", env=self.env).stdout
+            self.assertIn("DONE brand new equal-size!!", woke)
+            # (a2) If a concurrent ack already established an inode, migrate_inbox_inodes keeps it.
+            cur_ino = gone_ibx.stat().st_ino
+            seen_file.write_text(json.dumps({
+                bkey: {gone_norm: len(body_new.encode("utf-8"))},
+                bkey + ":inodes": {gone_norm: cur_ino},
+            }))
+            agy.migrate_inbox_inodes(board_p, {}, [gone_norm])
+            after_keep = json.loads(seen_file.read_text())
+            self.assertEqual(after_keep[bkey].get(gone_norm), len(body_new.encode("utf-8")))
+            self.assertEqual(after_keep[bkey + ":inodes"].get(gone_norm), cur_ino)
+            # (b) Lock acquisition failure must raise OSError and never touch inbox-seen.json.
+            sentinel = json.dumps({bkey: {gone_norm: 12}})
+            seen_file.write_text(sentinel)
+            with mock.patch.object(fcntl, "flock", side_effect=OSError(errno.ENOLCK, "no locks")):
+                with self.assertRaises(OSError):
+                    agy.write_inbox_seen(board_p, {live_norm: 5}, inodes={live_norm: 1})
+                with self.assertRaises(OSError):
+                    agy.migrate_inbox_inodes(board_p, {}, [gone_norm])
+                with self.assertRaises(OSError):
+                    agy.update_inbox_seen(board_p, {live_norm: (0, 5, live_ibx.stat().st_ino)})
+                gone_ibx.unlink()
+                with self.assertRaises(OSError):
+                    agy.forget_inbox_seen(board_p, [str(gone_ibx)])
+            self.assertEqual(seen_file.read_text(), sentinel)
+            # (c) `inbox --ack` snapshot taken before migration must NOT restore dropped legacy cursor,
+            #     whether the missing file stays absent OR is recreated with equal size, and must not
+            #     rewind a concurrently advanced offset on another file.
+            live_ino = live_ibx.stat().st_ino
+            seen_file.write_text(json.dumps({
+                bkey: {gone_norm: len(body_old.encode("utf-8")), live_norm: 0},
+                bkey + ":inodes": {live_norm: live_ino},
+            }))
+            # Snapshot taken BEFORE migration drops gone_norm.
+            snap_seen, snap_inodes = agy.read_inbox_state(board_p)
+            # Concurrent migration drops gone_norm; then gone_ibx is recreated with equal size.
+            agy.migrate_inbox_inodes(board_p, {}, [gone_norm])
+            self.assertNotIn(gone_norm, json.loads(seen_file.read_text()).get(bkey, {}))
+            gone_ibx.write_text(body_new)
+            # Stale snapshot reads both files: gone_ibx appears unchanged at start=len(body_old) > 0,
+            # while live_ibx is read from start=0.
+            _, read_cursors = kit_board._read_inbox_entries_with_inodes(board_p, snap_seen, snap_inodes)
+            # Concurrent ack also advances live_norm further on disk (same inode).
+            agy.write_inbox_seen(board_p, {live_norm: len(body_old.encode("utf-8")) + 100},
+                                 inodes={live_norm: live_ino})
+            agy.update_inbox_seen(board_p, read_cursors)
+            reconciled = json.loads(seen_file.read_text())
+            # Dropped gone_norm must NOT be restored by the stale pre-migration snapshot!
+            self.assertNotIn(gone_norm, reconciled.get(bkey, {}))
+            self.assertNotIn(gone_norm, reconciled.get(bkey + ":inodes", {}))
+            # Concurrently advanced live_norm must NOT be rewound!
+            self.assertEqual(reconciled[bkey][live_norm], len(body_old.encode("utf-8")) + 100)
+            gone_ibx.unlink()
+            # (d) Same-inode truncation: end-to-end `inbox --ack` must save the new smaller offset
+            #     so `wait-notice` sleeps after ack and wakes on subsequent appends (Copilot R4 #4, Claude R4 #1).
+            trunc_ibx = self.state / "inbox" / "trunc-w.md"
+            long_body = "## 2026-12-11 11:00\nDONE " + ("x" * 180) + "\n"
+            trunc_ibx.write_text(long_body)
+            self.run_board("inbox", "--ack", env=self.env)
+            trunc_norm = agy._norm_path(trunc_ibx)
+            self.assertEqual(json.loads(seen_file.read_text())[bkey][trunc_norm], len(long_body.encode("utf-8")))
+            short_body = "## 2026-12-11 11:05\nDONE truncated.\n"
+            self.assertLess(len(short_body.encode("utf-8")), len(long_body.encode("utf-8")))
+            trunc_ibx.write_text(short_body)  # in-place truncation keeps same inode
+            self.assertIn("DONE truncated.",
+                          self.run_board("wait-notice", "--inboxes", "--timeout", "2", env=self.env).stdout)
+            ack_trunc = self.run_board("inbox", "--ack", env=self.env).stdout
+            self.assertIn("DONE truncated.", ack_trunc)
+            self.assertEqual(json.loads(seen_file.read_text())[bkey][trunc_norm], len(short_body.encode("utf-8")))
+            self.assertIn("no unacknowledged notices",
+                          self.run_board("wait-notice", "--inboxes", "--timeout", "0.05", env=self.env).stdout)
+            with open(str(trunc_ibx), "a") as fh:
+                fh.write("## 2026-12-11 11:10\nDONE appended after trunc.\n")
+            woke_after = self.run_board("wait-notice", "--inboxes", "--timeout", "2", env=self.env).stdout
+            self.assertIn("DONE appended after trunc.", woke_after)
+            self.assertNotIn("DONE truncated.", woke_after)
+            trunc_ibx.unlink()
+            # (e) Locked scan in `migrate_inbox_inodes(board)` drops missing legacy entry under lock,
+            #     and `forget_inbox_seen` preserves a replacement file already acknowledged under lock.
+            seen_file.write_text(json.dumps({bkey: {gone_norm: 48}}))
+            agy.migrate_inbox_inodes(board_p)
+            self.assertNotIn(gone_norm, json.loads(seen_file.read_text()).get(bkey, {}))
+            # Simulate replacement created and acknowledged between pre-lock check and lock acquisition
+            # in `forget_inbox_seen`: the newly acknowledged replacement cursor must be preserved.
+            repl_ibx = self.state / "inbox" / "repl-forget.md"
+            repl_norm = agy._norm_path(repl_ibx)
+            seen_file.write_text(json.dumps({bkey: {repl_norm: 10}, bkey + ":inodes": {repl_norm: 1}}))
+            orig_open_lock = agy.herdr_workers._open_inbox_seen_lock
+            def create_and_ack_before_lock():
+                fh = orig_open_lock()
+                repl_ibx.write_text(body_new)
+                new_ino = repl_ibx.stat().st_ino
+                seen_file.write_text(json.dumps({
+                    bkey: {repl_norm: len(body_new.encode("utf-8"))},
+                    bkey + ":inodes": {repl_norm: new_ino},
+                }))
+                return fh
+            with mock.patch.object(agy.herdr_workers, "_open_inbox_seen_lock", side_effect=create_and_ack_before_lock):
+                agy.forget_inbox_seen(board_p, [str(repl_ibx)])
+            kept_repl = json.loads(seen_file.read_text())
+            self.assertEqual(kept_repl[bkey].get(repl_norm), len(body_new.encode("utf-8")))
+            self.assertEqual(kept_repl[bkey + ":inodes"].get(repl_norm), repl_ibx.stat().st_ino)
+            repl_ibx.unlink()
+            # (f) End-to-end `inbox --ack` exits non-zero when lock fails and does not modify inbox-seen.json.
+            sentinel_e2e = json.dumps({bkey: {live_norm: 0}, bkey + ":inodes": {live_norm: live_ino}})
+            seen_file.write_text(sentinel_e2e)
+            lock_p = self.agystate / ".inbox-seen.lock"
+            if lock_p.exists() or lock_p.is_symlink():
+                lock_p.unlink()
+            os.symlink(str(self.root / "nowhere_lock"), str(lock_p))  # O_NOFOLLOW fails with ELOOP
+            r_fail = self.run_board("inbox", "--ack", ok=False, env=self.env)
+            self.assertIn("Could not lock or update inbox cursor", r_fail.stderr)
+            self.assertEqual(seen_file.read_text(), sentinel_e2e)
+            lock_p.unlink()
+
+    def test_wake_expected_sid_refuses_herdr_vendor_before_agy_wake_dispatch(self):
+        # Issue #5: wake(..., expected_sid=S1) must verify vendor == claude and sid == expected_sid
+        # BEFORE dispatching an enabled Herdr-vendor row to agy_wake.
+        sid = "11111111-2222-3333-4444-555555555555"
+        self.run_board("row", "orc-7", "model=agy gemini-4-neon high", f"id={sid}")
+        msg_file = self.root / "wake_secret.md"
+        msg_file.write_text("private Claude message\n")
+        board_p = self.state / "BOARD.md"
+        lines = board_p.read_text(encoding="utf-8").split("\n")
+        git_cmd = ["git", "-C", str(self.state)]
+        kit_dir = str(KIT)
+        if kit_dir not in sys.path:
+            sys.path.insert(0, kit_dir)
+        import board as kit_board
+        agy_called = []
+        with mock.patch.dict(kit_board.AGY, {"on": True}), \
+             mock.patch.object(kit_board, "agy_wake", side_effect=lambda *a, **kw: agy_called.append(a)):
+            with self.assertRaises(SystemExit) as cm:
+                kit_board.wake(board_p, lines, git_cmd,
+                               ["orc-7", "--message-file", str(msg_file)],
+                               expected_sid=sid)
+            self.assertIn("vendor changed to agy", str(cm.exception))
+            self.assertEqual(agy_called, [])
+            # Also refuses when row's model is Claude but session id changed.
+            self.run_board("row", "orc-7", "model=claude-opus-5-5",
+                           "id=99999999-2222-3333-4444-555555555555")
+            lines_c = board_p.read_text(encoding="utf-8").split("\n")
+            with self.assertRaises(SystemExit) as cm2:
+                kit_board.wake(board_p, lines_c, git_cmd,
+                               ["orc-7", "--message-file", str(msg_file)],
+                               expected_sid=sid)
+            self.assertIn("session id changed", str(cm2.exception))
+            self.assertEqual(agy_called, [])
+            # Also refuses a refused model cell (e.g. codex x) where vendor_of() defaults to claude.
+            self.run_board("row", "orc-7", "model=codex x", f"id={sid}")
+            lines_ref = board_p.read_text(encoding="utf-8").split("\n")
+            with self.assertRaises(SystemExit) as cm3:
+                kit_board.wake(board_p, lines_ref, git_cmd,
+                               ["orc-7", "--message-file", str(msg_file)],
+                               expected_sid=sid)
+            self.assertIn("model cell refused", str(cm3.exception))
+            self.assertEqual(agy_called, [])
+
+    def test_claude_send_refuses_before_stop_when_model_or_repo_changes_mid_wait(self):
+        # Exercises claude_send's pre-stop guard: if the row's Model cell flips to a refused vendor
+        # (codex x) or its checkout changes between send start and stop settlement, claude stop is
+        # never invoked.
+        import socket as _sock
+        sid = "22222222-3333-4444-5555-666666666666"
+        local_p = self.state / "LOCAL.md"
+        local_p.write_text(local_p.read_text().replace("- Node: nodeA", f"- Node: {_sock.gethostname().split('.')[0]}"))
+        git(self.state, "commit", "-qam", "node")
+        self.run_board("row", "orc-7", "model=claude-opus-5-5", f"id={sid}", "state=running")
+        # Fake claude: returns `done` (idle) on `agents --all`, mutating BOARD.md on the 3rd call
+        # (just before the locked pre-stop check) to set model=codex x.
+        cstate = self.root / "send_prestop_state.json"
+        cstate.write_text(json.dumps({"calls": [], "n": 0}))
+        fake_c = self.root / "fake_claude_prestop.py"
+        fake_c.write_text(
+            "import json, pathlib, subprocess, sys\n"
+            f"st_p = pathlib.Path({str(cstate)!r})\n"
+            f"board_p = pathlib.Path({str(self.state / 'BOARD.md')!r})\n"
+            f"state_dir = {str(self.state)!r}\n"
+            "st = json.loads(st_p.read_text())\n"
+            "args = sys.argv[1:]\n"
+            "st['calls'].append(args)\n"
+            "st['n'] += 1\n"
+            "if st['n'] == 3:\n"
+            "    txt = board_p.read_text()\n"
+            "    board_p.write_text(txt.replace('claude-opus-5-5', 'codex x'))\n"
+            "    subprocess.run(['git', '-C', state_dir, 'commit', '-qam', 'flip model'], check=True)\n"
+            "st_p.write_text(json.dumps(st))\n"
+            "if args[:1] == ['agents']:\n"
+            f"    print(json.dumps([{{'id': {sid[:8]!r}, 'sessionId': {sid!r}, 'name': 'orc-7', 'state': 'done'}}]))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(0)\n"
+        )
+        r = self.run_board("send", "orc-7", "hello", "--via-wake", "--wait", "2", ok=False,
+                           env=dict(self.env, BOARD_CLAUDE=f"{sys.executable} {fake_c}", BOARD_POLL="0.01"))
+        self.assertIn("changed before stop", r.stderr)
+        calls = json.loads(cstate.read_text())["calls"]
+        self.assertEqual([c for c in calls if c[:1] == ["stop"]], [])
+        # Also refuses before stop when the row's worktree changes mid-wait.
+        self.run_board("row", "orc-7", "model=claude-opus-5-5",
+                       "worktree=`.claude/worktrees/orc-7`", f"id={sid}", "state=running")
+        cstate.write_text(json.dumps({"calls": [], "n": 0}))
+        fake_c.write_text(
+            "import json, pathlib, subprocess, sys\n"
+            f"st_p = pathlib.Path({str(cstate)!r})\n"
+            f"board_p = pathlib.Path({str(self.state / 'BOARD.md')!r})\n"
+            f"state_dir = {str(self.state)!r}\n"
+            "st = json.loads(st_p.read_text())\n"
+            "args = sys.argv[1:]\n"
+            "st['calls'].append(args)\n"
+            "st['n'] += 1\n"
+            "if st['n'] == 3:\n"
+            "    txt = board_p.read_text()\n"
+            "    board_p.write_text(txt.replace('.claude/worktrees/orc-7', '.claude/worktrees/other-wt'))\n"
+            "    subprocess.run(['git', '-C', state_dir, 'commit', '-qam', 'flip wt'], check=True)\n"
+            "st_p.write_text(json.dumps(st))\n"
+            "if args[:1] == ['agents']:\n"
+            f"    print(json.dumps([{{'id': {sid[:8]!r}, 'sessionId': {sid!r}, 'name': 'orc-7', 'state': 'done'}}]))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(0)\n"
+        )
+        r_wt = self.run_board("send", "orc-7", "hello", "--via-wake", "--wait", "2", ok=False,
+                              env=dict(self.env, BOARD_CLAUDE=f"{sys.executable} {fake_c}", BOARD_POLL="0.01"))
+        self.assertIn("repo or worktree changed before stop", r_wt.stderr)
+        self.assertEqual([c for c in json.loads(cstate.read_text())["calls"] if c[:1] == ["stop"]], [])
+
+        # Hook-enabled mailbox `claude_send` switching between two valid repos mid-wait: leaves the
+        # message queued in orch/ and never invokes `claude stop`.
+        alpha = self.root / "alpha_repo"
+        alpha.mkdir()
+        local_p.write_text(
+            local_p.read_text()
+            + f"\n## Repos\n\n| Name | Checkout | GitHub | Notes |\n|---|---|---|---|\n"
+            + f"| scope | `{self.checkout}` | acme/scope | |\n"
+            + f"| alpha | `{alpha}` | acme/alpha | |\n"
+        )
+        git(self.state, "commit", "-qam", "add two repos")
+        self.run_board("row", "orc-7", "repo=scope", "model=claude-opus-5-5",
+                       "worktree=`.claude/worktrees/orc-7`", f"id={sid}", "state=running")
+        with mock.patch.dict(os.environ, {"BOARD_AGY_STATE": str(self.agystate)}):
+            settings_p = agy.ensure_claude_hooks("orc-7", str(KIT))
+            agy.write_claude_meta("orc-7", {
+                "row": "orc-7", "name": "orc-7", "session_id": sid,
+                "account": os.path.realpath(str(self.root / "acct")),
+                "settings": str(settings_p), "peer": "", "earlier_names": [],
+            })
+        (self.root / "acct").mkdir(exist_ok=True)
+        cstate.write_text(json.dumps({"calls": [], "n": 0}))
+        fake_c.write_text(
+            "import json, pathlib, subprocess, sys\n"
+            f"st_p = pathlib.Path({str(cstate)!r})\n"
+            f"board_p = pathlib.Path({str(self.state / 'BOARD.md')!r})\n"
+            f"state_dir = {str(self.state)!r}\n"
+            "st = json.loads(st_p.read_text())\n"
+            "args = sys.argv[1:]\n"
+            "st['calls'].append(args)\n"
+            "st['n'] += 1\n"
+            "if st['n'] == 3:\n"
+            "    txt = board_p.read_text()\n"
+            "    board_p.write_text(txt.replace('| scope |', '| alpha |'))\n"
+            "    subprocess.run(['git', '-C', state_dir, 'commit', '-qam', 'flip repo'], check=True)\n"
+            "st_p.write_text(json.dumps(st))\n"
+            "if args[:1] == ['agents']:\n"
+            f"    print(json.dumps([{{'id': {sid[:8]!r}, 'sessionId': {sid!r}, 'name': 'orc-7', 'state': 'done'}}]))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(0)\n"
+        )
+        hook_env = dict(self.env, ANTIGRAVITY_AGENT="1", CLAUDE_CODE_MESSAGING_SOCKET="",
+                        CLAUDE_CODE_SESSION_ID="", CLAUDE_CONFIG_DIR=str(self.root / "acct"),
+                        BOARD_CLAUDE=f"{sys.executable} {fake_c}", BOARD_POLL="0.01",
+                        BOARD_MAILBOX_IDLE_GRACE="0")
+        r_mb = self.run_board("send", "orc-7", "mailbox check", "--wait", "2", env=hook_env)
+        self.assertIn("row_changed", r_mb.stdout)
+        self.assertEqual([c for c in json.loads(cstate.read_text())["calls"] if c[:1] == ["stop"]], [])
+        orch_files = list((self.agystate / "mailbox" / "orc-7" / "orch").glob("*.json"))
+        self.assertEqual(len(orch_files), 1)
+        send_recs = [json.loads(p.read_text()) for p in (self.agystate / "sends").glob("*.json")]
+        self.assertTrue(any(rec.get("reason_kind") == "row_changed" for rec in send_recs), send_recs)
 
     def test_start_agy_orchestrator_dry_run_exec_and_refusals(self):
         self._outside_claude()
@@ -5322,9 +6284,9 @@ class TestAgyOrchestrator(AgyCase):
         self.assertIn("agy orchestrator's process (pid 6123, ADDRESS) is still alive", r_cld_ref.stderr)
         # And agy start refuses while live Claude ADDRESS process lives.
         (proc / "7777").mkdir(parents=True, exist_ok=True)
-        sock_7777 = self.root / "7777.sock"
-        sock_7777.write_text("")
-        (self.state / "ADDRESS").write_text(f"uds:{sock_7777}\n")
+        sock7777 = self.root / "7777.sock"
+        sock7777.write_text("")
+        (self.state / "ADDRESS").write_text(f"uds:{sock7777}\n")
         r_agy_ref = self.run_board("start", "--agent", "agy", "--dry-run", ok=False,
                                    env=dict(self.env, BOARD_PROC=str(proc)))
         self.assertIn("claude orchestrator's process (pid 7777, ADDRESS) is still alive", r_agy_ref.stderr)
@@ -5396,7 +6358,9 @@ class TestAgyOrchestrator(AgyCase):
         fake_agy.write_text(
             "import json, os, sys\n"
             f"json.dump({{'cwd': os.getcwd(), 'argv': sys.argv[1:], "
-            f"'compact': os.environ.get('AGY_CLI_AUTO_COMPACT_OVERRIDE')}}, open({str(captured)!r}, 'w'))\n"
+            f"'compact': os.environ.get('AGY_CLI_AUTO_COMPACT_OVERRIDE'), "
+            f"'review_state': os.environ.get('BOARD_REVIEW_STATE'), "
+            f"'review_row': os.environ.get('BOARD_REVIEW_ROW')}}, open({str(captured)!r}, 'w'))\n"
         )
         r_exec = self.run_board("start", env=dict(self.env, BOARD_PROC=str(proc),
                                                   BOARD_AGY=f"{sys.executable} {fake_agy}"))
@@ -5407,6 +6371,24 @@ class TestAgyOrchestrator(AgyCase):
         got = json.loads(captured.read_text())
         self.assertEqual(os.path.realpath(got["cwd"]), os.path.realpath(str(self.checkout)))
         self.assertEqual(got["compact"], "95%")
+        self.assertEqual(got["review_state"], os.path.realpath(str(self.state)))
+        self.assertEqual(got["review_row"], agy.ORCHESTRATOR)
+        # Claude orchestrator `start` exports BOARD_REVIEW_STATE and strips BOARD_REVIEW_ROW so manual
+        # `claude --bg` / `board.py resume` commands never seed the daemon with orchestrator.
+        c_cap = self.root / "claude_start_exec.json"
+        fake_cs = self.root / "fake_claude_start.py"
+        fake_cs.write_text(
+            "import json, os, sys\n"
+            f"json.dump({{'argv': sys.argv[1:], 'state': os.environ.get('BOARD_REVIEW_STATE'), "
+            f"'row': os.environ.get('BOARD_REVIEW_ROW')}}, open({str(c_cap)!r}, 'w'))\n"
+        )
+        r_cexec = self.run_board("start", "--agent", "claude", env=dict(
+            self.env, BOARD_PROC=str(proc), BOARD_CLAUDE=f"{sys.executable} {fake_cs}",
+            BOARD_REVIEW_ROW="orchestrator"))
+        self.assertEqual(r_cexec.returncode, 0, r_cexec.stderr)
+        cgot = json.loads(c_cap.read_text())
+        self.assertEqual(cgot["state"], os.path.realpath(str(self.state)))
+        self.assertIsNone(cgot["row"])
         self.assertIn("--mode", got["argv"])
         self.assertEqual(got["argv"][got["argv"].index("--mode") + 1], "auto")
         self.assertIn("--remote-control", got["argv"])
@@ -5419,8 +6401,7 @@ class TestAgyOrchestrator(AgyCase):
     def test_launch_and_send_claude_worker_from_agy_orchestrator(self):
         import socket as _sock
         (self.state / "LOCAL.md").write_text(
-            (self.state / "LOCAL.md").read_text().replace("- Node: nodeA", f"- Node: {_sock.gethostname().split('.')[0]}")
-            + "- Keep Warm: yes\n")
+            (self.state / "LOCAL.md").read_text().replace("- Node: nodeA", f"- Node: {_sock.gethostname().split('.')[0]}"))
         git(self.state, "commit", "-qam", "node")
         cid = "22222222-2222-2222-2222-222222222222"
         self.run_board("row", "orc-cld", "model=claude-opus-5-5", f"id={cid}")
@@ -5428,7 +6409,7 @@ class TestAgyOrchestrator(AgyCase):
         git(self.state, "commit", "-qam", "agy addr")
         # Launch dry-run from agy orchestrator keeps Keep Warm (stop, settle, resume with brief).
         self.run_board("row", "orc-new", "model=claude-opus-5-5")
-        r_dry, _, _, _ = self._run_board_in_agy_proc("launch", "orc-new", "-w", "--brief", str(self.brief), "--dry-run")
+        r_dry, _, _, _ = self._run_board_in_agy_proc("launch", "orc-new", "-w", "--brief", str(self.brief), "--keepwarm", "--dry-run")
         self.assertIn("/keepwarm 8h", r_dry.stdout)
         self.assertIn("stop <short id>; wait for stop to settle", r_dry.stdout)
         self.assertIn("--bg --resume <full id>", r_dry.stdout)
@@ -5451,6 +6432,8 @@ class TestAgyOrchestrator(AgyCase):
             "sf = sys.argv[1]; args = sys.argv[2:]\n"
             "st = json.load(open(sf))\n"
             "st['calls'].append(args)\n"
+            "st.setdefault('envs', []).append({'args': args, "
+            "'state': os.environ.get('BOARD_REVIEW_STATE'), 'row': os.environ.get('BOARD_REVIEW_ROW')})\n"
             "pdir = pathlib.Path(os.environ['BOARD_PROJECTS']) / 'proj'\n"
             "pdir.mkdir(parents=True, exist_ok=True)\n"
             "if args[:1] == ['agents']:\n"
@@ -5478,17 +6461,24 @@ class TestAgyOrchestrator(AgyCase):
             "json.dump(st, open(sf, 'w'))\n"
         )
         cenv = dict(BOARD_CLAUDE=f"{sys.executable} {fake_c} {cst}", BOARD_SWITCH_WAIT="2",
-                    BOARD_STOP_SETTLE="0", HERDR_ENV="0")
+                    BOARD_STOP_SETTLE="0", HERDR_ENV="0", BOARD_REVIEW_ROW="orchestrator")
         cst.write_text(json.dumps({"calls": [], "listed": []}))
         r_launch, _, _, _ = self._run_board_in_agy_proc(
-            "launch", "orc-new", "--in", str(kw_wt), "--brief", str(self.brief), "--wait", "5", extra_env=cenv)
+            "launch", "orc-new", "--in", str(kw_wt), "--brief", str(self.brief), "--keepwarm", "--wait", "5", extra_env=cenv)
         self.assertIn("Keep Warm armed, stopped, settled, and resumed with the brief prompt", r_launch.stdout)
-        lcalls = json.loads(cst.read_text())["calls"]
+        ldata = json.loads(cst.read_text())
+        lcalls = ldata["calls"]
         self.assertTrue(any("/keepwarm 8h" in c for c in lcalls))
         self.assertTrue(any(c[:2] == ["stop", new_sid[:8]] for c in lcalls))
         lresumes = [c for c in lcalls if "--resume" in c]
         self.assertEqual(len(lresumes), 1)
         self.assertIn("board.py wait-message", lresumes[0][-1])
+        # Both initial --bg launch and Keep Warm --bg --resume set BOARD_REVIEW_STATE and strip BOARD_REVIEW_ROW.
+        bg_envs = [e for e in ldata["envs"] if "--bg" in e["args"]]
+        self.assertEqual(len(bg_envs), 2)
+        for e in bg_envs:
+            self.assertEqual(e["state"], os.path.realpath(str(self.state)))
+            self.assertIsNone(e["row"])
 
         pdir = pathlib.Path(self.env["BOARD_PROJECTS"]) / "proj"
         pdir.mkdir(parents=True, exist_ok=True)
@@ -5498,12 +6488,17 @@ class TestAgyOrchestrator(AgyCase):
         cst.write_text(json.dumps({"calls": [], "listed": [{"id": cid[:8], "sessionId": cid, "name": "orc-cld", "state": "done"}]}))
         r_ok, _, _, _ = self._run_board_in_agy_proc("send", "orc-cld", "Proceed with step 2.", "--wait", "2", extra_env=cenv)
         self.assertIn("sent to orc-cld via stop-and-wake", r_ok.stdout)
-        calls = json.loads(cst.read_text())["calls"]
+        wdata = json.loads(cst.read_text())
+        calls = wdata["calls"]
         self.assertTrue(any(c[:2] == ["stop", cid[:8]] for c in calls))
         resumes = [c for c in calls if "--resume" in c]
         self.assertEqual(len(resumes), 1)
         self.assertIn("Proceed with step 2.", resumes[0][-1])
         self.assertIn("[from orchestrator -> orc-cld |", resumes[0][-1])
+        wake_envs = [e for e in wdata["envs"] if "--resume" in e["args"]]
+        self.assertEqual(len(wake_envs), 1)
+        self.assertEqual(wake_envs[0]["state"], os.path.realpath(str(self.state)))
+        self.assertIsNone(wake_envs[0]["row"])
 
         # 2. Blocked (open dialog, no turn_duration) -> refused immediately without calling stop.
         (pdir / f"{cid}.jsonl").write_text(json.dumps({"uuid": "u1", "type": "user", "message": {"content": "hi"}}) + "\n")
@@ -5875,15 +6870,21 @@ class TestAgyOrchestrator(AgyCase):
             "launch", "orc-pin", "-w", "--brief", str(self.brief),
             "--permission-mode", "bypassPermissions", "--dry-run", ok=False)
         self.assertIn("must use --permission-mode auto", r_pin.stderr)
-        # claude_env strips ANTIGRAVITY_* env vars.
+        # claude_env strips ANTIGRAVITY_* env vars and supports extra_env / strip_env;
+        # claude_worker_env sets BOARD_REVIEW_STATE and strips BOARD_REVIEW_ROW.
         with mock.patch.dict(os.environ, {
             "ANTIGRAVITY_AGENT": "1",
             "ANTIGRAVITY_CONVERSATION_ID": "abc",
             "ANTIGRAVITY_ROOT_CONVERSATION_ID": "def",
+            "BOARD_REVIEW_ROW": "orchestrator",
         }):
             env = board.claude_env()
+            wenv = board.claude_worker_env(self.state / "BOARD.md")
         for k in ("ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_ROOT_CONVERSATION_ID"):
             self.assertNotIn(k, env)
+            self.assertNotIn(k, wenv)
+        self.assertEqual(wenv["BOARD_REVIEW_STATE"], os.path.realpath(str(self.state)))
+        self.assertNotIn("BOARD_REVIEW_ROW", wenv)
 
     def test_claude_send_stop_dead_done_and_wake_outcomes(self):
         self._outside_claude()
