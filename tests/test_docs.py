@@ -157,6 +157,11 @@ class TestAgyDocs(unittest.TestCase):
         self.assertIn("[SETUP.md](SETUP.md)", readme)
         self.assertIn("[REFERENCE.md](REFERENCE.md)", readme)
         self.assertLessEqual(len(readme.split()), 400)
+        blocks = re.findall(r"```[^\n]*\n(.*?)```", readme, re.S)
+        self.assertTrue(blocks)
+        for block in blocks:
+            for line in block.splitlines():
+                self.assertLessEqual(len(line), 72, line)
 
     def test_tested_md_records_herdrs_error_answers_and_the_dash(self):
         tested = flat("TESTED.md")

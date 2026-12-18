@@ -14,8 +14,8 @@ step-by-step setup and every `LOCAL.md` setting, see [SETUP.md](SETUP.md).
 - **Git-backed board state.** `BOARD.md`, inside `.orchestrator/state/` (a local-only git repo,
   never pushed), holds every active worker, open decision, and watched item. Only `board.py` edits
   it, committing every change so a fresh orchestrator picks up where the last one stopped. Workers
-  write handoff notes to `.orchestrator/handoffs/` before going idle and append reports to an inbox
-  file.
+  write handoff notes in their worktree before going idle (the orchestrator places them in
+  `.orchestrator/handoffs/`) and append reports to an inbox file.
 - **Tied to GitHub.** Workers are named after their issue (`orc-12`), open PRs from their own
   branches, and draft PR text that `check_post.py` holds to a short, plain form.
 - **Pre-push reviews.** Fresh, read-only reviews run through `bin/review`
