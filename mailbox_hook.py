@@ -2,9 +2,9 @@
 """mailbox_hook.py: hook-backed mailbox reader, injector, and acker for kit workers.
 
 Invoked by `bin/kit-mailbox-hook` (POSIX sh fast-path wrapper) only when at least one
-unread orchestrator (`<state>/mailbox/<worker>/orch/*.json`) or peer (`<peer>/*.md`)
+unread orchestrator (`<runtime_state>/mailbox/<worker>/orch/*.json`) or peer (`<peer>/*.md`)
 message is present. Reads hook event JSON from stdin, acquires an exclusive `flock` on
-the stable per-worker lock `<state>/mailbox/.<worker>.lock` (leaving messages untouched
+the stable per-worker lock `<runtime_state>/mailbox/.<worker>.lock` (leaving messages untouched
 on lock failure), formats unseen messages with unambiguous per-channel framing, streams
 and flushes stdout directly to the caller BEFORE writing `seen.json` / `acks/` / moving
 `orch/` -> `read/` (still under `flock`), so a failure before emit loses zero messages
@@ -506,7 +506,7 @@ def process_mailbox(vendor, worker, state_dir, peer_dir, cli_event, ev,
                 else:
                     clear_pending_ups(pending_ups_path)
 
-        # 1. Scan orchestrator channel (<state>/mailbox/<worker>/orch/*.json)
+        # 1. Scan orchestrator channel (<runtime_state>/mailbox/<worker>/orch/*.json)
         unseen_orch = []
         if has_orch_dir and not os.path.islink(orch_dir):
             try:

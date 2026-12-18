@@ -1910,6 +1910,47 @@ class TestSecondSendStop(VerbsCase):
         self.assertIn("Not stopped: `herdr agent send-keys` failed: agent_busy.", err)
         self.assertEqual(self.calls("agent", "prompt"), [])
 
+    def test_stop_log_only_commit_preserves_concurrent_board_edits(self):
+        # `agy_stop` commits only log/<row>.md via agy_log_commit, never rewriting BOARD.md from
+        # a stale snapshot taken before waiting for `/exit` to settle.
+        self.run_board("row", "orc-sibling", "state=running", "next=before", env=self.env)
+        hook_herdr = self.root / "concurrent_stop_herdr.py"
+        hook_herdr.write_text(
+            f"import pathlib, subprocess, sys\n"
+            f"if sys.argv[2:4] == ['agent', 'prompt'] and len(sys.argv) >= 6 and sys.argv[5] == '/exit':\n"
+            f"    bp = pathlib.Path({str(self.state / 'BOARD.md')!r})\n"
+            f"    bp.write_text(bp.read_text(encoding='utf-8').replace('| before |', '| after-concurrent-edit |'), encoding='utf-8')\n"
+            f"    subprocess.run(['git', '-C', {str(self.state)!r}, 'commit', '-qam', 'concurrent row edit'], check=True)\n"
+            f"sys.exit(subprocess.call([sys.executable, {str(self.root / 'fake_herdr.py')!r}] + sys.argv[1:]))\n",
+            encoding="utf-8",
+        )
+        env = dict(self.env, BOARD_HERDR=f"{sys.executable} {hook_herdr} {self.hst}")
+        r = self.run_board("stop", "orc-7", "--wait", "2", env=env)
+        self.assertIn("orc-7: stopped", r.stdout)
+        self.assertIn("after-concurrent-edit", self.board())
+        self.assertEqual(git(self.state, "status", "--porcelain"), "")
+
+    def test_replacement_claude_launch_reserves_before_clearing_herdr_state(self):
+        # If `_LaunchReservation` fails on a replacement Claude launch over a stopped Herdr row,
+        # the previous Herdr launch record and staged report.json remain completely untouched.
+        self.gone()
+        self.run_board("row", "orc-7", "model=claude-opus-5-5", env=self.env)
+        rec_p = self.agystate / "orc-7.json"
+        rep_p = self.wt / ".agy-kit" / "report.json"
+        rec_before = rec_p.read_bytes()
+        rep_before = rep_p.read_bytes()
+        # Hold an active worker reservation owned by another row for name `orc-7`!
+        with mock.patch.dict(os.environ, {"BOARD_AGY_STATE": str(self.agystate), "BOARD_PROC": "/proc"}):
+            agy.reserve_worker_name("orc-7", "orc-other")
+            try:
+                err = self.refused("launch", "orc-7", "--in", str(self.wt), "--brief", str(self.brief),
+                                   env=dict(self.env, BOARD_CLAUDE="true", BOARD_PROC="/proc"))
+            finally:
+                agy.release_worker_reservation("orc-7", "orc-other")
+        self.assertIn("owned by another row", err)
+        self.assertEqual(rec_p.read_bytes(), rec_before)
+        self.assertEqual(rep_p.read_bytes(), rep_before)
+
 
 class TestSecondHerdrUnread(VerbsCase):
     """Only Herdr's `agent_not_found` means a worker is gone: any other failure is unknown."""
@@ -3221,7 +3262,7 @@ class TestMessageRefused(MessageCase):
             self.refused("--to", own, "--", "x", said="a worker does not message itself")
         self.refused("--to", "orchestrator", "--", "x", said="use a report (TAG and text, no --to)")
         self.refused("--to", "orc-notes", "--", "x", said="names no worktree of its own")
-        self.refused("--to", "Scope Orc 8; rm -rf x", "--", "x", said="--to takes a worker's name")
+        self.refused("--to", "Bad Worker 8; rm -rf x", "--", "x", said="--to takes a worker's name")
 
     def test_two_claude_workers_use_sendmessage(self):
         self.refused("orc-c", "--to", "orc-d", "--", "x", run=self.send_as,
@@ -3996,7 +4037,7 @@ class TestFourthSwitchOff(VerbsCase):
         err_done = self.refused("done", "claude-canon", "none", "finished", env=env_c)
         self.assertIn("pid 889", err_done)
         # Also verify session_entries matches a listed session whose cwd uses the symlinked path
-        # when LOCAL.md uses the real path (e.g. old `repos/scope` symlink vs `repos/scope-project/scope`).
+        # when LOCAL.md uses the real path (e.g. an old `repos/proj` symlink vs `repos/proj-src/proj`).
         shutil.rmtree(str(proc / "889"))
         (self.state / "LOCAL.md").write_text(
             (self.state / "LOCAL.md").read_text().replace(str(link_co), str(self.checkout)))
@@ -6206,11 +6247,11 @@ class TestAgyOrchestrator(AgyCase):
         local_p.write_text(
             local_p.read_text()
             + f"\n## Repos\n\n| Name | Checkout | GitHub | Notes |\n|---|---|---|---|\n"
-            + f"| scope | `{self.checkout}` | acme/scope | |\n"
+            + f"| atlas | `{self.checkout}` | acme/atlas | |\n"
             + f"| alpha | `{alpha}` | acme/alpha | |\n"
         )
         git(self.state, "commit", "-qam", "add two repos")
-        self.run_board("row", "orc-7", "repo=scope", "model=claude-opus-5-5",
+        self.run_board("row", "orc-7", "repo=atlas", "model=claude-opus-5-5",
                        "worktree=`.claude/worktrees/orc-7`", f"id={sid}", "state=running")
         with mock.patch.dict(os.environ, {"BOARD_AGY_STATE": str(self.agystate)}):
             settings_p = agy.ensure_claude_hooks("orc-7", str(KIT))
@@ -6232,7 +6273,7 @@ class TestAgyOrchestrator(AgyCase):
             "st['n'] += 1\n"
             "if st['n'] == 3:\n"
             "    txt = board_p.read_text()\n"
-            "    board_p.write_text(txt.replace('| scope |', '| alpha |'))\n"
+            "    board_p.write_text(txt.replace('| atlas |', '| alpha |'))\n"
             "    subprocess.run(['git', '-C', state_dir, 'commit', '-qam', 'flip repo'], check=True)\n"
             "st_p.write_text(json.dumps(st))\n"
             "if args[:1] == ['agents']:\n"

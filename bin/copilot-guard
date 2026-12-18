@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """copilot-guard: worker-scoped Copilot CLI preToolUse hook.
 
-Loaded per worker via `--plugin-dir <state>/copilot-plugins/<name>` (never in `~/.copilot` and
+Loaded per worker via `--plugin-dir <runtime_state>/copilot-plugins/<name>` (never in `~/.copilot` and
 never inside the repository's `.github/` or `.claude/`). Reads one Copilot `preToolUse` JSON
 event on stdin and prints `{"permissionDecision": "deny", "permissionDecisionReason": ...}` on
 stdout when a shell tool call (`bash`, `write_bash`, `shell`, `powershell`, `sh`, `zsh`) would:

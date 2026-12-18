@@ -785,7 +785,7 @@ class TestMultiRepoLifecycle(ReposCase):
         self.assertIn(f"Repo: alpha (acme/alpha) at {alpha}\n"
                       f"Inbox: {alpha}/.claude/worktrees/alpha-orc-3/INBOX_alpha-orc-3.md", b_alpha)
 
-        # Launch -w dispatches into alpha's checkout, not scope's.
+        # Launch -w dispatches into alpha's checkout, not main's.
         (self.root / "fake_launch.py").write_text(FAKE_CLAUDE)
         (self.root / "fake_herdr.py").write_text(FAKE_HERDR)
         st = self.root / "claude_state.json"
@@ -810,7 +810,7 @@ class TestMultiRepoLifecycle(ReposCase):
         wt_alpha = alpha / ".claude" / "worktrees" / "alpha-orc-3"
         git(self.checkout, "worktree", "add", "-q", "-b", "worktree-orc-7", str(wt_main))
         git(alpha, "worktree", "add", "-q", "-b", "worktree-alpha-orc-3", str(wt_alpha))
-        (wt_main / "INBOX_orc-7.md").write_text("## 2026-12-10 10:00\n\nUPDATE scope note.\n")
+        (wt_main / "INBOX_orc-7.md").write_text("## 2026-12-10 10:00\n\nUPDATE main note.\n")
         (wt_alpha / "INBOX_alpha-orc-3.md").write_text("## 2026-12-10 10:05\n\nDONE alpha finished.\n")
         (wt_alpha / "scratch.txt").write_text("leftover\n")
 
@@ -836,7 +836,7 @@ class TestMultiRepoLifecycle(ReposCase):
         pinfo_rev = kit_board.peer(str(self.state / "BOARD.md"), "orc-7", "alpha-agy", str(wt_main))
         self.assertEqual(pinfo_rev["worktree"], os.path.realpath(str(wt_alpha_agy)))
         self.assertEqual(pinfo_rev["inbox"], f"{wt_main}/INBOX_orc-7.md")
-        # launch --agent agy -w --dry-run targets alpha's checkout, not scope's.
+        # launch --agent agy -w --dry-run targets alpha's checkout, not main's.
         agy_herdr = self.root / "agy_herdr.py"
         agy_herdr.write_text(
             'import json, sys\n'
@@ -958,8 +958,8 @@ class TestMultiRepoLifecycle(ReposCase):
         alpha = self.root / "project" / "alpha"
         self._init_git_repo(self.checkout)
         self._init_git_repo(alpha)
-        wt_scope = self.checkout / ".claude" / "worktrees" / "alpha-stale-agy"
-        git(self.checkout, "worktree", "add", "-q", "-b", "worktree-alpha-stale-agy", str(wt_scope))
+        wt_main = self.checkout / ".claude" / "worktrees" / "alpha-stale-agy"
+        git(self.checkout, "worktree", "add", "-q", "-b", "worktree-alpha-stale-agy", str(wt_main))
         self.board_("row", "alpha-stale-agy", "repo=alpha", "model=agy gemini-4-neon high",
                     "worktree=`.claude/worktrees/alpha-stale-agy`", f"id={SID_T}", "state=stopped")
         local_p = self.state / "LOCAL.md"
@@ -969,7 +969,7 @@ class TestMultiRepoLifecycle(ReposCase):
         agystate.mkdir()
         (agystate / "alpha-stale-agy.json").write_text(json.dumps({
             "name": "alpha-stale-agy", "row": "alpha-stale-agy", "vendor": "agy",
-            "worktree": str(wt_scope),
+            "worktree": str(wt_main),
             "args": ["--mode", "auto", "--model", "gemini-4-neon", "--settings", json.dumps({})],
             "conversation": SID_T, "started": True, "started_at": 1000.0,
         }))
@@ -985,7 +985,7 @@ class TestMultiRepoLifecycle(ReposCase):
         for extra in (("--dry-run",), ()):
             r = self.run_board("wake", "alpha-stale-agy", *extra, ok=False, env=env)
             self.assertIn("is not a linked worktree of", r.stderr)
-        self.assertFalse((wt_scope / ".agy-kit").exists())
+        self.assertFalse((wt_main / ".agy-kit").exists())
         # Also refuses a descendant directory (e.g. a nested checkout) inside a linked worktree of alpha.
         wt_alpha = alpha / ".claude" / "worktrees" / "alpha-stale-agy"
         git(alpha, "worktree", "add", "-q", "-b", "worktree-alpha-stale-agy", str(wt_alpha))

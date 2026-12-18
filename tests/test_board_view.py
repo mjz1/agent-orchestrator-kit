@@ -1476,7 +1476,7 @@ class TestRender(unittest.TestCase):
         msg_item = entries90[6]["item"]
         self.assertEqual(msg_item["kind"], "message")
         mdet = "\n".join(board_view.spans_plain(s) for s in board_view.build_detail_lines(
-            msg_item, 80, repo_url="https://github.com/acme/atlas", known_prs={"419"}
+            msg_item, 80, repo_url="https://github.com/acme/atlas", known_prs={"102"}
         ))
         self.assertIn("queued (unread) (dialog)", mdet)
         self.assertIn("To:      orc-20-agy", mdet)
@@ -1489,7 +1489,7 @@ class TestRender(unittest.TestCase):
         self.assertIn("Handoff: active/b.md", mdet)
         self.assertIn("https://github.com/acme/atlas/pull/102", mdet)
         fdet = "\n".join(board_view.spans_plain(s) for s in board_view.build_detail_lines(
-            entries90[1]["item"], 80, repo_url="https://github.com/acme/atlas", known_prs={"415"}
+            entries90[1]["item"], 80, repo_url="https://github.com/acme/atlas", known_prs={"104"}
         ))
         self.assertIn("Ack:     board.py sends --ack f-1", fdet)
 
@@ -1510,7 +1510,7 @@ class TestRender(unittest.TestCase):
         p_item = p_entries[1]["item"]
         self.assertEqual(p_item["kind"], "prompt")
         pdet = "\n".join(board_view.spans_plain(s) for s in board_view.build_detail_lines(
-            p_item, 80, repo_url="https://github.com/acme/atlas", known_prs={"419"}
+            p_item, 80, repo_url="https://github.com/acme/atlas", known_prs={"102"}
         ))
         self.assertIn("Waited:  4m", pdet)
         self.assertIn("Where:   Herdr pane w1:p2", pdet)

@@ -75,58 +75,58 @@ class ApplyCase(unittest.TestCase):
 class TestPromptNotice(ApplyCase):
     def test_one_notice_per_prompt_after_a_minute_batched(self):
         a, b = ("Herdr pane w1:p2", None), ("`claude attach b`", 100.0)
-        self.assertEqual(self.prompts({"scope-a": a}), 0)  # open, not a minute yet
-        self.assertEqual(self.prompts({"scope-a": a, "scope-b": b}, later=61), 2)  # b opened beside a due one
-        self.assertEqual(sorted(r["row"] for r in self.notices()), ["scope-a", "scope-b"])
-        self.assertEqual(self.shown, [("Prompt open: scope-a, scope-b", True)])  # one notification, with sound
-        self.assertEqual(self.prompts({"scope-a": a, "scope-b": b}, later=200), 0)  # the same prompts: said once
+        self.assertEqual(self.prompts({"orc-a": a}), 0)  # open, not a minute yet
+        self.assertEqual(self.prompts({"orc-a": a, "orc-b": b}, later=61), 2)  # b opened beside a due one
+        self.assertEqual(sorted(r["row"] for r in self.notices()), ["orc-a", "orc-b"])
+        self.assertEqual(self.shown, [("Prompt open: orc-a, orc-b", True)])  # one notification, with sound
+        self.assertEqual(self.prompts({"orc-a": a, "orc-b": b}, later=200), 0)  # the same prompts: said once
 
     def test_an_unread_source_is_not_an_answer(self):
         a = ("Herdr pane w1:p2", None)
-        self.prompts({"scope-a": a})
-        self.assertEqual(self.prompts({"scope-a": a}, later=61), 1)
-        self.prompts({}, unread=["scope-a"], later=80)  # Herdr could not be read this time
-        self.assertEqual(self.prompts({"scope-a": a}, later=200), 0)  # still the same prompt
+        self.prompts({"orc-a": a})
+        self.assertEqual(self.prompts({"orc-a": a}, later=61), 1)
+        self.prompts({}, unread=["orc-a"], later=80)  # Herdr could not be read this time
+        self.assertEqual(self.prompts({"orc-a": a}, later=200), 0)  # still the same prompt
         self.prompts({}, later=220)  # read, and gone: answered
-        self.prompts({"scope-a": a}, later=230)
-        self.assertEqual(self.prompts({"scope-a": a}, later=300), 1)  # the next prompt is a new one
+        self.prompts({"orc-a": a}, later=230)
+        self.assertEqual(self.prompts({"orc-a": a}, later=300), 1)  # the next prompt is a new one
 
     def test_a_new_token_is_a_new_prompt(self):
-        self.prompts({"scope-b": ("x", 100.0)})
-        self.assertEqual(self.prompts({"scope-b": ("x", 100.0)}, later=61), 1)
+        self.prompts({"orc-b": ("x", 100.0)})
+        self.assertEqual(self.prompts({"orc-b": ("x", 100.0)}, later=61), 1)
         # A watcher re-armed after a gap: the transcript changed, so this is another prompt.
-        self.assertEqual(self.prompts({"scope-b": ("x", 150.0)}, later=70), 0)
-        self.assertEqual(self.prompts({"scope-b": ("x", 150.0)}, later=140), 1)
+        self.assertEqual(self.prompts({"orc-b": ("x", 150.0)}, later=70), 0)
+        self.assertEqual(self.prompts({"orc-b": ("x", 150.0)}, later=140), 1)
 
 
 class TestIdleNotice(ApplyCase):
     def test_idle_thirty_minutes_once_per_stretch(self):
         old = self.t - 40 * 60
-        self.assertEqual(self.slow({"scope-a": (True, old), "scope-h": (True, self.t - 600)}), 1)
+        self.assertEqual(self.slow({"orc-a": (True, old), "orc-h": (True, self.t - 600)}), 1)
         [rec] = self.notices()
-        self.assertEqual((rec["kind"], rec["row"]), ("idle", "scope-a"))
+        self.assertEqual((rec["kind"], rec["row"]), ("idle", "orc-a"))
         self.assertIn("no report since it was first seen idle", rec["reason"])
-        self.assertEqual(self.shown, [("Idle: scope-a", False)])
-        self.assertEqual(self.slow({"scope-a": (True, old)}, later=300), 0)  # one notice per stretch
-        self.assertEqual(self.slow({"scope-a": (None, None)}, later=400), 0)  # not read: the stretch goes on
+        self.assertEqual(self.shown, [("Idle: orc-a", False)])
+        self.assertEqual(self.slow({"orc-a": (True, old)}, later=300), 0)  # one notice per stretch
+        self.assertEqual(self.slow({"orc-a": (None, None)}, later=400), 0)  # not read: the stretch goes on
         # A later quiet start (a Keep Warm ping looks the same) starts no new stretch.
-        self.assertEqual(self.slow({"scope-a": (True, self.t + 450)}, later=500 + 31 * 60), 0)
-        self.slow({"scope-a": (False, None)}, later=4000)  # seen working: the stretch ends
-        self.assertEqual(self.slow({"scope-a": (True, self.t + 4000)}, later=4100), 0)
-        self.assertEqual(self.slow({"scope-a": (True, self.t + 4000)}, later=4000 + 31 * 60), 1)
+        self.assertEqual(self.slow({"orc-a": (True, self.t + 450)}, later=500 + 31 * 60), 0)
+        self.slow({"orc-a": (False, None)}, later=4000)  # seen working: the stretch ends
+        self.assertEqual(self.slow({"orc-a": (True, self.t + 4000)}, later=4100), 0)
+        self.assertEqual(self.slow({"orc-a": (True, self.t + 4000)}, later=4000 + 31 * 60), 1)
 
     def test_work_just_before_delays_the_notice(self):
-        self.slow({"scope-a": (True, self.t)})  # first seen idle now
+        self.slow({"orc-a": (True, self.t)})  # first seen idle now
         # At 28 min it worked two minutes (seen only as a later quiet start): no notice at 30 min.
-        self.assertEqual(self.slow({"scope-a": (True, self.t + 28 * 60)}, later=30 * 60), 0)
-        self.assertEqual(self.slow({"scope-a": (True, self.t + 28 * 60)}, later=59 * 60), 1)
+        self.assertEqual(self.slow({"orc-a": (True, self.t + 28 * 60)}, later=30 * 60), 0)
+        self.assertEqual(self.slow({"orc-a": (True, self.t + 28 * 60)}, later=59 * 60), 1)
 
     def test_a_report_or_a_prompt_holds_it_back(self):
         old = self.t - 3 * 3600
-        self.assertEqual(self.slow({"scope-a": (True, old)}, reports={"scope-a": self.t - 300}), 0)
-        self.assertEqual(self.slow({"scope-a": (True, old)}, reports={"scope-a": self.t - 45 * 60}), 1)
+        self.assertEqual(self.slow({"orc-a": (True, old)}, reports={"orc-a": self.t - 300}), 0)
+        self.assertEqual(self.slow({"orc-a": (True, old)}, reports={"orc-a": self.t - 45 * 60}), 1)
         self.assertIn("no report since", self.notices()[0]["reason"])
-        self.assertEqual(self.slow({"scope-b": (True, old)}, prompting=["scope-b"]), 0)
+        self.assertEqual(self.slow({"orc-b": (True, old)}, prompting=["orc-b"]), 0)
 
 
 class TestContextNotice(ApplyCase):
@@ -140,10 +140,10 @@ class TestContextNotice(ApplyCase):
 
 class TestSendNotice(ApplyCase):
     def test_failed_send_notified_once(self):
-        recs = [{"id": "r1", "status": "failed", "recipient": "scope-a", "reason": "busy"},
+        recs = [{"id": "r1", "status": "failed", "recipient": "orc-a", "reason": "busy"},
                 {"id": "r2", "status": "delivered"}, {"id": "r3", "status": "failed", "acknowledged": True}]
         shows = kit_board.watch_sends(self.state, recs) + kit_board.watch_sends(self.state, recs)
-        self.assertEqual([(title, sound) for title, _, sound in shows], [("Send failed: scope-a", False)])
+        self.assertEqual([(title, sound) for title, _, sound in shows], [("Send failed: orc-a", False)])
 
 
 class TestReaders(unittest.TestCase):
@@ -153,29 +153,29 @@ class TestReaders(unittest.TestCase):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, str(self.tmp), True)
         self.board = self.tmp / "BOARD.md"
-        self.board.write_text(board_text([("scope-a", "result: attach", "running", "—"),
-                                          ("scope-b", "k", "running", "owner go-ahead on #12"),
-                                          ("scope-c", "k", "running", "—"),
-                                          ("scope-e", "k", "running", "review by a colleague"),
-                                          ("scope-f", "k", "running", "You: which one?")], decisions=["scope-c"]))
+        self.board.write_text(board_text([("orc-a", "result: attach", "running", "—"),
+                                          ("orc-b", "k", "running", "owner go-ahead on #12"),
+                                          ("orc-c", "k", "running", "—"),
+                                          ("orc-e", "k", "running", "review by a colleague"),
+                                          ("orc-f", "k", "running", "You: which one?")], decisions=["orc-c"]))
 
     def test_waits_elsewhere(self):
         lines = self.board.read_text().split("\n")
         decided = {kit_board.key(c[1]) for c in kit_board.table_rows(lines, "Waiting on owner") if len(c) > 1}
         skipped = [r["session"] for r in kit_board.active_rows(lines) if kit_board.waits_elsewhere(r, decided)]
-        self.assertEqual(skipped, ["scope-b", "scope-c", "scope-e", "scope-f"])  # attach rows are watched
+        self.assertEqual(skipped, ["orc-b", "orc-c", "orc-e", "orc-f"])  # attach rows are watched
 
     def test_last_reports_reads_real_headings_only(self):
         inbox = self.tmp / "inbox"
         inbox.mkdir()
         good = time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() - 3600))
-        (inbox / "scope-a.md").write_text(f"## {good}\nUPDATE done.\nquoted: ## 2099-01-01 00:00\n"
+        (inbox / "orc-a.md").write_text(f"## {good}\nUPDATE done.\nquoted: ## 2099-01-01 00:00\n"
                                           " ## 2098-01-01 00:00\n## 2026-02-30 10:00\nDONE bad date\n")
-        (inbox / "scope-b.md").write_text("## 2099-01-01 00:00\nDONE from the future\n")
+        (inbox / "orc-b.md").write_text("## 2099-01-01 00:00\nDONE from the future\n")
         with mock.patch.object(kit_board, "main_checkout", lambda b: None):
             got = kit_board.last_reports(self.board)
-        self.assertEqual(list(got), ["scope-a"])
-        self.assertEqual(time.strftime("%Y-%m-%d %H:%M", time.localtime(got["scope-a"])), good)
+        self.assertEqual(list(got), ["orc-a"])
+        self.assertEqual(time.strftime("%Y-%m-%d %H:%M", time.localtime(got["orc-a"])), good)
 
     def test_watcher_state_drops_odd_values(self):
         with mock.patch.dict(os.environ, {"BOARD_AGY_STATE": str(self.tmp / "agystate")}):
@@ -193,7 +193,7 @@ class TestReaders(unittest.TestCase):
                  "timestamp": "2026-12-14T10:00:00Z"}]
         f = proj / f"{sid}.jsonl"
         f.write_text("\n".join(json.dumps(d) for d in turn) + "\n")
-        row = {"session": "scope-a", "model": "opus"}
+        row = {"session": "orc-a", "model": "opus"}
         with mock.patch.dict(os.environ, {"BOARD_PROJECTS": str(self.tmp / "projects")}):
             self.assertEqual(kit_board.quiet_now(row, sid), (False, None))  # no turn end: working or a prompt
             self.assertIsNotNone(kit_board.claude_prompt(sid, {"state": "blocked", "id": "x"}))
@@ -245,7 +245,7 @@ class TestClaudePrompt(unittest.TestCase):
         with mock.patch.object(kit_board, "turn_ended", lambda sid, f: ended), \
                 mock.patch.object(kit_board, "unfinished_tasks", lambda sid, f: ["shell x"] if tasks else []), \
                 mock.patch.object(kit_board, "newest_transcript_time", lambda sid, f: 1.0):
-            return kit_board.prompt_open({"session": "scope-a", "model": "opus"}, "sid1",
+            return kit_board.prompt_open({"session": "orc-a", "model": "opus"}, "sid1",
                                          {"sid1": {"sessionId": "sid1", "state": state, "id": "abcd1234"}})
 
     def test_reads(self):
@@ -567,9 +567,9 @@ class TestPromptLogging(unittest.TestCase):
         self.board, self.git = _init_git_state(
             self.state_dir,
             board_text([
-                ("scope-a-agy", "k", "running", "—"),
-                ("scope-b-cop", "k", "running", "—"),
-                ("scope-c-cld", "k", "running", "—"),
+                ("orc-a-agy", "k", "running", "—"),
+                ("orc-b-cop", "k", "running", "—"),
+                ("orc-c-cld", "k", "running", "—"),
             ]),
         )
         self.agystate = self.tmp / "agystate"
@@ -591,15 +591,15 @@ class TestPromptLogging(unittest.TestCase):
 
     def test_open_and_gone_pair_once_per_prompt_across_all_worker_kinds(self):
         shown = {
-            "scope-a-agy": ("Herdr pane w1:p2", None),
-            "scope-b-cop": ("Herdr pane w2:p3", None),
-            "scope-c-cld": ("`claude attach abcd1234`", 100.0),
+            "orc-a-agy": ("Herdr pane w1:p2", None),
+            "orc-b-cop": ("Herdr pane w2:p3", None),
+            "orc-c-cld": ("`claude attach abcd1234`", 100.0),
         }
         # Before PROMPT_AFTER: tracked in open with where, nothing logged yet.
         kit_board.apply_prompts(self.board, self.state, shown, set(), self.t)
-        self.assertEqual(self.state["open"]["scope-a-agy"], [self.t, None, "Herdr pane w1:p2"])
-        self.assertEqual(self.state["open"]["scope-b-cop"], [self.t, None, "Herdr pane w2:p3"])
-        self.assertEqual(self.state["open"]["scope-c-cld"], [self.t, 100.0, "`claude attach abcd1234`"])
+        self.assertEqual(self.state["open"]["orc-a-agy"], [self.t, None, "Herdr pane w1:p2"])
+        self.assertEqual(self.state["open"]["orc-b-cop"], [self.t, None, "Herdr pane w2:p3"])
+        self.assertEqual(self.state["open"]["orc-c-cld"], [self.t, 100.0, "`claude attach abcd1234`"])
         self.assertFalse((self.state_dir / "log").exists())
 
         # At +61s: notice raised, exactly one open line per worker committed silently.
@@ -637,12 +637,12 @@ class TestPromptLogging(unittest.TestCase):
             self.assertIn(where, lines[1])
             self.assertIn("open 5m 05s", lines[1])
         subjects = self.git_log_subjects()
-        self.assertIn("Board: scope-a-agy prompt open", subjects)
-        self.assertIn("Board: scope-a-agy prompt gone", subjects)
-        self.assertIn("Board: scope-c-cld prompt gone", subjects)
+        self.assertIn("Board: orc-a-agy prompt open", subjects)
+        self.assertIn("Board: orc-a-agy prompt gone", subjects)
+        self.assertIn("Board: orc-c-cld prompt gone", subjects)
 
     def test_short_prompt_under_a_minute_writes_no_log_lines(self):
-        a = {"scope-a-agy": ("Herdr pane w1:p2", None)}
+        a = {"orc-a-agy": ("Herdr pane w1:p2", None)}
         kit_board.apply_prompts(self.board, self.state, a, set(), self.t)
         kit_board.apply_prompts(self.board, self.state, a, set(), self.t + 30)
         kit_board.apply_prompts(self.board, self.state, {}, set(), self.t + 45)
@@ -650,18 +650,18 @@ class TestPromptLogging(unittest.TestCase):
         self.assertEqual(self.git_status(), "")
 
     def test_claude_token_change_closes_old_prompt_before_opening_new_one(self):
-        kit_board.apply_prompts(self.board, self.state, {"scope-c-cld": ("`claude attach c1`", 100.0)}, set(), self.t)
-        kit_board.apply_prompts(self.board, self.state, {"scope-c-cld": ("`claude attach c1`", 100.0)}, set(), self.t + 61)
+        kit_board.apply_prompts(self.board, self.state, {"orc-c-cld": ("`claude attach c1`", 100.0)}, set(), self.t)
+        kit_board.apply_prompts(self.board, self.state, {"orc-c-cld": ("`claude attach c1`", 100.0)}, set(), self.t + 61)
         # New token at +90s closes prompt 1 (1m 30s) and opens prompt 2 without logging prompt 2 yet.
-        kit_board.apply_prompts(self.board, self.state, {"scope-c-cld": ("`claude attach c1`", 150.0)}, set(), self.t + 90)
-        log_path = self.state_dir / "log" / "scope-c-cld.md"
+        kit_board.apply_prompts(self.board, self.state, {"orc-c-cld": ("`claude attach c1`", 150.0)}, set(), self.t + 90)
+        log_path = self.state_dir / "log" / "orc-c-cld.md"
         lines = [l for l in log_path.read_text().splitlines() if l.startswith("- ")]
         self.assertEqual(len(lines), 2)
         self.assertIn("Permission prompt open", lines[0])
         self.assertIn("Permission prompt gone", lines[1])
         self.assertIn("open 1m 30s", lines[1])
         # Prompt 2 crosses 60s at +155s, then closes at +215s (2m 05s).
-        kit_board.apply_prompts(self.board, self.state, {"scope-c-cld": ("`claude attach c1`", 150.0)}, set(), self.t + 155)
+        kit_board.apply_prompts(self.board, self.state, {"orc-c-cld": ("`claude attach c1`", 150.0)}, set(), self.t + 155)
         kit_board.apply_prompts(self.board, self.state, {}, set(), self.t + 215)
         lines = [l for l in log_path.read_text().splitlines() if l.startswith("- ")]
         self.assertEqual(len(lines), 4)
@@ -671,27 +671,27 @@ class TestPromptLogging(unittest.TestCase):
         self.assertEqual(self.git_status(), "")
 
     def test_dirty_log_file_skipped_and_commit_failure_rolls_back_cleanly(self):
-        # 1. Dirty log/scope-a-agy.md: watcher skips modifying it, preserves content, queues notice
+        # 1. Dirty log/orc-a-agy.md: watcher skips modifying it, preserves content, queues notice
         #    and retains pending open event; when prompt closes and dirty file clears, both open &
         #    gone flush in order with original timestamps and no duplicate notice.
         log_dir = self.state_dir / "log"
         log_dir.mkdir()
-        dirty = log_dir / "scope-a-agy.md"
-        dirty.write_text("# scope-a-agy\n\n- uncommitted hand note\n")
-        a = {"scope-a-agy": ("Herdr pane w1:p2", None)}
+        dirty = log_dir / "orc-a-agy.md"
+        dirty.write_text("# orc-a-agy\n\n- uncommitted hand note\n")
+        a = {"orc-a-agy": ("Herdr pane w1:p2", None)}
         kit_board.apply_prompts(self.board, self.state, a, set(), self.t)
         err = io.StringIO()
         with mock.patch("sys.stderr", err):
             kit_board.apply_prompts(self.board, self.state, a, set(), self.t + 61)
         self.assertIn("uncommitted changes", err.getvalue())
-        self.assertEqual(dirty.read_text(), "# scope-a-agy\n\n- uncommitted hand note\n")
+        self.assertEqual(dirty.read_text(), "# orc-a-agy\n\n- uncommitted hand note\n")
         self.assertEqual(len(self.state["prompt_pending"]), 1)
         self.assertEqual(len(agy.read_sends(self.board)), 1)
         # Prompt closes while still dirty -> gone queues behind pending open, neither writes yet.
         err = io.StringIO()
         with mock.patch("sys.stderr", err):
             kit_board.apply_prompts(self.board, self.state, {}, set(), self.t + 185)
-        self.assertEqual(dirty.read_text(), "# scope-a-agy\n\n- uncommitted hand note\n")
+        self.assertEqual(dirty.read_text(), "# orc-a-agy\n\n- uncommitted hand note\n")
         self.assertEqual([ev[0] for ev in self.state["prompt_pending"]], ["open", "gone"])
         # Once dirty file is cleared, next look flushes both open & gone in order with original times.
         dirty.unlink()
@@ -706,15 +706,15 @@ class TestPromptLogging(unittest.TestCase):
         self.assertIn("Permission prompt gone", flushed[1])
         self.assertIn("open 3m 05s", flushed[1])  # preserved original 185s duration, not 240s!
 
-        # 2. Staged BOARD.md edit stays untouched while watcher commits ONLY log/scope-b-cop.md.
+        # 2. Staged BOARD.md edit stays untouched while watcher commits ONLY log/orc-b-cop.md.
         orig_board = self.board.read_text()
         self.board.write_text(orig_board + "\n<!-- staged edit -->\n")
         subprocess.run(self.git + ["add", "BOARD.md"], check=True)
-        b = {"scope-b-cop": ("Herdr pane w2:p3", None)}
+        b = {"orc-b-cop": ("Herdr pane w2:p3", None)}
         kit_board.apply_prompts(self.board, self.state, b, set(), self.t + 300)
         kit_board.apply_prompts(self.board, self.state, b, set(), self.t + 365)
         self.assertEqual(self.git_status(), "M  BOARD.md")
-        self.assertTrue((self.state_dir / "log" / "scope-b-cop.md").exists())
+        self.assertTrue((self.state_dir / "log" / "orc-b-cop.md").exists())
         subprocess.run(self.git + ["reset", "-q", "HEAD", "--", "BOARD.md"], check=True)
         self.board.write_text(orig_board)
         self.assertEqual(self.git_status(), "")
@@ -725,29 +725,29 @@ class TestPromptLogging(unittest.TestCase):
         hook.write_text("#!/bin/sh\nexit 1\n")
         hook.chmod(0o755)
         try:
-            bc = {"scope-b-cop": b["scope-b-cop"], "scope-c-cld": ("`claude attach c1`", 200.0)}
+            bc = {"orc-b-cop": b["orc-b-cop"], "orc-c-cld": ("`claude attach c1`", 200.0)}
             kit_board.apply_prompts(self.board, self.state, bc, set(), self.t + 400)
             err = io.StringIO()
             with mock.patch("sys.stderr", err):
                 kit_board.apply_prompts(self.board, self.state, bc, set(), self.t + 465)
             self.assertIn("could not commit prompt log", err.getvalue())
-            self.assertFalse((self.state_dir / "log" / "scope-c-cld.md").exists())
+            self.assertFalse((self.state_dir / "log" / "orc-c-cld.md").exists())
             self.assertEqual(self.git_status(), "")
-            before_b = (self.state_dir / "log" / "scope-b-cop.md").read_bytes()
+            before_b = (self.state_dir / "log" / "orc-b-cop.md").read_bytes()
             err = io.StringIO()
             with mock.patch("sys.stderr", err):
-                kit_board.apply_prompts(self.board, self.state, {"scope-c-cld": bc["scope-c-cld"]}, set(), self.t + 500)
+                kit_board.apply_prompts(self.board, self.state, {"orc-c-cld": bc["orc-c-cld"]}, set(), self.t + 500)
             self.assertIn("could not commit prompt log", err.getvalue())
-            self.assertEqual((self.state_dir / "log" / "scope-b-cop.md").read_bytes(), before_b)
+            self.assertEqual((self.state_dir / "log" / "orc-b-cop.md").read_bytes(), before_b)
             self.assertEqual(self.git_status(), "")
         finally:
             hook.unlink()
-        # Removing the failing hook lets queued open (scope-c-cld) and gone (scope-b-cop) flush cleanly.
-        kit_board.apply_prompts(self.board, self.state, {"scope-c-cld": ("`claude attach c1`", 200.0)}, set(), self.t + 520)
+        # Removing the failing hook lets queued open (orc-c-cld) and gone (orc-b-cop) flush cleanly.
+        kit_board.apply_prompts(self.board, self.state, {"orc-c-cld": ("`claude attach c1`", 200.0)}, set(), self.t + 520)
         self.assertEqual(self.state["prompt_pending"], [])
         self.assertEqual(self.git_status(), "")
-        self.assertIn("Permission prompt open", (self.state_dir / "log" / "scope-c-cld.md").read_text())
-        self.assertIn("Permission prompt gone", (self.state_dir / "log" / "scope-b-cop.md").read_text())
+        self.assertIn("Permission prompt open", (self.state_dir / "log" / "orc-c-cld.md").read_text())
+        self.assertIn("Permission prompt gone", (self.state_dir / "log" / "orc-b-cop.md").read_text())
 
     def test_slow_pre_commit_and_post_commit_hooks_and_held_index_lock(self):
         # 1. Slow pre-commit hook times out -> SIGTERM cleans up index.lock, rollback leaves repo clean.
@@ -758,13 +758,13 @@ class TestPromptLogging(unittest.TestCase):
             with mock.patch.dict(os.environ, {"BOARD_GIT_TIMEOUT": "0.5", "BOARD_GIT_GRACE": "2.0"}):
                 err = io.StringIO()
                 with mock.patch("sys.stderr", err):
-                    ok = kit_board._log_prompt_open(self.board, "scope-a-agy", self.t, "Herdr pane w1:p2", self.t + 61)
+                    ok = kit_board._log_prompt_open(self.board, "orc-a-agy", self.t, "Herdr pane w1:p2", self.t + 61)
                 self.assertFalse(ok)
                 self.assertIn("could not commit prompt log", err.getvalue())
         finally:
             pre_hook.unlink()
         self.assertFalse((self.state_dir / ".git" / "index.lock").exists())
-        self.assertFalse((self.state_dir / "log" / "scope-a-agy.md").exists())
+        self.assertFalse((self.state_dir / "log" / "orc-a-agy.md").exists())
         self.assertEqual(self.git_status(), "")
 
         # 2. Slow post-commit hook times out AFTER HEAD advanced -> verified as success, NOT rolled back!
@@ -775,44 +775,44 @@ class TestPromptLogging(unittest.TestCase):
             with mock.patch.dict(os.environ, {"BOARD_GIT_TIMEOUT": "0.5", "BOARD_GIT_GRACE": "2.0"}):
                 err = io.StringIO()
                 with mock.patch("sys.stderr", err):
-                    ok = kit_board._log_prompt_open(self.board, "scope-a-agy", self.t, "Herdr pane w1:p2", self.t + 61)
+                    ok = kit_board._log_prompt_open(self.board, "orc-a-agy", self.t, "Herdr pane w1:p2", self.t + 61)
                 self.assertTrue(ok, err.getvalue())
         finally:
             post_hook.unlink()
         self.assertEqual(self.git_status(), "")
-        self.assertIn("Permission prompt open", (self.state_dir / "log" / "scope-a-agy.md").read_text())
+        self.assertIn("Permission prompt open", (self.state_dir / "log" / "orc-a-agy.md").read_text())
 
         # 3. Held external index.lock -> commit fails cleanly after retries, working tree stays clean.
         idx_lock = self.state_dir / ".git" / "index.lock"
         idx_lock.write_text("locked")
         try:
-            before = (self.state_dir / "log" / "scope-a-agy.md").read_bytes()
+            before = (self.state_dir / "log" / "orc-a-agy.md").read_bytes()
             err = io.StringIO()
             with mock.patch("sys.stderr", err), mock.patch.object(kit_board.time, "sleep", lambda _: None):
-                ok = kit_board._log_prompt_gone(self.board, "scope-a-agy", self.t, "Herdr pane w1:p2", self.t + 180)
+                ok = kit_board._log_prompt_gone(self.board, "orc-a-agy", self.t, "Herdr pane w1:p2", self.t + 180)
             self.assertFalse(ok)
-            self.assertEqual((self.state_dir / "log" / "scope-a-agy.md").read_bytes(), before)
+            self.assertEqual((self.state_dir / "log" / "orc-a-agy.md").read_bytes(), before)
             self.assertEqual(self.git_status(), "")
         finally:
             idx_lock.unlink()
         # Once lock clears, retry commits cleanly.
-        self.assertTrue(kit_board._log_prompt_gone(self.board, "scope-a-agy", self.t, "Herdr pane w1:p2", self.t + 180))
+        self.assertTrue(kit_board._log_prompt_gone(self.board, "orc-a-agy", self.t, "Herdr pane w1:p2", self.t + 180))
         self.assertEqual(self.git_status(), "")
 
     def test_save_watcher_state_failure_after_commit_does_not_duplicate_log_lines(self):
         # 1. Phase-1 save_watcher_state failure (before side effects): ZERO notices and ZERO commits!
         kit_board.save_watcher_state(self.board, {
-            "open": {"scope-a-agy": [self.t, None, "Herdr pane w1:p2"]},
+            "open": {"orc-a-agy": [self.t, None, "Herdr pane w1:p2"]},
             "open_unread": [], "prompt_logged": {}, "prompt_pending": [], "idle": {}, "said": {},
         })
         real_save = kit_board.save_watcher_state
-        with mock.patch.object(kit_board, "prompts_now", lambda lines: ({"scope-a-agy": ("Herdr pane w1:p2", None)}, set())), \
+        with mock.patch.object(kit_board, "prompts_now", lambda lines: ({"orc-a-agy": ("Herdr pane w1:p2", None)}, set())), \
                 mock.patch.object(kit_board.time, "time", lambda: self.t + 65), \
                 mock.patch.object(kit_board, "save_watcher_state", side_effect=OSError("disk full")):
             with self.assertRaises(OSError):
                 kit_board.watch_look(self.board, slow=False)
         self.assertEqual(agy.read_sends(self.board), [])
-        self.assertFalse((self.state_dir / "log" / "scope-a-agy.md").exists())
+        self.assertFalse((self.state_dir / "log" / "orc-a-agy.md").exists())
 
         # 2. Phase-2 save_watcher_state failure (AFTER open committed, BEFORE state updated), AND
         #    prompt disappears before recovery look: ZERO duplicate notices, ZERO duplicate open,
@@ -825,12 +825,12 @@ class TestPromptLogging(unittest.TestCase):
                 raise OSError("simulated phase-2 save failure")
             return real_save(board, state)
 
-        with mock.patch.object(kit_board, "prompts_now", lambda lines: ({"scope-a-agy": ("Herdr pane w1:p2", None)}, set())), \
+        with mock.patch.object(kit_board, "prompts_now", lambda lines: ({"orc-a-agy": ("Herdr pane w1:p2", None)}, set())), \
                 mock.patch.object(kit_board.time, "time", lambda: self.t + 65), \
                 mock.patch.object(kit_board, "save_watcher_state", side_effect=fail_second_save):
             with self.assertRaises(OSError):
                 kit_board.watch_look(self.board, slow=False)
-        log_path = self.state_dir / "log" / "scope-a-agy.md"
+        log_path = self.state_dir / "log" / "orc-a-agy.md"
         self.assertEqual(len(agy.read_sends(self.board)), 1)
         self.assertEqual(sum(1 for l in log_path.read_text().splitlines() if "Permission prompt open" in l), 1)
         # Prompt is ALREADY GONE on the recovery look: no duplicate open, no duplicate notice, gone IS written!
@@ -848,8 +848,8 @@ class TestPromptLogging(unittest.TestCase):
         kit_board.save_watcher_state(self.board, {
             "open": {}, "open_unread": [], "prompt_logged": {},
             "prompt_pending": [
-                ["open", "scope-b-cop", t2, t2 + 61, "Herdr pane w2:p3"],
-                ["gone", "scope-b-cop", t2, t2 + 185, "Herdr pane w2:p3"],
+                ["open", "orc-b-cop", t2, t2 + 61, "Herdr pane w2:p3"],
+                ["gone", "orc-b-cop", t2, t2 + 185, "Herdr pane w2:p3"],
             ],
             "idle": {}, "said": {},
         })
@@ -859,7 +859,7 @@ class TestPromptLogging(unittest.TestCase):
                 mock.patch.object(kit_board, "save_watcher_state", side_effect=fail_second_save):
             with self.assertRaises(OSError):
                 kit_board.watch_look(self.board, slow=False)
-        log_b = self.state_dir / "log" / "scope-b-cop.md"
+        log_b = self.state_dir / "log" / "orc-b-cop.md"
         self.assertEqual(sum(1 for l in log_b.read_text().splitlines() if "Permission prompt open" in l), 1)
         self.assertEqual(sum(1 for l in log_b.read_text().splitlines() if "Permission prompt gone" in l), 1)
         # Replay the same queued pair on recovery look -> both recognized idempotently, ZERO duplicates!
@@ -902,26 +902,26 @@ class TestPromptLogging(unittest.TestCase):
         try:
             with mock.patch.object(kit_board.subprocess, "Popen", side_effect=interrupting_popen):
                 with self.assertRaises(KeyboardInterrupt):
-                    kit_board._log_prompt_open(self.board, "scope-a-agy", self.t, "Herdr pane w1:p2", self.t + 61)
+                    kit_board._log_prompt_open(self.board, "orc-a-agy", self.t, "Herdr pane w1:p2", self.t + 61)
         finally:
             pre_hook.unlink()
         self.assertTrue(spawned)
         self.assertIsNotNone(spawned[0].poll(), "git commit process was left running after KeyboardInterrupt")
         self.assertFalse((self.state_dir / ".git" / "index.lock").exists())
-        self.assertFalse((self.state_dir / "log" / "scope-a-agy.md").exists())
+        self.assertFalse((self.state_dir / "log" / "orc-a-agy.md").exists())
         self.assertEqual(self.git_status(), "")
 
         # 2. Git discovery error (not "not a git repository") fails closed instead of appending unlocked.
         sub = self.tmp / "mystery_board"
         sub.mkdir()
         mboard = sub / "BOARD.md"
-        mboard.write_text(board_text([("scope-a-agy", "k", "running", "—")]), encoding="utf-8")
+        mboard.write_text(board_text([("orc-a-agy", "k", "running", "—")]), encoding="utf-8")
         fake_err = subprocess.CompletedProcess(["git"], 128, "", "fatal: detected dubious ownership\n")
         with mock.patch.object(kit_board.subprocess, "run", return_value=fake_err):
             self.assertEqual(kit_board._board_git_info(mboard)["status"], "error")
             err = io.StringIO()
             with mock.patch("sys.stderr", err):
-                ok = kit_board._log_prompt_open(mboard, "scope-a-agy", self.t, "Herdr pane w1:p2", self.t + 61)
+                ok = kit_board._log_prompt_open(mboard, "orc-a-agy", self.t, "Herdr pane w1:p2", self.t + 61)
             self.assertFalse(ok)
             self.assertFalse((sub / "log").exists())
 
@@ -951,25 +951,25 @@ class TestPromptLogging(unittest.TestCase):
         sub = parent / "state"
         sub.mkdir(parents=True)
         sub_board = sub / "BOARD.md"
-        sub_board.write_text(board_text([("scope-a-agy", "k", "running", "—")]), encoding="utf-8")
+        sub_board.write_text(board_text([("orc-a-agy", "k", "running", "—")]), encoding="utf-8")
         pgit = ["git", "-C", str(parent)]
         subprocess.run(pgit + ["init", "-q"], check=True)
         subprocess.run(pgit + ["config", "user.email", "test@example.com"], check=True)
         subprocess.run(pgit + ["config", "user.name", "Test User"], check=True)
         subprocess.run(pgit + ["add", "state/BOARD.md"], check=True)
         subprocess.run(pgit + ["commit", "-q", "-m", "Init sub"], check=True)
-        self.assertTrue(kit_board._log_prompt_open(sub_board, "scope-a-agy", self.t, "Herdr pane w1:p2", self.t + 61))
+        self.assertTrue(kit_board._log_prompt_open(sub_board, "orc-a-agy", self.t, "Herdr pane w1:p2", self.t + 61))
         self.assertEqual(subprocess.check_output(pgit + ["status", "--porcelain"]).strip(), b"")
-        self.assertIn("Permission prompt open", (sub / "log" / "scope-a-agy.md").read_text())
+        self.assertIn("Permission prompt open", (sub / "log" / "orc-a-agy.md").read_text())
 
         # 2. Untracked scratch/BOARD.md inside the same enclosing repo -> skipped safely, parent repo stays clean!
         untracked_dir = parent / "scratch"
         untracked_dir.mkdir()
         untracked_board = untracked_dir / "BOARD.md"
-        untracked_board.write_text(board_text([("scope-a-agy", "k", "running", "—")]), encoding="utf-8")
+        untracked_board.write_text(board_text([("orc-a-agy", "k", "running", "—")]), encoding="utf-8")
         err = io.StringIO()
         with mock.patch("sys.stderr", err):
-            ok = kit_board._log_prompt_open(untracked_board, "scope-a-agy", self.t, "Herdr pane w1:p2", self.t + 61)
+            ok = kit_board._log_prompt_open(untracked_board, "orc-a-agy", self.t, "Herdr pane w1:p2", self.t + 61)
         self.assertFalse(ok)
         self.assertIn("untracked inside an enclosing git repository", err.getvalue())
         self.assertFalse((untracked_dir / "log").exists())
@@ -979,7 +979,7 @@ class TestPromptLogging(unittest.TestCase):
         subprocess.run(self.git + ["worktree", "add", "-q", "-b", "wt-branch", str(wt_dir)], check=True)
         wt_board = wt_dir / "BOARD.md"
         self.assertTrue((wt_dir / ".git").is_file())
-        self.assertTrue(kit_board._log_prompt_open(wt_board, "scope-a-agy", self.t, "Herdr pane w1:p2", self.t + 61))
+        self.assertTrue(kit_board._log_prompt_open(wt_board, "orc-a-agy", self.t, "Herdr pane w1:p2", self.t + 61))
         self.assertEqual(subprocess.check_output(["git", "-C", str(wt_dir), "status", "--porcelain"]).strip(), b"")
 
     def test_commit_lock_fails_closed_and_check_falls_back_read_only(self):
@@ -990,7 +990,7 @@ class TestPromptLogging(unittest.TestCase):
                     pass
             err = io.StringIO()
             with mock.patch("sys.stderr", err):
-                ok = kit_board._log_prompt_open(self.board, "scope-a-agy", self.t, "Herdr pane w1:p2", self.t + 61)
+                ok = kit_board._log_prompt_open(self.board, "orc-a-agy", self.t, "Herdr pane w1:p2", self.t + 61)
             self.assertFalse(ok)
             self.assertFalse((self.state_dir / "log").exists())
             # Read-only status check (`board.py check`) still succeeds when locking fails.
@@ -1000,31 +1000,31 @@ class TestPromptLogging(unittest.TestCase):
         btext = (
             "# Board\n\n## Waiting on owner\n\n| # | Session | Question | Asked |\n|---|---|---|---|\n\n"
             "## Active\n\n" + HEADER + "\n|" + "---|" * 13 + "\n"
-            "| scope-a-agy | k | agy gemini-4-neon | — | — | — | running | — | — | — | — | — | — |\n\n"
+            "| orc-a-agy | k | agy gemini-4-neon | — | — | — | running | — | — | — | — | — | — |\n\n"
             "## Watching\n\n"
         )
         lines = btext.splitlines()
         with mock.patch.dict(kit_board.AGY, {"on": True}), mock.patch.dict(os.environ, {"HERDR_ENV": ""}):
             shown, unread = kit_board.prompts_now(lines)
         self.assertEqual(shown, {})
-        self.assertIn("scope-a-agy", unread)
+        self.assertIn("orc-a-agy", unread)
         # Applying with unread must keep an open logged prompt intact (no false gone line).
         st = {
-            "open": {"scope-a-agy": [self.t, None, "Herdr pane w1:p2"]},
-            "prompt_logged": {"scope-a-agy": [self.t, "Herdr pane w1:p2"]},
-            "prompt_pending": [], "idle": {}, "said": {f"prompt:scope-a-agy:{self.t:.3f}": self.t + 61},
+            "open": {"orc-a-agy": [self.t, None, "Herdr pane w1:p2"]},
+            "prompt_logged": {"orc-a-agy": [self.t, "Herdr pane w1:p2"]},
+            "prompt_pending": [], "idle": {}, "said": {f"prompt:orc-a-agy:{self.t:.3f}": self.t + 61},
         }
         kit_board.apply_prompts(self.board, st, shown, unread, self.t + 120)
-        self.assertIn("scope-a-agy", st["open"])
-        self.assertIn("scope-a-agy", st["prompt_logged"])
+        self.assertIn("orc-a-agy", st["open"])
+        self.assertIn("orc-a-agy", st["prompt_logged"])
         self.assertEqual(st["prompt_pending"], [])
-        self.assertEqual(st["open_unread"], ["scope-a-agy"])
+        self.assertEqual(st["open_unread"], ["orc-a-agy"])
         # Sweep suppresses unverified open_unread prompts from `Prompts open:` and names them separately.
         st.update(pid=os.getpid(), pid_start=agy.proc_start_time(os.getpid()), beat=self.t + 120)
         kit_board.save_watcher_state(self.board, st)
         wlines = kit_board.watcher_status_lines(self.board, now_epoch=self.t + 120)
         self.assertFalse(any(l.startswith("Prompts open:") for l in wlines))
-        self.assertIn("Prompts unread (source not checked): scope-a-agy", wlines)
+        self.assertIn("Prompts unread (source not checked): orc-a-agy", wlines)
 
     def test_concurrent_watcher_log_commit_and_board_edits_do_not_race(self):
         errors = []
@@ -1039,9 +1039,9 @@ class TestPromptLogging(unittest.TestCase):
                     base = self.t + i * 200
                     # Also read BOARD.md concurrently as watch_look does while commit() atomically replaces it.
                     btxt = self.board.read_text(encoding="utf-8")
-                    if "scope-a-agy" not in btxt:
+                    if "orc-a-agy" not in btxt:
                         errors.append(("watch_read", "partial BOARD.md read"))
-                    shown = {"scope-a-agy": ("Herdr pane w1:p2", None)}
+                    shown = {"orc-a-agy": ("Herdr pane w1:p2", None)}
                     kit_board.apply_prompts(self.board, st, shown, set(), base)
                     kit_board.apply_prompts(self.board, st, shown, set(), base + 65)
                     kit_board.apply_prompts(self.board, st, {}, set(), base + 125)
@@ -1052,11 +1052,11 @@ class TestPromptLogging(unittest.TestCase):
             try:
                 for i in range(6):
                     apply_json.write_text(json.dumps([
-                        {"op": "row", "session": "scope-b-cop", "waits": f"apply-{i}"},
-                        {"op": "note", "worker": "scope-a-agy", "text": f"Apply note {i}"},
+                        {"op": "row", "session": "orc-b-cop", "waits": f"apply-{i}"},
+                        {"op": "note", "worker": "orc-a-agy", "text": f"Apply note {i}"},
                     ]), encoding="utf-8")
                     for cmd in (
-                        ["note", "scope-a-agy", f"Orchestrator note {i}"],
+                        ["note", "orc-a-agy", f"Orchestrator note {i}"],
                         ["apply", str(apply_json)],
                         ["check"],
                     ):
@@ -1069,7 +1069,7 @@ class TestPromptLogging(unittest.TestCase):
                             errors.append((cmd, r.returncode, r.stdout, r.stderr))
                     # Also exercise background agy_log_commit contention on the same log file.
                     kit_board.agy_log_commit(
-                        self.board, self.git, "scope-a-agy", f"Send log {i}", f"Board: scope-a-agy send {i}"
+                        self.board, self.git, "orc-a-agy", f"Send log {i}", f"Board: orc-a-agy send {i}"
                     )
             except BaseException as exc:
                 errors.append(("board_editor", repr(exc)))
@@ -1084,7 +1084,7 @@ class TestPromptLogging(unittest.TestCase):
         self.assertFalse(t2.is_alive(), "board_editor hung")
         self.assertEqual(errors, [])
         self.assertEqual(self.git_status(), "")
-        log_lines = (self.state_dir / "log" / "scope-a-agy.md").read_text().splitlines()
+        log_lines = (self.state_dir / "log" / "orc-a-agy.md").read_text().splitlines()
         self.assertEqual(sum(1 for l in log_lines if "Permission prompt open" in l), 6)
         self.assertEqual(sum(1 for l in log_lines if "Permission prompt gone" in l), 6)
         self.assertEqual(sum(1 for l in log_lines if "Orchestrator note" in l), 6)

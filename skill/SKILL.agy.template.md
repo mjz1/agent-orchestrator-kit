@@ -26,10 +26,10 @@ for the owner's approval in the pane, as `git push` does.
    at the start: a row is woken when work arrives for it or the owner is about to attach.
 4. From the state folder, run `python3 {{BOARD_PY}} here --notify` (outside the sandbox):
    it writes this `agy` session's address (`agy:<conversation_id>`) and PID to `ADDRESS`, delivers
-   the new address to live Claude workers running `board.py wait-message`, and prints `board.py
-   send` lines for any other live Claude workers to notify (run those sends so live workers hold
-   the new address). Ask the owner to run `/rename orchestrator` if the session title is not
-   `orchestrator` (do not try to call an internal rename API).
+   or queues the new address for live hook-enabled or `wait-message` Claude workers, and prints
+   `board.py send` lines for any legacy live Claude workers still needing delivery (run those
+   printed sends so live workers hold the new address). Ask the owner to run `/rename orchestrator`
+   if the session title is not `orchestrator` (do not try to call an internal rename API).
 5. Run the charter's sweep (`python3 {{BOARD_PY}} sweep` from the state folder, outside
    the sandbox), and reconcile every Active row with what you find. Commit the board if it
    changed.

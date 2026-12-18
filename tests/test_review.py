@@ -2202,7 +2202,7 @@ class TestUsageLogging(ReviewCase):
             f"# Local\n\n- Main checkout: `{checkout}`\n- Orchestrator folder: `{orch_dir}`\n\n"
             "## Repos\n\n"
             "| GitHub | Name | Checkout |\n|---|---|---|\n"
-            "| org/scope | scope | — |\n"
+            "| org/atlas | atlas | — |\n"
             f"| org/other | other | `{other_repo}` |\n"
         )
         # Escaped pipe in Kind, branch backticks before worktree path, multi-word Session cell,

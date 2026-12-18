@@ -506,10 +506,29 @@ def remove_mailbox_message(name, send_id):
             if os.path.lexists(str(pending_p)):
                 if os.path.islink(str(pending_p)):
                     return False
-                pending = _read_regular_json(pending_p, max_bytes=MAX_MAILBOX_JSON_BYTES)
-                if pending is None:
+                try:
+                    pfd = os.open(str(pending_p), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    try:
+                        pst = os.fstat(pfd)
+                        if not stat.S_ISREG(pst.st_mode) or pst.st_size > MAX_MAILBOX_JSON_BYTES:
+                            return False
+                        with os.fdopen(pfd, "rb") as pfh:
+                            pfd = None
+                            raw_p = pfh.read(MAX_MAILBOX_JSON_BYTES + 1)
+                    finally:
+                        if pfd is not None:
+                            os.close(pfd)
+                    if len(raw_p) > MAX_MAILBOX_JSON_BYTES:
+                        return False
+                    pending = json.loads(raw_p.decode("utf-8"))
+                except (OSError, ValueError, UnicodeError):
                     return False
-                for item in (pending.get("orch") if isinstance(pending.get("orch"), list) else ()):
+                if not isinstance(pending, dict):
+                    return False
+                orch_list = pending.get("orch")
+                if orch_list is not None and not isinstance(orch_list, list):
+                    return False
+                for item in (orch_list or ()):
                     if isinstance(item, dict) and item.get("id") == send_id:
                         return False
             seen_orch = _read_mailbox_seen_orch(mb)

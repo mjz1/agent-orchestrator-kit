@@ -191,12 +191,14 @@
                                        while a dialog is open). Records pending/queued/delivered/
                                        failed outcome in the runtime worker-state folder
                                        (`board.py sweep`, `board.py sends`) and logs to
-                                       log/ROW.md. For a Claude row from an agy orchestrator (or
-                                       --via-wake): delivers via the mailbox hook (`orch/` +
-                                       `acks/`), queues on open dialogs, wakes idle `wait-message`
-                                       with a non-peer nudge, or stops once idle and resumes via
-                                       `wake` (pre-hook Claude workers keep `.kit-messages/` or
-                                       stop-and-wake; Claude seats keep `SendMessage`)
+                                       log/ROW.md. For a Claude row from an agy orchestrator:
+                                       delivers via the mailbox hook (`orch/` + `acks/`), queues
+                                       on open dialogs, wakes idle `wait-message` with a non-peer
+                                       nudge, or stops once idle and resumes via `wake` (pre-hook
+                                       Claude workers keep `.kit-messages/` or stop-and-wake;
+                                       Claude seats keep `SendMessage`). `--via-wake` bypasses
+                                       mailbox and waiter delivery, refuses blocked workers, and
+                                       forces stop-and-wake
   board.py sends [--ack (ID | WORKER | --all)]
                                        list unread notices, pending and unacknowledged failed/unsure
                                        sends and recent deliveries; --ack acknowledges them
@@ -1683,7 +1685,7 @@ def real_herdr_check(row, board=None):
 
 
 def _claude_meta_sid(rowkey, require_row=False):
-    """Validated full UUID `session_id` from `<state>/claude-hooks/<rowkey>.meta.json`, or None.
+    """Validated full UUID `session_id` from `<runtime_state>/claude-hooks/<rowkey>.meta.json`, or None.
     When REQUIRE_ROW is True (required for destructive `claude rm` ownership), the metadata's
     `row` field must explicitly equal ROWKEY; when False (conservative liveness checks), an
     absent/null `row` is also accepted."""
@@ -6178,7 +6180,7 @@ def claude_send(board, lines, git, row, body, wait, via_wake=False):
     """Send a stamped message to a Claude row from an agy orchestrator (or --via-wake) without
     typing into its pane:
     - Hook-enabled Claude worker (unless --via-wake or already stopped): write to
-      `<state>/mailbox/<worker>/orch/` and poll `acks/` for verbatim mid-turn injection
+      `<runtime_state>/mailbox/<worker>/orch/` and poll `acks/` for verbatim mid-turn injection
       (`PostToolUse` / `PostToolUseFailure` / `Stop`). On an open permission dialog (`blocked`)
       or wait expiry, leave queued (exit 0) for `sends`/`sweep` auto-promotion. When idle with
       `board.py wait-message` running, drop a non-peer `wake_<id>.md` nudge so `wait-message`
@@ -10245,18 +10247,36 @@ def session_entries(row, wt, checkout, others, logged="", also=(), other_sids=()
     base = re.sub(r"-\d+$", "", name)
     sibling = re.compile(rf"{re.escape(base)}(-\d+)?$") if base != name and base.count("-") >= 1 \
         and base not in others else None
-    # Only an anchored lifecycle start line counts ("- YYYY-MM-DD HH:MM Launched ..., session <id>"
-    # or "- ... <name> (<id>) started"): free-form notes quoting other sessions are ignored, and
-    # session IDs belonging to other Active rows are never taken.
-    start_line_re = re.compile(
-        r"^\s*-\s*(?:\d{4}-\d\d-\d\d\s+\d\d:\d\d\s+)?(?:Launched\b|[^\n]*\([0-9a-f]{8}\)\s+started\b)"
+    # Only explicit anchored lifecycle start lines count ("- YYYY-MM-DD HH:MM Launched <name>, session <id>"
+    # or "- YYYY-MM-DD HH:MM <name> (<short_id>) started [by hand]"), matching ONLY the captured
+    # session ID (and for hand-logged started lines, also matching the captured session name) so
+    # free-form notes quoting other sessions never authorize `claude rm`.
+    launch_re = re.compile(
+        r"^\s*-\s*(?:\d{4}-\d\d-\d\d\s+\d\d:\d\d\s+)?Launched\s+([A-Za-z0-9][A-Za-z0-9._-]*)"
+        r"(?:,\s+session\s+|\s+\(Claude session\s+)([0-9a-f]{8})(?:-[0-9a-f-]+)?\b"
     )
-    starts = "\n".join(l for l in logged.split("\n") if start_line_re.search(l))
-    in_log = lambda a: (
-        bool(a.get("id"))
-        and a.get("sessionId") not in other_sids
-        and bool(re.search(rf"(?<![0-9a-f]){re.escape(a['id'])}", starts))
+    hand_start_re = re.compile(
+        r"^\s*-\s*(?:\d{4}-\d\d-\d\d\s+\d\d:\d\d\s+)?([A-Za-z0-9][A-Za-z0-9._-]*)"
+        r"\s+\(([0-9a-f]{8})\)\s+started(?:\s+by\s+hand)?(?:\s*[,.;:]|\s*$)"
     )
+    logged_launches = set()
+    logged_hand_starts = set()
+    for l in logged.split("\n"):
+        ml = launch_re.search(l)
+        if ml:
+            logged_launches.add((ml.group(1), ml.group(2)))
+            continue
+        mh = hand_start_re.search(l)
+        if mh:
+            logged_hand_starts.add((mh.group(1), mh.group(2)))
+    def in_log(a):
+        aid = a.get("id")
+        aname = a.get("name") or ""
+        if not aid or a.get("sessionId") in other_sids:
+            return False
+        if any(sid8 == aid for _, sid8 in logged_launches):
+            return True
+        return (aname, aid) in logged_hand_starts
     wt_in_scope = _is_distinct_wt(wt, checkout) and not _wt_contains_checkout(wt, checkout)
     wt_real = os.path.realpath(agy._fs_path(wt)) if wt_in_scope else ""
     wt_prefix = wt_real.rstrip("/") + "/" if wt_real else ""
@@ -10444,6 +10464,25 @@ def retire(board, lines, git, args):
         where = (f"{sock_dir} (under {wt})"
                  if os.path.realpath(agy._fs_path(sock_dir)) != os.path.realpath(wt) else wt)
         refuse.append(f"live Claude process (pid {sock_pid}) still runs in {where}: stop it first")
+    # Independent of `claude rm` ownership (`other_sids`), never remove a worktree while ANY
+    # non-settled Claude session (including one belonging to another Active row) is listed inside it.
+    if check_claude and has_wt and _is_distinct_wt(wt, checkout_fs) and not _wt_contains_checkout(wt, checkout_fs):
+        wt_real_chk = os.path.realpath(wt)
+        wt_pfx_chk = wt_real_chk.rstrip("/") + "/"
+        taken_ids = {a.get("sessionId") for a in entries if a.get("sessionId")}
+        for a in listings(empty_ok=True) or []:
+            asid = a.get("sessionId")
+            if asid in taken_ids:
+                continue
+            if a.get("state") in SETTLED and asid not in live:
+                continue
+            acwd = a.get("cwd") or ""
+            if not acwd:
+                continue
+            creal = os.path.realpath(agy._fs_path(acwd))
+            if creal == wt_real_chk or creal.startswith(wt_pfx_chk):
+                refuse.append(f"session {a.get('id') or (asid or '?')[:8]} ({a.get('name')}, "
+                              f"{a.get('state', '?')}) is still running in {acwd}: stop it first")
     if how == "herdr":
         can_stop = bool(h_rec) and not h_prob and agy.number(h_rec.get("started_at")) is not None
         refuse.append(f"{real_vendor} worker {herdr_wname} is live in Herdr: "
@@ -12492,7 +12531,7 @@ def _notify_live_workers_of_address(board, lines, git, prev_addr, new_addr, vend
                             continue
                     else:
                         print(f"  queued in mailbox for {name} ({nid}, {written_at}; idle with no wait-message; "
-                              "will be injected on its next turn, or wake without duplicating via `board.py wake`)")
+                              "will be injected on its next turn, or force stop-and-wake via `board.py send --via-wake`)")
                         if vendor == "agy":
                             continue
             elif notify and wpid:

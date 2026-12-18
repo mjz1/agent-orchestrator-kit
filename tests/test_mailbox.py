@@ -2647,6 +2647,21 @@ class TestMailboxBoardClaude(VerbsCase):
             self.assertTrue((self.agystate / "mailbox" / "orc-cld" / "pending-ups.json").is_file())
             self.assertFalse(herdr_workers.remove_mailbox_message("orc-cld", sid))
             self.assertTrue((self.agystate / "mailbox" / "orc-cld" / "orch" / f"{sid}.json").is_file())
+            # Corrupt/unreadable pending-ups.json must also fail closed (never permit withdrawal).
+            (self.agystate / "mailbox" / "orc-cld" / "pending-ups.json").write_text("{corrupt", encoding="utf-8")
+            self.assertFalse(herdr_workers.remove_mailbox_message("orc-cld", sid))
+            self.assertTrue((self.agystate / "mailbox" / "orc-cld" / "orch" / f"{sid}.json").is_file())
+            # Signal-killed Python stub (exit >= 128 after writing output) must NOT get a second `{}`.
+            sig_py = self.root / "sig_py.sh"
+            sig_py.write_text("#!/bin/sh\nprintf '{\"ok\":true}\\n'\nkill -9 $$\n", encoding="utf-8")
+            sig_py.chmod(0o755)
+            rc_sig, out_sig, _ = run_hook(
+                "claude", "orc-cld", self.agystate, event="PostToolUse",
+                peer=self.cwt / ".kit-messages", stdin_obj={"hook_event_name": "PostToolUse"},
+                python_bin=str(sig_py),
+            )
+            self.assertEqual(rc_sig, 0)
+            self.assertEqual(out_sig.strip(), '{"ok":true}')
 
 
 if __name__ == "__main__":

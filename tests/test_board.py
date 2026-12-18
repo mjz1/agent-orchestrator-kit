@@ -1526,12 +1526,16 @@ class TestRetire(BoardCase):
         self.assertIn(f"LOCAL.md names the report list {reports}, which is not a file", r.stderr)
 
     def test_retire_ignores_quoted_started_note_and_other_active_session_ids(self):
-        # A free-form note mentioning another sibling session and the word "started" must NOT
-        # cause retire to rm that unrelated stopped session.
+        # Free-form notes mentioning another sibling session and "started" (even directly after
+        # `<name> (<id>)`) must NOT cause retire to rm that unrelated stopped session.
         self.run_board("row", "orc-review-276", "worktree=none", "state=stopped",
                        "id=11111111-1111-4111-8111-111111111111")
         self.run_board("note", "orc-review-276",
                        "Asked orc-review-279 (66660000) whether testing started on its branch")
+        self.run_board("note", "orc-review-276",
+                       "Confirmed orc-review-279 (66660000) started testing")
+        self.run_board("note", "orc-review-276",
+                       "orc-review-279 (66660000) started its test run")
         listed = [
             {"id": "11111111", "sessionId": "11111111-1111-4111-8111-111111111111",
              "name": "orc-review-276", "cwd": str(self.checkout), "state": "stopped"},
@@ -1546,6 +1550,18 @@ class TestRetire(BoardCase):
         r = self.run_board("retire", "orc-review-276", "--to", str(self.root / "keep_276"), env=env)
         left_ids = [a["id"] for a in json.loads(st.read_text())]
         self.assertEqual(left_ids, ["66660000"], r.stdout + r.stderr)
+
+        # Even when another Active row owns a live session (`other_sids` excludes it from claude rm),
+        # retire MUST refuse to remove a worktree while that live session is listed inside it.
+        other_sid = "77770000-3333-4333-8333-333333333333"
+        self.run_board("row", "orc-other", f"id={other_sid}", "state=running")
+        self.listed.write_text(json.dumps([
+            {"id": "77770000", "sessionId": other_sid, "name": "orc-other",
+             "cwd": str(self.wt), "state": "working"},
+        ]))
+        r_live = self.retire(ok=False)
+        self.assertIn("still running in", r_live.stderr)
+        self.assertTrue(self.wt.exists())
 
 
 class TestDecisions(BoardCase):
